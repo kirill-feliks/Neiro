@@ -1303,10 +1303,11 @@ def candidates(app):
                      db.execute("SELECT path,fkey FROM ratings WHERE path IS NOT NULL")}
     # Ratings often point to a copy inside Liked/Disliked, not the original
     # gallery path. Exact dHash is a safe bridge for these legacy records.
-    rated_dhashes = {
-        int(value, 16) for (value,) in db.execute(
-            "SELECT dhash FROM ratings WHERE dhash IS NOT NULL AND dhash!=''")
-        if value
+    rated_signatures = {
+        (int(dhash, 16), feats) for dhash, feats in db.execute(
+            "SELECT dhash,feats FROM ratings "
+            "WHERE dhash IS NOT NULL AND dhash!='' AND feats IS NOT NULL")
+        if dhash and feats
     }
     skipped = {r[0] for r in
                db.execute("SELECT fkey FROM offered WHERE kind='skip'")}
@@ -1320,7 +1321,7 @@ def candidates(app):
         # potentially-colliding size/mtime pair from another photograph.
         if (path.startswith(prefix) and key not in rated
                 and rated_by_path.get(path) != legacy_key
-                and int(hsh, 16) not in rated_dhashes
+                and (int(hsh, 16), blob) not in rated_signatures
                 and key not in skipped):
             yield {"path": path, "key": key, "blob": blob,
                    "dhash": int(hsh, 16), "w": w, "h": h}
