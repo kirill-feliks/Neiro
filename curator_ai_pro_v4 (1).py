@@ -2149,6 +2149,7 @@ const helpText=b=>{
  if(b.id==='teach')return 'Обучать: показывает фото для твоих оценок. Используй регулярно — личные оценки улучшают модель.';
  if(b.id==='best_mode')return 'Лучшие фото: показывает кадры с самым высоким прогнозом обычной модели.';
  if(b.id==='liked_search')return 'Отдельный поиск: использует только выбранную папку лайков и твои дополнительные лайки. Старые дизлайки и оценки не участвуют. Обрабатывает галерею партиями до 300 новых фото за запуск.';
+ if(mode==='liked'&&b.dataset.s!==undefined)return 'В режиме поиска по лайкам: оценка 6–10 добавит фото в положительный профиль. Оценка 0–5 лишь скроет фото из этой очереди и НЕ станет дизлайком для обучения.';
  if(b.id==='fix')return 'Проверить спорные: показывает кадры, в которых модель менее уверена. Твои оценки особенно полезны здесь.';
  if(b.id==='undo')return 'Отменить: возвращает последнее действие в текущей сессии.';
  if(b.id==='select_number')return 'Выбрать номер: выбирает папку из списка по её номеру.';
@@ -2199,6 +2200,7 @@ function show(d){
  $('msg').textContent=d.msg||'';$('stats').textContent=d.stats;cur=d.item;
  $('teach').className=mode=='teach'?'on':'';$('fix').className=mode=='fix'?'on':'';
  $('best_mode').className=mode=='best'?'on':'';
+ $('liked_search').className=mode=='liked'?'on':'';
  if(cur){$('pic').src='/img?t='+T+'&id='+cur.id;$('info').textContent=cur.text}
  else{$('pic').removeAttribute('src');$('info').textContent='Фото для оценки нет.'}}
 $('focus').onchange=()=>call('/folder',{mode,name:$('focus').value});
@@ -2330,7 +2332,7 @@ class Panel:
                 # Continue automatically only after the user has reviewed the
                 # current batch's eligible results. If a batch has no matches,
                 # pause instead of silently processing the entire gallery.
-                if (root and scored < total
+                if (root and scored < total and not self.done.startswith("Ошибка:")
                         and (scored == 0 or (eligible and not eligible_unseen))
                         and not self.busy()):
                     self.start("liked-search", ("--folder", root))
@@ -2401,7 +2403,9 @@ class Panel:
         total = self.app.store.db.execute(
             "SELECT COUNT(*) FROM ratings").fetchone()[0]
         stats = f"Оценок: {total} · за сегодня: {self.rated}"
-        if self.model:
+        if mode == "liked":
+            stats += " · отдельный профиль: только лайки"
+        elif self.model:
             m = self.model.d["metrics"]
             stats += f" · класс {m['acc']:.0%} · ранжирование {m['pairs']:.0%}"
         visual = self.app.store.get("vision_ranker")
@@ -2415,7 +2419,9 @@ class Panel:
             self.counter += 1
             self.items = {self.counter: top}
             text = Path(top["path"]).name
-            if self.model:
+            if mode == "liked":
+                text = f"Сходство с лайками {top['score']:.1f}/10 · {Path(top['path']).name}"
+            elif self.model:
                 text = f"Прогноз {top['score']:.1f}/10"
                 if "vision_score" in top:
                     text += f" · визуальный сигнал {top['vision_score']:.1f}/10"
