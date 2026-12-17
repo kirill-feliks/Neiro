@@ -2314,7 +2314,14 @@ class Panel:
                 root = self.app.store.get("liked_only_folder")
                 total = int(self.app.store.get("liked_search_total", 0) or 0)
                 scored = len(score_map)
-                if root and scored < total and not self.busy():
+                eligible = [path for path, entry in score_map.items()
+                            if entry and float(entry[0]) >= self.min_score]
+                eligible_unseen = any(path not in seen for path in eligible)
+                # Continue automatically only after the user has reviewed the
+                # current batch's eligible results. If a batch has no matches,
+                # pause instead of silently processing the entire gallery.
+                if (root and scored < total and eligible and not eligible_unseen
+                        and not self.busy()):
                     self.start("liked-search", ("--folder", root))
             return
         items = (list(all_photo_items(self.app)) if self.mode == "best"
