@@ -86,6 +86,8 @@ def main():
     parser.add_argument("--source", default="/storage/emulated/0/JuicyVault")
     parser.add_argument("--model", default="/storage/emulated/0/JuicyVault/models/vision_model.onnx")
     parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--skip-vision-index", action="store_true",
+                        help="train classic model only; do not encode rated photos")
     args = parser.parse_args()
     db_path = Path(args.db).expanduser()
 
@@ -104,9 +106,26 @@ def main():
         verified = app_module.load_model(app.store)
         if verified is None or verified.d.get("count", 0) != model.d.get("count", -1):
             raise RuntimeError("Проверка сохранённой модели не прошла.")
-        print("[OK] Модель обучена и повторно загружена из базы.")
+        print("[OK] Классическая модель обучена и повторно загружена из базы.")
         print(f"[OK] Обучающих оценок: {model.d['metrics']['n']}")
         print(f"[OK] Метрики: {model.d['metrics']}")
+        if not args.skip_vision_index:
+            print("[INFO] Запускаю MobileCLIP только для уже оценённых фото. "
+                  "Полная галерея не сканируется; результат сохраняется по одному фото.", flush=True)
+            try:
+                app_module.vision_index(app)
+                profile = app_module.vision_profile(
+                    app.store, app_module.VisionEngine.MODEL_ID)
+                if profile:
+                    print(f"[INFO] Visual ranker: enabled={profile.get('enabled', True)}; "
+                          f"positive={profile.get('positive')}; "
+                          f"negative={profile.get('negative')}; "
+                          f"metrics={profile.get('metrics')}")
+                else:
+                    print("[WARN] Visual ranker пока не собран: недостаточно примеров обоих классов.")
+            except Exception as exc:
+                print(f"[WARN] MobileCLIP index не завершён: {type(exc).__name__}: {exc}")
+                print("[INFO] Уже сохранённые эмбеддинги останутся в базе; повторный запуск продолжит с пропуском готовых.")
         print(f"[OK] Резервная копия: {backup}")
     finally:
         app.store.db.close()
