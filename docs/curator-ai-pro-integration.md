@@ -101,3 +101,17 @@ negative training label. A positive rating is added to the positive reference
 set. The displayed value is a similarity-based retrieval score, not a
 calibrated probability that the user will like the photo. This mode leaves the
 legacy model and its historical ratings unchanged.
+
+
+## Android folder and preview recovery
+
+On panel startup, the app reuses an existing direct child folder named
+`Liked` (case-insensitive) or creates `<source>/Liked`. It does the same
+for `Disliked`. These are public folders in the gallery root so they can be
+opened from Android's file manager. The normal gallery scan excludes both
+label folders, so their contents are not treated as unlabelled candidates.
+The panel folder picker includes these folders and preselects the Liked folder.
+
+The panel image endpoint now reports decode failures to Termux and the browser
+shows an explicit preview error instead of leaving a blank image area. It does
+not alter or rewrite the original image file.
