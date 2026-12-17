@@ -2102,7 +2102,12 @@ def run_job(app, args):
     before = store.db.execute(count).fetchone()[0]
     message = "Модель обучена."
     try:
-        if act == "liked-search":
+        if act == "scan":
+            set_status("Сканирую новые фото во всех вложенных папках…")
+            ok = scan(app)
+            message = ("Сканирование завершено; новые фото добавлены в индекс."
+                       if ok else "Сканирование не выполнено; проверьте путь и доступ.")
+        elif act == "liked-search":
             selected = Path(args.folder).expanduser() if args.folder else None
             if selected is None:
                 raise ValueError("Не выбрана папка с лайками.")
@@ -2178,9 +2183,9 @@ img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:1
 <button id="best_mode">⭐ Лучшие фото</button></div>
 <div class="row"><button id="liked_search">❤️ Искать по моим лайкам</button></div>
 <div class="row one threshold">
-<label for="min_score">Порог интереса: <output id="min_score_value">8.0</output>/10</label>
+<label for="min_score">Порог для «Лучших» и поиска по лайкам: <output id="min_score_value">8.0</output>/10</label>
 <input id="min_score" type="range" min="0" max="10" step="0.5" value="8">
-<small>Ниже порог — больше фотографий; выше порог — строже отбор.</small>
+<small>Ниже порог — больше совпадений; выше порог — строже отбор.</small>
 </div>
 <div class="row"><button id="fix">🛠 Проверить спорные</button></div>
 <div id="stats">загрузка…</div><div id="job"></div><div id="msg"></div>
@@ -2545,43 +2550,33 @@ class Panel:
                 "focus": self.app.focus, "min_score": self.min_score}
 
     def scan_folders(self):
-        """List nested gallery folders by relative path and count their images."""
-        rows = []
-        excluded = {"review", "liked", "disliked", "unpleasure"}
+        """Single-pass recursive folder inventory; counts include descendants."""
         root = self.app.source
-        stack = [root]
+        excluded = {"review", "liked", "disliked", "unpleasure"}
+        counts = {}
+        stack = [(root, "")]
         while stack:
-            parent = stack.pop()
+            parent, relative_parent = stack.pop()
             try:
-                entries = sorted(os.scandir(parent),
-                                 key=lambda e: e.name.casefold(), reverse=True)
+                with os.scandir(parent) as entries:
+                    for entry in entries:
+                        if entry.name.startswith(".") or entry.name.startswith("_"):
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name.casefold() in excluded:
+                                continue
+                            relative = (relative_parent + "/" + entry.name).strip("/")
+                            counts.setdefault(relative, 0)
+                            stack.append((Path(entry.path), relative))
+                        elif os.path.splitext(entry.name)[1].lower() in EXTENSIONS:
+                            if relative_parent:
+                                parts = relative_parent.split("/")
+                                for index in range(1, len(parts) + 1):
+                                    ancestor = "/".join(parts[:index])
+                                    counts[ancestor] = counts.get(ancestor, 0) + 1
             except OSError:
                 continue
-            for entry in entries:
-                if (entry.name.startswith(".") or entry.name.startswith("_")
-                        or entry.name.casefold() in excluded
-                        or not entry.is_dir(follow_symlinks=False)):
-                    continue
-                folder = Path(entry.path)
-                relative = folder.relative_to(root).as_posix()
-                count, pending = 0, [folder]
-                while pending:
-                    current = pending.pop()
-                    try:
-                        with os.scandir(current) as children:
-                            for child in children:
-                                if child.name.startswith(".") or child.name.startswith("_"):
-                                    continue
-                                if child.is_dir(follow_symlinks=False):
-                                    if child.name.casefold() not in excluded:
-                                        pending.append(Path(child.path))
-                                elif os.path.splitext(child.name)[1].lower() in EXTENSIONS:
-                                    count += 1
-                    except OSError:
-                        continue
-                rows.append((relative, count))
-                stack.append(folder)
-        return sorted(rows, key=lambda row: row[0].casefold())
+        return sorted(counts.items(), key=lambda row: row[0].casefold())
 
     def folders(self):
         return [name for name, _count in self.folder_rows]
@@ -2724,6 +2719,9 @@ class Panel:
 def serve(app, args):
     """Панель доступна только с этого телефона и только по секретной ссылке."""
     panel = Panel(app, args)
+    # Start one incremental recursive scan in the background. Cached photos
+    # are skipped; only new or changed files are decoded and indexed.
+    panel.start("scan")
     token = app.store.get("token") or secrets.token_urlsafe(12)
     app.store.put("token", token)        # ссылка не меняется после перезапуска
     if shutil.which("termux-wake-lock"):
