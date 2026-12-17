@@ -818,8 +818,18 @@ class App:
         self.disliked = self.home / "disliked"
         # Public, easy-to-find label folders inside the gallery root.
         # They are excluded from the normal gallery scan and never modify originals.
-        self.public_liked = self.source / "Liked"
-        self.public_disliked = self.source / "Disliked"
+        def existing_label_folder(label, fallback):
+            if self.source.is_dir():
+                try:
+                    match = next((p for p in self.source.iterdir()
+                                  if p.is_dir() and p.name.casefold() == label.casefold()), None)
+                    if match is not None:
+                        return match
+                except OSError:
+                    pass
+            return fallback
+        self.public_liked = existing_label_folder("Liked", self.source / "Liked")
+        self.public_disliked = existing_label_folder("Disliked", self.source / "Disliked")
         if self.source.is_dir():
             self.public_liked.mkdir(parents=True, exist_ok=True)
             self.public_disliked.mkdir(parents=True, exist_ok=True)
