@@ -93,6 +93,32 @@ class CoreRegressionTests(unittest.TestCase):
         self.assertIn("FROM vision_embeddings WHERE model_id=?", query)
         self.assertIn("SELECT MAX(ts) AS ts FROM ratings", query)
 
+    def test_mobileclip_encode_uses_bounded_256_square_input(self):
+        import numpy as np
+
+        class FakeSession:
+            def __init__(self):
+                self.shape = None
+
+            def run(self, _outputs, inputs):
+                pixels = inputs["pixel_values"]
+                self.shape = pixels.shape
+                return [np.ones((1, 512), dtype=np.float32)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            image_path = Path(tmp) / "wide.jpg"
+            APP.Image.new("RGB", (1600, 900), "blue").save(image_path, quality=90)
+            engine = APP.VisionEngine.__new__(APP.VisionEngine)
+            engine.np = np
+            engine.input_name = "pixel_values"
+            engine.output_name = "image_embeds"
+            engine.session = FakeSession()
+            embedding = engine.encode(image_path)
+            self.assertEqual(engine.session.shape, (1, 3, 256, 256))
+            self.assertEqual(len(embedding), 512 * 4)
+            vector = np.frombuffer(embedding, dtype=np.float32)
+            self.assertAlmostEqual(float(np.linalg.norm(vector)), 1.0, places=5)
+
     def test_mobileclip_embeddings_are_validated(self):
         source = APP_FILE.read_text(encoding="utf-8")
         self.assertIn("vec.size != 512", source)
