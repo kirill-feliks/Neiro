@@ -70,6 +70,26 @@ class CoreRegressionTests(unittest.TestCase):
         self.assertIn('self.min_score', source)
 
 
+    def test_panel_folder_picker_numbers_and_photo_counts(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "gallery"
+            (source / "Liked" / "nested").mkdir(parents=True)
+            (source / "Unpleasure").mkdir()
+            (source / ".hidden").mkdir()
+            (source / "review").mkdir()
+            (source / "Liked" / "one.jpg").write_bytes(b"x")
+            (source / "Liked" / "nested" / "two.png").write_bytes(b"x")
+            (source / "Unpleasure" / "bad.webp").write_bytes(b"x")
+            (source / ".hidden" / "ignored.jpg").write_bytes(b"x")
+            store = APP.Store(Path(tmp) / "test.db")
+            app = SimpleNamespace(store=store, source=source, focus="")
+            panel = APP.Panel(app, SimpleNamespace())
+            self.assertEqual(panel.folder_rows, [("Liked", 2), ("Unpleasure", 1)])
+            self.assertEqual(panel.folders(), ["Liked", "Unpleasure"])
+            store.db.close()
+
+
 class VisionProfileTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
