@@ -3,7 +3,7 @@ name: Curator regression tests
 on:
   push:
     branches:
-      - feature/curator-ai-pro-final
+      - feature/curator-ai-autopilot
   pull_request:
     branches:
       - main
