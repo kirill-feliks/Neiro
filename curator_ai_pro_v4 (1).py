@@ -1783,14 +1783,23 @@ def import_folders(app, plan=None):
     hashes = rated_hashes(app.store)
     session = app.store.next_session()
     added = 0
-    liked = app.liked_from or app.liked
+    liked = app.liked_from or getattr(app, "public_liked", app.liked)
+    disliked = getattr(app, "public_disliked", app.disliked)
+    # Preserve compatibility with older private folders when public label
+    # folders exist but are still empty.
+    if app.liked_from is None and liked.is_dir():
+        if next(walk(str(liked), set()), None) is None and app.liked.is_dir():
+            liked = app.liked
+    if disliked.is_dir():
+        if next(walk(str(disliked), set()), None) is None and app.disliked.is_dir():
+            disliked = app.disliked
     if plan is None and not liked.is_dir():
         print(red(f"Папка не найдена: {liked}"))
         return
     cache = {r[0]: r[1:] for r in db.execute(
         "SELECT path,feats,dhash FROM photos WHERE feats IS NOT NULL AND ver=?",
         (FEATURE_VERSION,))}
-    for folder, score in plan or ((liked, 9.0), (app.disliked, 1.0)):
+    for folder, score in plan or ((liked, 9.0), (disliked, 1.0)):
         if not folder.is_dir():
             print(yellow(f"Папка пропущена, не найдена: {folder}"))
             continue
