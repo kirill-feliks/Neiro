@@ -13,9 +13,16 @@
 - Validates the ONNX input contract and 512-dimensional finite output.
 - Added a panel action to build/resume the visual embedding index.
 - A regularized 512D logistic preference head is trained on MobileCLIP embeddings
-  using manual ratings only; imported folder labels are excluded from this head.
-- The visual head waits for at least 12 explicit likes and 12 explicit dislikes,
+  using manual ratings and imported Liked/Disliked folder labels. Imported labels
+  receive a lower training weight (0.65) than direct manual feedback.
+- The visual head waits for at least 12 positive and 12 negative labeled photos,
   and requires a grouped held-out fold with both classes before activation.
+- Visual indexing is deliberately scoped to paths already present in the ratings
+  table (imported folders and manually rated photos). It no longer sweeps the
+  full 22k-photo source folder by default.
+- The browser panel includes a minimum predicted-score filter (7/10, 8/10,
+  9/10, or 10/10) for the Best Photos mode.
+- Opening the panel no longer automatically launches a full-gallery score pass.
 - It reports held-out accuracy, balanced accuracy, and pairwise ranking accuracy;
   if a valid split cannot be formed, the visual head stays disabled.
 - Fixed score-cache invalidation when the visual preference profile changes.
@@ -62,7 +69,12 @@ No photo scan, photo move, or photo deletion is performed by these tests.
 1. Run the app using its existing source path and database settings.
 2. Run the normal scan only if new photos need indexing.
 3. Rate a balanced set of photos manually (both likes and dislikes).
-4. Use **Build visual index** in the local panel. It is resumable and reads only
-   paths already indexed in the app database under the selected source.
-5. Train and compare held-out ranking metrics. Do not treat predicted likes as
+4. Import the user's **Liked** folder as positive labels and **Disliked** (or
+   **Unpleasure**) as negative labels using the panel's folder selector.
+5. Use **Build visual index**. It processes only imported or manually rated
+   paths, is resumable, and does not traverse the whole gallery.
+6. Train and compare held-out ranking metrics. With only Liked photos, the
+   visual preference head cannot learn a positive-vs-negative boundary; add a
+   representative negative folder or manual dislikes before expecting personal
+   visual ranking to activate. Do not treat predicted likes as
    confirmed labels; only manual ratings are ground truth.
