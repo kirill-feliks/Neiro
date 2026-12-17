@@ -2146,7 +2146,7 @@ class Panel:
         except OSError:
             return rows
         for entry in entries:
-            if (entry.name.startswith(".") or entry.name.casefold() in excluded
+            if (entry.name.startswith(".") or entry.name in excluded
                     or not entry.is_dir(follow_symlinks=False)):
                 continue
             count, stack = 0, [Path(entry.path)]
