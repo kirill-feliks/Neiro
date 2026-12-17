@@ -1152,7 +1152,10 @@ def liked_only_search(app, folder, batch_size=300):
         p = Path(path)
         if not p.is_file():
             continue
-        st = p.stat()
+        try:
+            st = p.stat()
+        except OSError:
+            continue
         cached = db.execute(
             "SELECT size,mtime,model_id FROM vision_embeddings WHERE path=?",
             (path,)).fetchone()
@@ -1170,11 +1173,18 @@ def liked_only_search(app, folder, batch_size=300):
 
     import numpy as np
     positive_rows = db.execute(
-        "SELECT embedding FROM vision_embeddings WHERE model_id=? AND path IN (" +
+        "SELECT path,size,mtime,embedding FROM vision_embeddings "
+        "WHERE model_id=? AND path IN (" +
         ",".join("?" for _ in liked_paths) + ")",
         (engine.MODEL_ID, *sorted(liked_paths))).fetchall()
     vectors = []
-    for (blob,) in positive_rows:
+    for path, size, mtime, blob in positive_rows:
+        try:
+            current = Path(path).stat()
+        except OSError:
+            continue
+        if current.st_size != size or int(current.st_mtime) != mtime:
+            continue
         vec = np.frombuffer(blob, dtype=np.float32)
         if vec.size == 512 and np.isfinite(vec).all():
             norm = float(np.linalg.norm(vec))
@@ -2320,7 +2330,8 @@ class Panel:
                 # Continue automatically only after the user has reviewed the
                 # current batch's eligible results. If a batch has no matches,
                 # pause instead of silently processing the entire gallery.
-                if (root and scored < total and eligible and not eligible_unseen
+                if (root and scored < total
+                        and (scored == 0 or (eligible and not eligible_unseen))
                         and not self.busy()):
                     self.start("liked-search", ("--folder", root))
             return
@@ -2415,7 +2426,7 @@ class Panel:
             scored = len(self.app.store.get("liked_search_scores", {}) or {})
             msg = msg or (f"Пока нет новых фото выше {self.min_score:.0f}/10. "
                           f"Визуально проверено {scored}/{total}. "
-                          "Если индекс не завершён, поиск продолжится следующей партией.")
+                          "Нажми «Искать по моим лайкам», чтобы проверить следующую партию.")
         elif mode == "best" and not self.model:
             msg = msg or "Сначала поставьте несколько своих оценок и обучите модель — тогда появится рейтинг лучших фото."
         elif mode == "best" and not item:
