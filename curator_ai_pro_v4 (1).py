@@ -916,18 +916,33 @@ def get_vision(app):
 
 
 def vision_index(app):
-    """Incrementally cache embeddings; one image at a time, resumable."""
+    """Index only explicitly rated/imported photos; never sweep the whole gallery."""
     engine = get_vision(app)
     db = app.store.db
-    prefix = str(app.source).rstrip("/") + "/"
-    rows = list(db.execute("SELECT path,size,mtime FROM photos WHERE path LIKE ? AND err IS NULL",
-                           (prefix + "%",)))
+    rows = []
+    seen = set()
+    # Liked/Disliked folder imports and later manual ratings are the explicit
+    # training set. This avoids accidentally embedding all 22k gallery images.
+    for (path,) in db.execute(
+            "SELECT DISTINCT path FROM ratings WHERE path IS NOT NULL "
+            "AND origin IN ('import','manual') ORDER BY path"):
+        if path in seen or not Path(path).is_file():
+            continue
+        seen.add(path)
+        try:
+            st = Path(path).stat()
+            rows.append((path, st.st_size, int(st.st_mtime)))
+        except OSError:
+            continue
     todo = []
     for path, size, mtime in rows:
-        cached = db.execute("SELECT size,mtime,model_id FROM vision_embeddings WHERE path=?", (path,)).fetchone()
+        cached = db.execute(
+            "SELECT size,mtime,model_id FROM vision_embeddings WHERE path=?",
+            (path,)).fetchone()
         if not cached or cached != (size, mtime, engine.MODEL_ID):
             todo.append((path, size, mtime))
-    print(f"Vision Engine: {len(todo)} фото требуют анализа; всего в индексе {len(rows)}.")
+    print(f"Vision Engine: {len(todo)} оценённых фото требуют анализа; "
+          f"в обучающей выборке {len(rows)}. Галерея целиком не сканируется.")
     started = time.time()
     for n, (path, size, mtime) in enumerate(todo, 1):
         try:
@@ -939,7 +954,7 @@ def vision_index(app):
             print(yellow(f"Пропуск {Path(path).name}: {str(exc)[:120]}"))
         if n % 20 == 0 or n == len(todo):
             progress(n, len(todo), started, "Vision")
-    print(green("Индекс визуальных признаков сохранён. Можно продолжить позже."))
+    print(green("Индекс оценённых фото сохранён. Можно продолжить позже."))
 
 
 def _fit_vision_linear(rows, epochs=140, seed=17):
@@ -949,8 +964,10 @@ def _fit_vision_linear(rows, epochs=140, seed=17):
     y = np.asarray([row[1] for row in rows], dtype=np.float32)
     positives = max(1, int(y.sum()))
     negatives = max(1, len(y) - positives)
-    weights = np.where(y > 0.5, len(y) / (2.0 * positives),
-                       len(y) / (2.0 * negatives)).astype(np.float32)
+    class_weights = np.where(y > 0.5, len(y) / (2.0 * positives),
+                             len(y) / (2.0 * negatives)).astype(np.float32)
+    source_weights = np.asarray([row[2] for row in rows], dtype=np.float32)
+    weights = class_weights * source_weights
     w = np.zeros(x.shape[1], dtype=np.float32)
     bias = 0.0
     rng = random.Random(seed)
@@ -1001,7 +1018,7 @@ def vision_profile(store, model_id):
     rows = store.db.execute(
         "SELECT v.embedding,r.score,r.dhash,r.ts,v.ts FROM vision_embeddings v "
         "JOIN ratings r ON r.path=v.path "
-        "WHERE v.model_id=? AND r.origin='manual' "
+        "WHERE v.model_id=? AND r.origin IN ('manual','import') "
         "ORDER BY r.ts DESC LIMIT 2500", (model_id,)).fetchall()
     stamp = max((max(float(row[3] or 0), float(row[4] or 0))
                  for row in rows), default=0.0)
@@ -1023,7 +1040,8 @@ def vision_profile(store, model_id):
         norm = float(np.linalg.norm(vec))
         if not math.isfinite(norm) or norm <= 1e-12:
             continue
-        samples.append((vec / norm, label, 1.0, int(hsh, 16)))
+        source_weight = 0.65 if len(rows) and False else 1.0
+        samples.append((vec / norm, label, source_weight, int(hsh, 16)))
     positives = sum(row[1] == 1 for row in samples)
     negatives = len(samples) - positives
     # Need enough examples for both fitting and a meaningful grouped holdout.
@@ -1843,7 +1861,7 @@ def run_job(app, args):
             report(app, open_it=False)
             message = "Графики обновлены: нажмите «Открыть графики»."
         model = load_model(store)
-        if model and act in ("train", "self", "import", "scores", "vision"):
+        if model and act in ("train", "self", "scores"):
             app.focus = ""                # прогнозы нужны для всей базы
             score_all(app, model, "Прогнозы", include_rated=True)
             if act == "scores":
@@ -1871,6 +1889,12 @@ img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:1
 </style><main>
 <div class="row"><button id="teach">🎓 Обучать</button>
 <button id="best_mode">⭐ Лучшие фото</button></div>
+<div class="row one"><select id="min_score">
+<option value="8">Показывать прогноз от 8/10</option>
+<option value="9">Показывать прогноз от 9/10</option>
+<option value="10">Только прогноз 10/10</option>
+<option value="7">Показывать прогноз от 7/10</option>
+</select></div>
 <div class="row"><button id="fix">🛠 Проверить спорные</button></div>
 <div id="stats">загрузка…</div><div id="job"></div><div id="msg"></div>
 <img id="pic" alt="фото"><div id="info"></div>
@@ -1893,7 +1917,7 @@ img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:1
 <p><a id="report" href="#">📊 Открыть графики</a></p></main><script>
 const T=new URLSearchParams(location.search).get('t');
 const $=id=>document.getElementById(id);
-let mode='teach',cur=null,busy=false,working=false;
+let mode='teach',cur=null,busy=false,working=false,minScore=8;
 for(let i=0;i<=10;i++){const b=document.createElement('button');
 b.textContent=i;b.dataset.s=i;$('nums').appendChild(b)}
 $('report').onclick=e=>{e.preventDefault();$('msg').textContent='Строю графики…';
@@ -1938,7 +1962,9 @@ document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)r
  else if(b.dataset.act){$('job').textContent='⏳ Запускаю…';
   call('/act',{mode,act:b.dataset.act}).then(()=>working=true)}
  else if(b.dataset.s!==undefined&&cur)call('/rate',{mode,id:cur.id,score:b.dataset.s})});
-call('/next',{mode});poll();
+$('min_score').value=String(minScore);
+$('min_score').onchange=()=>{minScore=Number($('min_score').value);call('/next',{mode,min_score:minScore})};
+call('/next',{mode,min_score:minScore});poll();
 </script></html>"""
 
 
@@ -1952,6 +1978,7 @@ class Panel:
         self.queue, self.mode, self.history = [], None, []
         self.items, self.counter, self.rated, self.dirty = {}, 0, 0, False
         self.seen_best = set()
+        self.min_score = 8.0
         score_data = app.store.get("scores") or {}
         self.scores = (score_data.get("s", {}) if self.model and
                        score_data.get("stamp") == self.model.d.get("stamp") else {})
@@ -2036,7 +2063,7 @@ class Panel:
             # Режим «Лучшие» показывает только верх рейтинга; «спорные»
             # оставляет прежний порядок уверенных/неуверенных прогнозов.
             if self.mode == "best":
-                ranked = [i for i in ranked if i["score"] >= 6.0]
+                ranked = [i for i in ranked if i["score"] >= self.min_score]
             for item in ranked:
                 if self.mode == "best" and item["path"] in self.seen_best:
                     continue
@@ -2050,8 +2077,13 @@ class Panel:
         else:
             self.queue = build_queue(self.app, self.model, items=items)
 
-    def reply(self, mode, msg=""):
+    def reply(self, mode, msg="", min_score=None):
         self.collect()
+        if min_score is not None:
+            try:
+                self.min_score = max(0.0, min(10.0, float(min_score)))
+            except (TypeError, ValueError):
+                pass
         # новая модель готова: следующая очередь уже по её прогнозам
         if mode != self.mode or self.fresh:
             self.mode, self.queue, self.fresh = mode, [], False
@@ -2087,7 +2119,8 @@ class Panel:
         elif mode == "best" and not item:
             msg = msg or "Пока нет новых фото с прогнозом от 6/10. Оцените ещё фотографии или добавьте новые."
         return {"stats": stats, "msg": msg, "item": item,
-                "folders": self.folders(), "focus": self.app.focus}
+                "folders": self.folders(), "focus": self.app.focus,
+                "min_score": self.min_score}
 
     def folders(self):
         try:
@@ -2107,7 +2140,7 @@ class Panel:
         msg = f"Ищу только в папке {name}." if name else "Ищу во всех папках."
         if name.startswith("_") or name.casefold() in ("liked", "disliked", "unpleasure"):
             msg = "Эта папка только для обучения, фото из неё не отбираются."
-        return self.reply(data["mode"], msg)
+        return self.reply(data["mode"], msg, data.get("min_score"))
 
     def rate(self, data):
         item = self.items.get(int(data["id"]))
@@ -2170,12 +2203,6 @@ def serve(app, args):
     if shutil.which("termux-wake-lock"):
         subprocess.run(["termux-wake-lock"], check=False)
     lock = threading.Lock()
-    if panel.model:
-        total_indexed = app.store.db.execute(
-            "SELECT COUNT(*) FROM photos WHERE feats IS NOT NULL AND ver=?",
-            (FEATURE_VERSION,)).fetchone()[0]
-        if len(panel.scores) < total_indexed:
-            panel.start("scores")          # прогнозы для всей коллекции, в фоне
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
