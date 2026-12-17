@@ -1777,7 +1777,8 @@ def import_folders(app, plan=None):
             print(yellow(f"Папка пропущена, не найдена: {folder}"))
             continue
         files = [f for f in walk(str(folder), set())
-                 if file_key(f[1], f[2]) not in known]
+                 if known_by_path.get(f[0]) not in (
+                     legacy_file_key(f[1], f[2]), file_key(f[1], f[2], f[0]))]
         started = time.time()
         def quick_extract(item):          # уже сканированное не читаем снова
             if item[0] in cache:
