@@ -302,5 +302,44 @@ class VisionProfileTests(unittest.TestCase):
         self.assertGreater(refreshed["stamp"], profile["stamp"])
 
 
+class ReadOnlyPreflightTests(unittest.TestCase):
+    def test_preflight_store_discards_cache_writes(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "neiro_preflight_under_test", ROOT / "tools" / "neiro_preflight.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as tmp:
+            import sqlite3
+            db = sqlite3.connect(Path(tmp) / "readonly.db")
+            db.execute("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT)")
+            db.execute("INSERT INTO meta VALUES('existing', '123')")
+            db.commit()
+            store = module.ReadOnlyStore(db)
+            self.assertEqual(store.get("existing"), 123)
+            store.put("new_cache", {"should": "not persist"})
+            self.assertIsNone(db.execute(
+                "SELECT v FROM meta WHERE k='new_cache'").fetchone())
+            db.close()
+
+    def test_preflight_uses_sqlite_read_only_uri(self):
+        import importlib.util
+        import sqlite3
+        spec = importlib.util.spec_from_file_location(
+            "neiro_preflight_under_test_ro", ROOT / "tools" / "neiro_preflight.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "readonly.db"
+            writable = sqlite3.connect(path)
+            writable.execute("CREATE TABLE sample(value INTEGER)")
+            writable.commit()
+            writable.close()
+            readonly = module.connect_readonly(path)
+            with self.assertRaises(sqlite3.OperationalError):
+                readonly.execute("INSERT INTO sample VALUES(1)")
+            readonly.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
