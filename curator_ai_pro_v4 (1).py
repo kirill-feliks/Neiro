@@ -435,18 +435,18 @@ def scan(app):
                         progress(done, len(todo), started, "Скан")
                 db.commit()
 
-    # чистим записи об исчезнувших файлах (только внутри источника)
+    # Never delete stale index rows during a scan. Android storage permissions
+    # and scoped-storage visibility can be temporarily incomplete; a partial
+    # directory listing must not erase previously indexed metadata.
     prefix = str(source).rstrip("/") + "/"
-    gone = [(p,) for p in known if p.startswith(prefix) and p not in seen]
-    if seen:            # пустой результат = возможно, отвалился доступ
-        db.executemany("DELETE FROM photos WHERE path=?", gone)
-        db.commit()
+    missing = sum(1 for p in known if p.startswith(prefix) and p not in seen)
     spent = time.time() - started
     box("Скан завершён", [
         f"Найдено фото:   {len(seen)}",
         f"Из кэша:        {green(cached)}  перемещённых: {moved}",
         f"Обработано:     {done}  ({done / spent if done and spent else 0:.0f}/с)",
         f"Битых:          {red(broken) if broken else 0}",
+        f"Нет в текущем обходе (записи сохранены): {missing}",
     ])
     return True
 
@@ -838,7 +838,8 @@ class App:
             folder.mkdir(parents=True, exist_ok=True)
         self.focus = self.store.get("focus", "")     # где искать ("" = везде)
         self.workers = max(1, min(args.workers, 3))
-        self.move = args.move
+        # Retained only for CLI compatibility; original files are never moved.
+        self.move = False
         self.liked_from = (Path(args.liked_from).expanduser().resolve()
                            if args.liked_from else None)
         # Сначала сохраняем привычный путь проекта. Если там модели нет,
@@ -1463,8 +1464,8 @@ def build_queue(app, model, limit=60, items=None):
     return queue
 
 
-def transfer(source, folder, move):
-    """Копия/перенос без перезаписи чужих файлов; дата файла сохраняется."""
+def transfer(source, folder):
+    """Безопасная копия; исходный файл никогда не удаляется и не перемещается."""
     target = folder / source.name
     number = 1
     while target.exists():
@@ -1481,8 +1482,6 @@ def transfer(source, folder, move):
         os.utime(target, (stat.st_atime, stat.st_mtime))
     except OSError:
         pass                                # некоторые карты это запрещают
-    if move:
-        source.unlink()
     return target
 
 
@@ -1499,19 +1498,17 @@ def apply_rating(app, item, score, session, model):
     path = Path(item["path"])
     folder = (app.liked if score >= STRONG_PLUS
               else app.disliked if score <= STRONG_MINUS else None)
-    target, moved = None, False
+    target = None
     if folder and path.parent != folder:
-        # копии из review переносим; оригиналы только копируем (или --move)
-        moved = app.move or app.review in path.parents
+        # Always create a copy. Original gallery files are never moved or deleted.
         try:
-            target = transfer(path, folder, moved)
+            target = transfer(path, folder)
         except OSError as exc:
-            print(red(f"Не удалось перенести файл: {exc}"))
-            moved = False
-    add_rating(app.store, item, str(target if moved and target else path),
+            print(red(f"Не удалось скопировать файл: {exc}"))
+    add_rating(app.store, item, str(target if target else path),
                score, session, item["score"] if model else None, "manual")
-    # If a reviewed file is moved into liked/disliked, keep its visual vector linked.
-    if target and moved:
+    # Keep a cached visual vector linked to the new label-folder copy.
+    if target:
         row = app.store.db.execute(
             "SELECT size,mtime,embedding,model_id FROM vision_embeddings WHERE path=?",
             (str(path),)).fetchone()
@@ -1524,16 +1521,13 @@ def apply_rating(app, item, score, session, model):
                         (str(target), st.st_size, int(st.st_mtime), row[2], row[3], time.time()))
             except OSError:
                 pass
-    return item, target, moved
+    return item, target, False
 
 
 def undo(app, record):
-    item, target, moved = record
+    item, target, _moved = record
     if target and target.exists():
-        if moved:
-            transfer(target, Path(item["path"]).parent, True)
-        else:
-            target.unlink()
+        target.unlink()
     with app.store.db:
         app.store.db.execute("DELETE FROM ratings WHERE fkey=?", (item["key"],))
         app.store.db.execute("DELETE FROM offered WHERE fkey=?", (item["key"],))
@@ -1722,7 +1716,7 @@ def pick(app, threshold, minimum, maximum, auto):
             source = Path(item["path"])
             name = f"{n:03d}_{item['score']:.1f}_{source.name}"
             try:
-                copy = transfer(source, folder, False).rename(folder / name)
+                copy = transfer(source, folder).rename(folder / name)
             except OSError as exc:
                 print(red(f"Пропущен {source.name}: {exc}"))
                 continue
@@ -2750,7 +2744,7 @@ def build_parser():
     p.add_argument("--review", action="store_true",
                    help="оценивать последний отбор")
     p.add_argument("--move", action="store_true",
-                   help="переносить оригиналы, а не копировать")
+                   help="устаревший флаг; оригиналы всегда только копируются")
     p.add_argument("--workers", type=int, default=2,
                    help="число параллельных обработчиков (для Android обычно 2)")
     return p
