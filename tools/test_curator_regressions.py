@@ -156,7 +156,7 @@ class VisionProfileTests(unittest.TestCase):
     def test_dedicated_liked_search_isolated_from_legacy_ratings(self):
         source = APP_FILE.read_text(encoding="utf-8")
         start = source.index("def liked_only_search(")
-        end = source.index("\\ndef candidates(", start)
+        end = source.index("def candidates(", start)
         search = source[start:end]
         self.assertIn('store.put("liked_only_folder"', search)
         self.assertIn('liked_only_extra_likes', search)
