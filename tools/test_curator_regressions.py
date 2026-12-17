@@ -194,6 +194,16 @@ class CoreRegressionTests(unittest.TestCase):
         self.assertIn("if next_min != self.min_score:", reply)
         self.assertIn("self.queue = []", reply)
 
+    def test_panel_clicks_are_queued_not_dropped_while_busy(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        start = source.index("let mode='teach'")
+        end = source.index("</script>", start)
+        panel_js = source[start:end]
+        self.assertIn("requestQueue=Promise.resolve()", panel_js)
+        self.assertIn("const task=requestQueue.then(run,run)", panel_js)
+        self.assertNotIn("if(busy)return", panel_js)
+        self.assertNotIn("if(!busy)", panel_js)
+
     def test_panel_buttons_have_plain_language_help(self):
         source = APP_FILE.read_text(encoding="utf-8")
         self.assertIn("Plain-language help icons on every action button", source)
