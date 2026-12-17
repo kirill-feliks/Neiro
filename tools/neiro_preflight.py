@@ -89,6 +89,14 @@ def main() -> int:
         return finish(result, args.report)
     check("source_folder", "OK", source)
 
+    try:
+        app = load_app_module()
+    except Exception as exc:
+        check("application_import", "ERROR", f"{type(exc).__name__}: {exc}")
+        result["summary"]["result"] = "ERROR"
+        result["summary"]["errors"] = 1
+        return finish(result, args.report)
+
     liked = source / args.liked
     if not liked.is_dir():
         try:
@@ -99,7 +107,6 @@ def main() -> int:
     liked_files = []
     if liked.is_dir():
         try:
-            app = load_app_module()
             liked_files = list(app.walk(str(liked), set()))
             check("liked_folder", "OK", f"{liked}; files={len(liked_files)}")
         except Exception as exc:
@@ -288,7 +295,7 @@ def finish(result, report_path: str) -> int:
         print(f"Отчёт: {target}")
     else:
         print("\n--- JSON ---\n" + payload)
-    return 1 if summary.get("errors", 0) else 0
+    return 1 if summary.get("errors", 0) or summary.get("result") == "ERROR" else 0
 
 
 if __name__ == "__main__":
