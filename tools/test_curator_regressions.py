@@ -79,6 +79,13 @@ class CoreRegressionTests(unittest.TestCase):
         self.assertIn("if next_min != self.min_score:", reply)
         self.assertIn("self.queue = []", reply)
 
+    def test_panel_buttons_have_plain_language_help(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertIn("Plain-language help icons on every action button", source)
+        self.assertIn("Эталон лайков", source)
+        self.assertIn("Визуальный индекс", source)
+        self.assertIn("Крайние оценки сильнее влияют", source)
+
     def test_panel_has_personal_score_thresholds(self):
         source = APP_FILE.read_text(encoding="utf-8")
         self.assertIn('option value="8"', source)
