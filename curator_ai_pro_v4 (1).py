@@ -1996,7 +1996,7 @@ class Panel:
 
     # ── очередь фото ──
     def refill(self):
-        items = (all_photo_items(self.app) if self.mode == "best"
+        items = (list(all_photo_items(self.app)) if self.mode == "best"
                  else list(candidates(self.app)))
         if self.mode == "best" and self.model:
             # Для глобального топа нельзя ранжировать случайные 500 кадров:
