@@ -138,6 +138,20 @@ def main() -> int:
         result["summary"]["database_counts"] = counts
         check("database_counts", "OK", counts)
 
+        collision = con.execute(
+            "SELECT COUNT(*), COALESCE(SUM(n),0) FROM ("
+            "SELECT COUNT(*) AS n FROM photos GROUP BY size,mtime HAVING COUNT(*)>1)"
+        ).fetchone()
+        result["summary"]["legacy_fingerprint_collisions"] = {
+            "groups": collision[0], "photo_rows_in_groups": collision[1]}
+        check("legacy_fingerprint_collisions", "WARN" if collision[0] else "OK",
+              f"groups={collision[0]}; affected_photo_rows={collision[1]} "
+              "(same size + second-level mtime can collide)")
+
+        rated_paths = con.execute(
+            "SELECT COUNT(DISTINCT path) FROM ratings "
+            "WHERE path IS NOT NULL AND origin IN ('manual','import')"
+        ).fetchone()[0]
         photos = con.execute(
             "SELECT COUNT(*), SUM(CASE WHEN feats IS NOT NULL AND ver=? THEN 1 ELSE 0 END), "
             "SUM(CASE WHEN err IS NOT NULL THEN 1 ELSE 0 END) FROM photos",
@@ -180,7 +194,9 @@ def main() -> int:
         result["summary"]["embedding_rows"] = {
             "total": embed[0], "valid_512d_blobs": embed[1] or 0,
             "current_model": embed[2] or 0,
+            "rated_image_paths": rated_paths,
             "rated_images_with_current_model": joined[0],
+            "estimated_rated_images_missing_embedding": max(0, rated_paths - joined[0]),
             "positive_rated_embeddings": joined[1] or 0,
             "negative_rated_embeddings": joined[2] or 0}
         bad_blobs = embed[0] - (embed[1] or 0)
@@ -250,14 +266,18 @@ def main() -> int:
                 if len(vector) != 2048:
                     raise ValueError(f"Неверный размер эмбеддинга: {len(vector)}")
             avg = sum(timings) / len(timings) if timings else 0.0
+            pending = result["summary"].get("embedding_rows", {}).get(
+                "estimated_rated_images_missing_embedding", 0)
             result["summary"]["onnx_inference"] = {
                 "providers": engine.providers, "samples": len(timings),
                 "seconds_each": [round(x, 3) for x in timings],
                 "average_seconds": round(avg, 3),
-                "estimated_22000_seconds": round(avg * 22000, 1)}
+                "estimated_pending_rated_seconds": round(avg * pending, 1),
+                "estimated_pending_rated_images": pending}
             check("onnx_inference", "OK" if timings else "WARN",
                   f"providers={engine.providers}; samples={len(timings)}; "
-                  f"avg={avg:.3f}s/image; rough 22k estimate={avg*22000/3600:.2f}h")
+                  f"avg={avg:.3f}s/image; rated backlog≈{pending}; "
+                  f"estimate≈{avg*pending/60:.1f}min")
         except Exception as exc:
             check("onnx_inference", "ERROR", f"{type(exc).__name__}: {exc}")
     else:
