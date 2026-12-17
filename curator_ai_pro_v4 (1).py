@@ -2478,7 +2478,8 @@ class Panel:
         rows = []
         excluded = {"review"}
         try:
-            entries = sorted(os.scandir(self.app.source), key=lambda e: e.name.casefold())
+            entries = sorted(os.scandir(self.app.source),
+                             key=lambda e: (e.name.casefold(), e.name != e.name.lower(), e.name))
         except OSError:
             return rows
         for entry in entries:
