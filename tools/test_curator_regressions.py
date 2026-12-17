@@ -36,22 +36,29 @@ class CoreRegressionTests(unittest.TestCase):
             first, second = root / "first.jpg", root / "second.jpg"
             first.write_bytes(b"same-size")
             second.write_bytes(b"same-size")
+            liked = root / "Liked"
+            liked.mkdir()
+            rated_copy = liked / first.name
+            rated_copy.write_bytes(b"same-size")
             import os
-            os.utime(first, (1000, 1000))
-            os.utime(second, (1000, 1000))
+            for path in (first, second, rated_copy):
+                os.utime(path, (1000, 1000))
             size, mtime = first.stat().st_size, int(first.stat().st_mtime)
             store = APP.Store(Path(tmp) / "test.db")
             blob = APP.pack([0.0] * len(APP.NAMES))
             with store.db:
-                for path in (first, second):
-                    store.db.execute(
-                        "INSERT INTO photos VALUES(?,?,?,?,?,?,?,?,?)",
-                        (str(path), size, mtime, APP.FEATURE_VERSION,
-                         blob, "0000000000000000", 100, 100, None))
+                store.db.execute(
+                    "INSERT INTO photos VALUES(?,?,?,?,?,?,?,?,?)",
+                    (str(first), size, mtime, APP.FEATURE_VERSION,
+                     blob, "0000000000000000", 100, 100, None))
+                store.db.execute(
+                    "INSERT INTO photos VALUES(?,?,?,?,?,?,?,?,?)",
+                    (str(second), size, mtime, APP.FEATURE_VERSION,
+                     blob, "0000000000000001", 100, 100, None))
                 store.db.execute(
                     "INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)",
                     (APP.legacy_file_key(size, mtime),
-                     "0000000000000000", str(first), 9.0, blob,
+                     "0000000000000000", str(rated_copy), 9.0, blob,
                      1, 1.0, None, "manual", APP.FEATURE_VERSION))
             app = SimpleNamespace(store=store, source=root, focus="")
             remaining = list(APP.candidates(app))
