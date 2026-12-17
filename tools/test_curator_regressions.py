@@ -257,6 +257,45 @@ class CoreRegressionTests(unittest.TestCase):
             self.assertTrue(copied.is_file())
             self.assertEqual(copied.read_bytes(), source.read_bytes())
 
+    def test_apply_rating_copies_public_label_and_undo_preserves_original(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "gallery"
+            liked, disliked = root / "Liked", root / "Disliked"
+            liked.mkdir(parents=True)
+            disliked.mkdir()
+            store = APP.Store(Path(tmp) / "test.db")
+            app = SimpleNamespace(store=store, liked=Path(tmp) / "private-liked",
+                                  disliked=Path(tmp) / "private-disliked",
+                                  public_liked=liked, public_disliked=disliked)
+            app.liked.mkdir()
+            app.disliked.mkdir()
+            for score, folder in ((9.0, liked), (1.0, disliked)):
+                source = root / f"source-{int(score)}.jpg"
+                source.write_bytes(f"original-{score}".encode())
+                stat = source.stat()
+                key = APP.file_key(stat.st_size, int(stat.st_mtime), str(source))
+                item = {"path": str(source), "key": key, "blob": APP.pack(
+                    [0.0] * len(APP.NAMES)), "dhash": int(score * 100),
+                    "score": 5.0, "w": 10, "h": 10}
+                record = APP.apply_rating(app, item, score, 1, None)
+                row = store.db.execute(
+                    "SELECT path,score,origin FROM ratings WHERE fkey=?", (key,)
+                ).fetchone()
+                self.assertIsNotNone(row)
+                self.assertEqual(row[1:], (score, "manual"))
+                target = Path(row[0])
+                self.assertEqual(target.parent, folder)
+                self.assertEqual(target.read_bytes(), source.read_bytes())
+                self.assertTrue(source.is_file())
+                APP.undo(app, record)
+                self.assertFalse(target.exists())
+                self.assertTrue(source.is_file())
+                self.assertEqual(source.read_bytes(), f"original-{score}".encode())
+                self.assertIsNone(store.db.execute(
+                    "SELECT 1 FROM ratings WHERE fkey=?", (key,)).fetchone())
+            store.db.close()
+
     def test_scan_never_deletes_stale_photo_rows(self):
         source = APP_FILE.read_text(encoding="utf-8")
         start = source.index("def scan(app):")
