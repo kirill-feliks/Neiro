@@ -762,8 +762,7 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
     bad = [p for p, t in zip(final, y) if t < LIKE_LINE][:400]
     pairs = (sum((g > b) + 0.5 * (g == b) for g in good for b in bad)
              / (len(good) * len(bad))) if good and bad else 0.5
-    iq = round(70 + 60 * max(0.0, 2 * pairs - 1) + 20 * min(1.0, len(y) / 600))
-
+ 
     stage(4, "финальное обучение")
     rel = relevance(z, y, wt)
     top = top_features(rel)
@@ -774,7 +773,7 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
         net.fit([[row[j] for j in top] for row in z], y, wt, epochs, seed)
         nets.append(net.state())
     metrics = {"n": len(y), "mae": mae, "base": base, "acc": accuracy,
-               "pairs": pairs, "iq": iq, "seconds": time.time() - started}
+               "pairs": pairs, "seconds": time.time() - started}
     data = {"ver": FEATURE_VERSION, "mean": mean, "std": std, "ridge": ridge,
             "bias": bias, "rel": rel, "top": top, "nets": nets,
             "blend": best_blend, "metrics": metrics, "count": len(y),
@@ -785,7 +784,8 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
         return Model(data)
     store.put("model", data)
     if not quick:
-        store.put("history", (store.get("history", []) + [iq])[-30:])
+        store.put("pairwise_history",
+                  (store.get("pairwise_history", []) + [round(pairs * 100)])[-30:])
     return Model(data)
 
 
@@ -1561,14 +1561,13 @@ def dashboard(app):
     skill = max(0.0, 1 - m["mae"] / m["base"])
     r, n, k = (round(x * 100) for x in model["blend"])
     lines = [
-        f"IQ (условный): {bold(m['iq'])}  {bar(m['iq'] - 70, 80, 16, cyan)}",
-        f"Угадывает да/нет:  {m['acc']:.0%}",
-        f"Верно ранжирует:   {m['pairs']:.0%}  (50% = монетка)",
-        f"Ошибка: ±{m['mae']:.2f} балла (наугад ±{m['base']:.2f})",
-        f"Польза над «наугад»: {bar(skill, 1, 12)} {skill:.0%}",
+        f"Угадывает класс:    {m['acc']:.0%}",
+        f"Ранжирование:       {m['pairs']:.0%}  (50% = случайный порядок)",
+        f"Ошибка оценки:      ±{m['mae']:.2f} балла (база ±{m['base']:.2f})",
+        f"Польза над базой:   {bar(skill, 1, 12)} {skill:.0%}",
         f"Ансамбль: ridge {r}% · сеть {n}% · соседи {k}%",
-        f"Рост IQ: {spark(app.store.get('history', []))}",
-        f"Обучено на {m['n']} за {m['seconds']:.1f} с",
+        f"История ранжирования: {spark(app.store.get('pairwise_history', []))}",
+        f"Обучено на {m['n']} оценках за {m['seconds']:.1f} с",
     ]
     # самая честная метрика: прогноз сделан ДО того, как вы поставили оценку
     live = db.execute("SELECT score,pred FROM ratings WHERE pred IS NOT NULL "
@@ -1707,7 +1706,8 @@ def report(app, open_it=True, web=False):
         except (OSError, ValueError, SyntaxError):
             continue
 
-    kpis = [(m["iq"], "IQ (условный)"), (f'{m["acc"]:.0%}', "угадывает да/нет"),
+    kpis = [(f'{m["pairs"]:.0%}', "ранжирование на отложенных фото"),
+            (f'{m["acc"]:.0%}', "угадывает класс"),
             (m["n"], "оценок в обучении"), (len(items), "ещё не оценено")]
     parts = ["ridge", "нейросеть", "соседи"]
     sections = [
@@ -1717,7 +1717,7 @@ def report(app, open_it=True, web=False):
         ("Кто принимает решение, %",
          svg_bars([round(x * 100) for x in data["blend"]], parts,
                   ["#5b8cff", "#b18cff", "#35d49a"])),
-        ("Рост IQ", svg_line(app.store.get("history", []))),
+        ("История качества ранжирования", svg_line(app.store.get("pairwise_history", []))),
         ("Ваши оценки", svg_bars(counts, range(11), ["#ff6b81"] * 4 +
                                  ["#ffc857"] * 4 + ["#35d49a"] * 3)),
         ("Прогноз по неоценённым фото",
@@ -2049,7 +2049,7 @@ class Panel:
         stats = f"Оценок: {total} · за сегодня: {self.rated}"
         if self.model:
             m = self.model.d["metrics"]
-            stats += f" · точность {m['acc']:.0%} · IQ {m['iq']}"
+            stats += f" · класс {m['acc']:.0%} · ранжирование {m['pairs']:.0%}"
         item = None
         if self.queue:
             top = self.queue[0]
