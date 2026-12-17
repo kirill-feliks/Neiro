@@ -2595,7 +2595,9 @@ class Panel:
                                     counts[ancestor] = counts.get(ancestor, 0) + 1
             except OSError:
                 continue
-        return sorted(counts.items(), key=lambda row: row[0].casefold())
+        return sorted(counts.items(),
+                       key=lambda row: (row[0].casefold(),
+                                        row[0] != row[0].lower(), row[0]))
 
     def folders(self):
         return [name for name, _count in self.folder_rows]
