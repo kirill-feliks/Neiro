@@ -329,8 +329,14 @@ class VisionProfileTests(unittest.TestCase):
         end = source.index('        if data["score"] == "skip":\n            with self.app.store.db:', start)
         handler = source[start:end]
         self.assertIn('record = apply_rating(self.app, item, score, self.session, self.model)', handler)
-        self.assertIn('self.history.append((record, 1))', handler)
+        self.assertIn('self.history.append((("liked_labeled", record, path), 1))', handler)
+        self.assertIn('seen.add(path)', handler)
         self.assertIn('self.app.store.put("liked_search_scores", {})', handler)
+        undo_start = source.index('elif isinstance(record, tuple) and record and record[0] == "liked_labeled":')
+        undo_end = source.index('        else:', undo_start)
+        liked_undo = source[undo_start:undo_end]
+        self.assertIn('undo(self.app, applied_record)', liked_undo)
+        self.assertIn('seen.discard(path)', liked_undo)
         self.assertIn('getattr(app, "public_liked", app.liked)', source)
         self.assertIn('getattr(app, "public_disliked", app.disliked)', source)
         self.assertIn('Liked: {liked_count} · Disliked: {disliked_count}', source)
