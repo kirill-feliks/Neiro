@@ -46,6 +46,7 @@ class CoreRegressionTests(unittest.TestCase):
             size, mtime = first.stat().st_size, int(first.stat().st_mtime)
             store = APP.Store(Path(tmp) / "test.db")
             blob = APP.pack([0.0] * len(APP.NAMES))
+            other_blob = APP.pack([0.1] * len(APP.NAMES))
             with store.db:
                 store.db.execute(
                     "INSERT INTO photos VALUES(?,?,?,?,?,?,?,?,?)",
@@ -54,7 +55,7 @@ class CoreRegressionTests(unittest.TestCase):
                 store.db.execute(
                     "INSERT INTO photos VALUES(?,?,?,?,?,?,?,?,?)",
                     (str(second), size, mtime, APP.FEATURE_VERSION,
-                     blob, "0000000000000001", 100, 100, None))
+                     other_blob, "0000000000000000", 100, 100, None))
                 store.db.execute(
                     "INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)",
                     (APP.legacy_file_key(size, mtime),
