@@ -988,17 +988,18 @@ def vision_profile(store, model_id):
     except ImportError:
         return None
     rows = store.db.execute(
-        "SELECT v.embedding,r.score,r.dhash,r.ts FROM vision_embeddings v "
+        "SELECT v.embedding,r.score,r.dhash,r.ts,v.ts FROM vision_embeddings v "
         "JOIN ratings r ON r.path=v.path "
         "WHERE v.model_id=? AND r.origin='manual' "
         "ORDER BY r.ts DESC LIMIT 2500", (model_id,)).fetchall()
-    stamp = max((float(row[3] or 0) for row in rows), default=0.0)
+    stamp = max((max(float(row[3] or 0), float(row[4] or 0))
+                 for row in rows), default=0.0)
     cached = store.get("vision_ranker")
     if (cached and cached.get("model_id") == model_id
             and cached.get("stamp") == stamp and cached.get("n") == len(rows)):
         return cached
     samples = []
-    for blob, score, hsh, _ts in rows:
+    for blob, score, hsh, _rating_ts, _embedding_ts in rows:
         if score >= LIKE_LINE:
             label = 1
         elif score <= STRONG_MINUS:
@@ -1016,6 +1017,7 @@ def vision_profile(store, model_id):
     negatives = len(samples) - positives
     # Need enough examples for both fitting and a meaningful grouped holdout.
     if positives < 12 or negatives < 12:
+        store.put("vision_ranker", None)
         return None
     folds = make_folds(samples, 5)
     holdout = None
@@ -1030,6 +1032,7 @@ def vision_profile(store, model_id):
             holdout = train_rows, test
             break
     if holdout is None:
+        store.put("vision_ranker", None)
         return None
     train_rows, test_rows = holdout
     test_weights, test_bias = _fit_vision_linear(train_rows, seed=23)
@@ -1143,8 +1146,9 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
     # переобучения Ridge/MLP. Отдельная метка не даёт повторно смешивать
     # уже смешанный прогноз и не оставляет устаревший CLIP-рейтинг.
     vision_stamp = app.store.db.execute(
-        "SELECT COALESCE(MAX(r.ts),0) FROM ratings r JOIN vision_embeddings v "
-        "ON v.path=r.path WHERE v.model_id=?", (VisionEngine.MODEL_ID,)).fetchone()[0]
+        "SELECT COALESCE(MAX(CASE WHEN r.ts > v.ts THEN r.ts ELSE v.ts END),0) "
+        "FROM ratings r JOIN vision_embeddings v ON v.path=r.path "
+        "WHERE v.model_id=?", (VisionEngine.MODEL_ID,)).fetchone()[0]
     same = (bool(model) and cache.get("stamp") == model.d.get("stamp")
             and cache.get("vision_stamp", 0) == vision_stamp)
     known = cache.get("s", {}) if same or cached_only else {}
