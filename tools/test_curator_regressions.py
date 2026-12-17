@@ -484,8 +484,7 @@ class VisionProfileTests(unittest.TestCase):
             candidate_row = (str(candidate), stat.st_size,
                              int(stat.st_mtime))
             all_files = liked_files + [candidate_row]
-            with patch.object(APP, "get_vision", return_value=FakeEngine()), \\
-                 patch.object(APP, "walk", return_value=liked_files):
+            with patch.object(APP, "get_vision", return_value=FakeEngine()), patch.object(APP, "walk", return_value=liked_files):
                 result = APP.liked_only_search(app, liked, batch_size=10)
             self.assertIn("Профиль построен только по 12 лайкам", result)
             self.assertIn(str(candidate), store.get("liked_search_scores"))
