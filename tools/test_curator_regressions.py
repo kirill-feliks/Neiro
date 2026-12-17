@@ -389,6 +389,37 @@ class VisionProfileTests(unittest.TestCase):
         self.assertGreater(refreshed["stamp"], profile["stamp"])
 
 
+class SafeTrainingBackupTests(unittest.TestCase):
+    def test_backup_uses_consistent_sqlite_snapshot(self):
+        import importlib.util
+        import sqlite3
+        spec = importlib.util.spec_from_file_location(
+            "neiro_safe_train_under_test", ROOT / "tools" / "neiro_safe_train.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "curator.db"
+            db = sqlite3.connect(db_path)
+            db.execute("CREATE TABLE photos(path TEXT PRIMARY KEY)")
+            db.execute("CREATE TABLE ratings(fkey TEXT PRIMARY KEY)")
+            db.execute("INSERT INTO photos VALUES('original.jpg')")
+            db.execute("INSERT INTO ratings VALUES('rating-1')")
+            db.commit()
+            backup = module.backup_database(db_path)
+            db.execute("INSERT INTO photos VALUES('after-backup.jpg')")
+            db.commit()
+            db.close()
+            snapshot = sqlite3.connect(backup)
+            self.assertEqual(snapshot.execute("PRAGMA quick_check").fetchone()[0], "ok")
+            self.assertEqual(snapshot.execute("SELECT COUNT(*) FROM photos").fetchone()[0], 1)
+            self.assertEqual(snapshot.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 1)
+            snapshot.close()
+
+    def test_safe_training_script_compiles(self):
+        path = ROOT / "tools" / "neiro_safe_train.py"
+        compile(path.read_text(encoding="utf-8"), str(path), "exec")
+
+
 class ReadOnlyPreflightTests(unittest.TestCase):
     def test_preflight_script_compiles(self):
         path = ROOT / "tools" / "neiro_preflight.py"
