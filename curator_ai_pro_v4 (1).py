@@ -829,6 +829,7 @@ class App:
         model_candidates = [
             Path(args.vision_model).expanduser() if args.vision_model else None,
             Path.home() / "curator_models" / "mobileclip_s2" / "vision_model_int8.onnx",
+            self.source / "models" / "vision_model.onnx",
             self.home / "models" / "vision_model.onnx",
         ]
         self.vision_model = next(
@@ -842,8 +843,9 @@ class App:
 # ─────────────────────── Vision Engine (optional ONNX) ──────────────────────
 class VisionEngine:
     """MobileCLIP-S2 ONNX image encoder; outputs normalized 512D embeddings."""
-    MODEL_ID = "mobileclip-s2-xenova-int8-256"
-    EXPECTED_SHA256 = "584a862f9d0f7a68d7b76e0948b349fe284c1c79352583cc303995e61e5c9528"
+    # Official Xenova MobileCLIP-S2 quantized ONNX variant.
+    MODEL_ID = "mobileclip-s2-xenova-quantized-256"
+    EXPECTED_SHA256 = "16e40c4f6be7111ebc8230d0ae8dce6314a1e5e3ac010584e9c256e7acb7262d"
     def __init__(self, model_path):
         try:
             import numpy as np
