@@ -2204,7 +2204,8 @@ placeholder="Номер папки, например 2">
 <p><a id="report" href="#">📊 Открыть графики</a></p></main><script>
 const T=new URLSearchParams(location.search).get('t');
 const $=id=>document.getElementById(id);
-let mode='teach',cur=null,busy=false,working=false,minScore=8;
+let mode='teach',cur=null,working=false,minScore=8;
+let requestQueue=Promise.resolve(),pendingRequests=0,statusBusy=false;
 for(let i=0;i<=10;i++){const b=document.createElement('button');
 b.textContent=i;b.dataset.s=i;$('nums').appendChild(b)}
 // Plain-language help icons on every action button.
@@ -2245,18 +2246,31 @@ async function api(path,body){
  try{const r=await fetch(path+'?t='+T,{method:'POST',body:JSON.stringify(body),signal:c.signal});
   if(!r.ok)throw 0;return await r.json()}
  finally{clearTimeout(timer)}}
-async function call(path,body){
- if(busy)return;busy=true;$('msg').textContent='Секунду…';
- try{show(await api(path,body))}
- catch(e){$('msg').textContent='Нет связи. Проверьте, что в Termux запущена панель.'}
- busy=false}
+function call(path,body){
+ // Never discard a user's click just because another request is in flight.
+ // Serialize state-changing requests to prevent rating/queue races.
+ pendingRequests++;
+ if(pendingRequests>1)$('msg').textContent='⌛ Запрос принят. В очереди: '+pendingRequests;
+ const run=async()=>{
+  $('msg').textContent=pendingRequests>1?'Выполняю следующий запрос…':'Секунду…';
+  try{show(await api(path,body))}
+  catch(e){$('msg').textContent='Ошибка связи/запроса. Повтори действие; подробности смотри в Termux.'}
+ };
+ const task=requestQueue.then(run,run);
+ requestQueue=task.catch(()=>{});
+ return task.finally(()=>{pendingRequests=Math.max(0,pendingRequests-1)});
+}
 async function poll(){
- if(!busy){try{const d=await api('/status',{});
-  if(d.job)$('job').textContent='⏳ '+d.job+' — лайки ставить можно';
-  else if(working){$('job').textContent='✅ '+d.done;if(!cur)call('/next',{mode})}
-  working=!!d.job}
-  catch(e){$('job').textContent='⚠️ Нет связи, пробую снова…'}}
- setTimeout(poll,1500)}
+ if(!statusBusy){statusBusy=true;
+  try{const d=await api('/status',{});
+   if(d.job)$('job').textContent='⏳ '+d.job+' — можно продолжать оценивать фото; новые задачи встанут в очередь';
+   else if(working){$('job').textContent='✅ '+d.done;if(!cur)call('/next',{mode})}
+   working=!!d.job
+  }catch(e){$('job').textContent='⚠️ Нет связи, пробую снова…'}
+  finally{statusBusy=false}
+ }
+ setTimeout(poll,1500)
+}
 function show(d){
  if(d.folders){fill($('focus'),'🔎 Искать во всех папках',d.folders,d.focus);
   fill($('train_from'),'Выберите папку для обучения',d.folders,$('train_from').value,d.folder_counts,d.liked_folder_name);
@@ -2297,7 +2311,7 @@ for(const [id,label,word] of [['as_like','like','лайки'],['as_dislike','dis
    call('/act',{mode,act:'folder',name,label}).then(()=>working=true)};
 document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
  if(b.id.startsWith('as_'))return;
- if(b.id=='teach'||b.id=='fix'||b.id=='best_mode'){if(!busy){mode=b.id=='best_mode'?'best':b.id;call('/next',{mode})}}
+ if(b.id=='teach'||b.id=='fix'||b.id=='best_mode'){mode=b.id=='best_mode'?'best':b.id;call('/next',{mode})}
  else if(b.id=='undo')call('/undo',{mode});
  else if(b.dataset.act){$('job').textContent='⏳ Запускаю…';
   call('/act',{mode,act:b.dataset.act}).then(()=>working=true)}
