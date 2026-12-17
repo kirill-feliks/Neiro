@@ -1051,7 +1051,26 @@ def vision_profile(store, model_id):
         samples.append((vec / norm, label, source_weight, int(hsh, 16)))
     positives = sum(row[1] == 1 for row in samples)
     negatives = len(samples) - positives
-    # Need enough examples for both fitting and a meaningful grouped holdout.
+    # A dedicated Liked folder is a valid positive-only taste reference.
+    # It cannot learn rejection boundaries, so use a normalized prototype
+    # and label its output as similarity, not calibrated quality.
+    if positives >= 12 and negatives < 12:
+        positive_vectors = [row[0] for row in samples if row[1] == 1]
+        prototype = np.mean(np.asarray(positive_vectors, dtype=np.float32), axis=0)
+        norm = float(np.linalg.norm(prototype))
+        if not math.isfinite(norm) or norm <= 1e-12:
+            store.put("vision_ranker", None)
+            return None
+        prototype /= norm
+        result = {"model_id": model_id, "stamp": stamp, "n": len(rows),
+                  "positive": positives, "negative": negatives,
+                  "mode": "positive_prototype",
+                  "prototype": prototype.astype(float).tolist(),
+                  "weights": [], "bias": 0.0, "metrics": None,
+                  "trained_at": time.time()}
+        store.put("vision_ranker", result)
+        return result
+    # A discriminative ranker requires both classes and grouped holdout.
     if positives < 12 or negatives < 12:
         store.put("vision_ranker", None)
         return None
@@ -1089,12 +1108,24 @@ def vision_affinity(blob, profile):
         return None
     import numpy as np
     vec = np.frombuffer(blob, dtype=np.float32)
+    if vec.size != 512 or not np.isfinite(vec).all():
+        return None
+    norm = float(np.linalg.norm(vec))
+    if not math.isfinite(norm) or norm <= 1e-12:
+        return None
+    vec = vec / norm
+    if profile.get("mode") == "positive_prototype":
+        prototype = np.asarray(profile.get("prototype", []), dtype=np.float32)
+        if prototype.size != 512 or not np.isfinite(prototype).all():
+            return None
+        similarity = float(np.dot(vec, prototype))
+        # Similarity scale for retrieval only; not a probability or photo-quality score.
+        return clamp((similarity - 0.20) * (10.0 / 0.60))
     weights = np.asarray(profile["weights"], dtype=np.float32)
-    if vec.size != 512 or weights.size != 512 or not np.isfinite(vec).all():
+    if weights.size != 512:
         return None
     z = float(np.dot(vec, weights) + profile["bias"])
     probability = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z))))
-    # Персональная оценка предпочтения, а не объективная оценка красоты.
     return clamp(probability * 10.0)
 
 def candidates(app):
@@ -1194,6 +1225,34 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
     profile = vision_profile(app.store, VisionEngine.MODEL_ID)
     vision_rows = {r[0]: r[1] for r in app.store.db.execute(
         "SELECT path,embedding FROM vision_embeddings WHERE model_id=?", (VisionEngine.MODEL_ID,))} if profile else {}
+    # Fast two-stage retrieval: rank with the cached lightweight model first,
+    # then MobileCLIP-encode only the top 300 unembedded candidates. Never
+    # launch a full-gallery ONNX pass from opening the panel.
+    if profile and not cached_only and model:
+        for candidate in items:
+            apply_model(model, candidate)
+        shortlist = sorted(
+            (i for i in items if i["path"] not in vision_rows
+             and Path(i["path"]).is_file()),
+            key=lambda i: -i["score"])[:300]
+        if shortlist:
+            try:
+                engine = get_vision(app)
+                for n, candidate in enumerate(shortlist, 1):
+                    try:
+                        st = Path(candidate["path"]).stat()
+                        emb = engine.encode(candidate["path"])
+                        with app.store.db:
+                            app.store.db.execute(
+                                "INSERT OR REPLACE INTO vision_embeddings VALUES(?,?,?,?,?,?)",
+                                (candidate["path"], st.st_size, int(st.st_mtime),
+                                 emb, engine.MODEL_ID, time.time()))
+                        vision_rows[candidate["path"]] = emb
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        if n == 1:
+                            print(yellow(f"MobileCLIP: {str(exc)[:100]}"))
+            except (ImportError, RuntimeError) as exc:
+                print(yellow(f"Визуальный поиск недоступен: {str(exc)[:120]}"))
     for n, item in enumerate(items, 1):
         item["score"], item["doubt"] = 5.0, random.random()
         from_cache = item["path"] in known
@@ -1202,7 +1261,9 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
             # повторное смешивание на каждом открытии панели искажало рейтинг.
             item["score"], item["doubt"] = known[item["path"]]
         elif model and not cached_only:
-            apply_model(model, item)
+            # Already scored above when building the visual shortlist.
+            if "score" not in item:
+                apply_model(model, item)
             fresh += 1
         if not from_cache:
             affinity = vision_affinity(vision_rows.get(item["path"]), profile) if profile else None
