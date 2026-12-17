@@ -37,6 +37,28 @@ class CoreRegressionTests(unittest.TestCase):
         self.assertIn('default_source = (safe_source if safe_source.is_dir() else', source)
         self.assertNotIn('Path.home() / "CuratorSafePhotos"', source)
 
+    def test_app_creates_public_liked_and_disliked_folders(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "gallery"
+            root.mkdir()
+            home = Path(tmp) / "work"
+            args = SimpleNamespace(
+                db=str(Path(tmp) / "curator.db"), home=str(home),
+                source=str(root), workers=2, move=False,
+                liked_from=None, vision_model=None)
+            app = APP.App(args)
+            self.assertTrue((root / "Liked").is_dir())
+            self.assertTrue((root / "Disliked").is_dir())
+            self.assertEqual(app.public_liked, root / "Liked")
+            app.store.db.close()
+
+    def test_panel_image_preview_has_visible_error_fallback(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertIn("Не удалось показать фото", source)
+        self.assertIn("Превью не удалось:", source)
+        self.assertIn('route == "/img"', source)
+
     def test_mobileclip_fallback_points_to_installed_model(self):
         source = APP_FILE.read_text(encoding="utf-8")
         self.assertIn('Path.home() / "curator_models" / "mobileclip_s2" / "vision_model_int8.onnx"', source)
@@ -107,18 +129,23 @@ class CoreRegressionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "gallery"
             (source / "Liked" / "nested").mkdir(parents=True)
+            (source / "liked").mkdir()
+            (source / "Disliked").mkdir()
             (source / "Unpleasure").mkdir()
             (source / ".hidden").mkdir()
             (source / "review").mkdir()
             (source / "Liked" / "one.jpg").write_bytes(b"x")
             (source / "Liked" / "nested" / "two.png").write_bytes(b"x")
+            (source / "liked" / "three.jpg").write_bytes(b"x")
+            (source / "Disliked" / "bad.jpg").write_bytes(b"x")
             (source / "Unpleasure" / "bad.webp").write_bytes(b"x")
             (source / ".hidden" / "ignored.jpg").write_bytes(b"x")
             store = APP.Store(Path(tmp) / "test.db")
             app = SimpleNamespace(store=store, source=source, focus="")
             panel = APP.Panel(app, SimpleNamespace())
-            self.assertEqual(panel.folder_rows, [("Liked", 2), ("Unpleasure", 1)])
-            self.assertEqual(panel.folders(), ["Liked", "Unpleasure"])
+            self.assertEqual(panel.folder_rows, [
+                ("Disliked", 1), ("Liked", 2), ("Unpleasure", 1), ("liked", 1)])
+            self.assertEqual(panel.folders(), ["Disliked", "Liked", "Unpleasure", "liked"])
             store.db.close()
 
 
