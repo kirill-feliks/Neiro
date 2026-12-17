@@ -53,6 +53,21 @@ class CoreRegressionTests(unittest.TestCase):
             self.assertEqual(app.public_liked, root / "Liked")
             app.store.db.close()
 
+    def test_app_reuses_existing_lowercase_liked_folder(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "gallery"
+            (root / "liked").mkdir(parents=True)
+            home = Path(tmp) / "work"
+            args = SimpleNamespace(
+                db=str(Path(tmp) / "curator.db"), home=str(home),
+                source=str(root), workers=2, move=False,
+                liked_from=None, vision_model=None)
+            app = APP.App(args)
+            self.assertEqual(app.public_liked, root / "liked")
+            self.assertTrue((root / "Disliked").is_dir())
+            app.store.db.close()
+
     def test_panel_image_preview_has_visible_error_fallback(self):
         source = APP_FILE.read_text(encoding="utf-8")
         self.assertIn("Не удалось показать фото", source)
