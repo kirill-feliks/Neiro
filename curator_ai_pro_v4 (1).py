@@ -1958,6 +1958,8 @@ PANEL = """<!doctype html><html lang="ru"><meta charset="utf-8">
 font:15px system-ui,sans-serif}main{max-width:600px;margin:auto}
 button{background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:12px;
 padding:13px 4px;font-size:15px}button.on{background:#5b8cff;border-color:#5b8cff}
+.help{display:inline-block;margin-left:7px;padding:0 4px;border-radius:50%;
+color:#aebbd4;font-size:12px;font-weight:700;opacity:.9;cursor:pointer}
 .row{display:grid;gap:8px;margin:8px 0;grid-template-columns:repeat(2,1fr)}
 .num{grid-template-columns:repeat(6,1fr)}.one{grid-template-columns:1fr}
 select{background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:12px;
@@ -2001,6 +2003,30 @@ const $=id=>document.getElementById(id);
 let mode='teach',cur=null,busy=false,working=false,minScore=8;
 for(let i=0;i<=10;i++){const b=document.createElement('button');
 b.textContent=i;b.dataset.s=i;$('nums').appendChild(b)}
+// Plain-language help icons on every action button.
+const helpText=b=>{
+ if(b.id==='teach')return 'Обучать: показывает фото для твоих оценок. Используй регулярно — личные оценки улучшают модель.';
+ if(b.id==='best_mode')return 'Лучшие фото: показывает кадры с самым высоким прогнозом. Порог 7/8/9/10 меняет строгость отбора.';
+ if(b.id==='fix')return 'Проверить спорные: показывает кадры, в которых модель менее уверена. Твои оценки особенно полезны здесь.';
+ if(b.id==='undo')return 'Отменить: возвращает последнее действие в текущей сессии.';
+ if(b.id==='select_number')return 'Выбрать номер: выбирает папку из списка по её номеру.';
+ if(b.id==='as_like')return 'Эталон лайков: импортирует выбранную папку как понравившиеся фото и строит по ней визуальный профиль вкуса.';
+ if(b.id==='as_dislike')return 'Дизлайки: импортирует выбранную папку как нежелательные примеры. Они помогают отличать подходящие фото от неподходящих.';
+ if(b.dataset.act==='import')return 'Учить на папках: импортирует настроенные папки лайков и дизлайков. Для старта используй выбранную папку Liked.';
+ if(b.dataset.act==='vision')return 'Визуальный индекс: строит MobileCLIP-признаки для оценённых фото. Уже готовые векторы берутся из кэша.';
+ if(b.dataset.act==='self')return 'Самообучение: осторожно улучшает модель по её уверенным прогнозам. Не заменяет твои оценки.';
+ if(b.dataset.act==='train')return 'Обучить: переобучает персональную модель на сохранённых оценках. Для разделения классов нужны и лайки, и дизлайки.';
+ if(b.dataset.act==='pick')return 'Отобрать лучшие: копирует выбранные кадры в отдельную папку review. Оригиналы остаются на месте.';
+ if(b.dataset.s==='skip')return 'Пропустить: не ставит оценку и убирает фото из текущей очереди.';
+ if(b.dataset.s!==undefined)return 'Оценка '+b.dataset.s+'/10: сообщает модели, насколько тебе нравится этот кадр. Крайние оценки сильнее влияют на обучение.';
+ return 'Нажми, чтобы выполнить действие.';
+};
+document.querySelectorAll('button').forEach(b=>{
+ const h=document.createElement('span');h.className='help';h.textContent='ⓘ';
+ h.setAttribute('role','button');h.setAttribute('aria-label','Подсказка');
+ h.addEventListener('click',e=>{e.stopPropagation();alert(helpText(b))});
+ b.appendChild(h);
+});
 $('report').onclick=e=>{e.preventDefault();$('msg').textContent='Строю графики…';
  location.href='/report?t='+T+'&x='+Date.now()};
 function fill(el,first,list,value,counts){const keep=value??el.value;el.textContent='';
