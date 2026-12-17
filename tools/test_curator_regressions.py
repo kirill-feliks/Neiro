@@ -326,7 +326,7 @@ class VisionProfileTests(unittest.TestCase):
     def test_liked_search_feedback_creates_real_supervised_labels(self):
         source = APP_FILE.read_text(encoding="utf-8")
         start = source.index('        if data["mode"] == "liked":')
-        end = source.index('        if data["score"] == "skip":', start)
+        end = source.index('        if data["score"] == "skip":\n            with self.app.store.db:', start)
         handler = source[start:end]
         self.assertIn('record = apply_rating(self.app, item, score, self.session, self.model)', handler)
         self.assertIn('self.history.append((record, 1))', handler)
