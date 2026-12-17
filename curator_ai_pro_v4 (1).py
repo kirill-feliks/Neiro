@@ -1064,7 +1064,8 @@ def vision_profile(store, model_id):
     stamp = max((max(float(row[3] or 0), float(row[4] or 0))
                  for row in rows), default=0.0)
     cached = store.get("vision_ranker")
-    if (cached and cached.get("model_id") == model_id
+    if (cached and cached.get("profile_version") == 2
+            and cached.get("model_id") == model_id
             and cached.get("stamp") == stamp and cached.get("n") == len(rows)):
         return cached
     samples = []
@@ -1096,7 +1097,8 @@ def vision_profile(store, model_id):
             store.put("vision_ranker", None)
             return None
         prototype /= norm
-        result = {"model_id": model_id, "stamp": stamp, "n": len(rows),
+        result = {"profile_version": 2, "enabled": True,
+                  "model_id": model_id, "stamp": stamp, "n": len(rows),
                   "positive": positives, "negative": negatives,
                   "mode": "positive_prototype",
                   "prototype": prototype.astype(float).tolist(),
@@ -1129,7 +1131,12 @@ def vision_profile(store, model_id):
     if metrics is None:
         return None
     weights, bias = _fit_vision_linear(samples, seed=29)
-    result = {"model_id": model_id, "stamp": stamp, "n": len(rows),
+    # Do not let a near-random visual ranker damage the trusted classic ranker.
+    # Enable only after grouped holdout beats a conservative minimum.
+    enabled = (metrics["balanced_accuracy"] >= 0.54
+               and metrics["pairwise"] >= 0.56)
+    result = {"profile_version": 2, "enabled": enabled,
+              "model_id": model_id, "stamp": stamp, "n": len(rows),
               "positive": positives, "negative": negatives,
               "weights": weights.astype(float).tolist(), "bias": bias,
               "metrics": metrics, "trained_at": time.time()}
@@ -1405,6 +1412,8 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
     # Vision ranker включается только после достаточного числа ручных лайков
     # и дизлайков, привязанных к реально закэшированным эмбеддингам.
     profile = vision_profile(app.store, VisionEngine.MODEL_ID)
+    if profile and not profile.get("enabled", True):
+        profile = None
     vision_rows = {r[0]: r[1] for r in app.store.db.execute(
         "SELECT path,embedding FROM vision_embeddings WHERE model_id=?", (VisionEngine.MODEL_ID,))} if profile else {}
     # Fast two-stage retrieval: rank with the cached lightweight model first,
