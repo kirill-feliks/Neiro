@@ -2120,8 +2120,8 @@ img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:1
 <div class="row"><button id="fix">🛠 Проверить спорные</button></div>
 <div id="stats">загрузка…</div><div id="job"></div><div id="msg"></div>
 <img id="pic" alt="фото"><div id="info"></div>
-<div class="row"><button class="no" data-s="1">👎 Дизлайк (1)</button>
-<button class="yes" data-s="9">❤️ Лайк (9)</button></div>
+<div class="row"><button id="dislike_btn" class="no" data-s="1">👎 Дизлайк (1)</button>
+<button id="like_btn" class="yes" data-s="9">❤️ Лайк (9)</button></div>
 <div class="row num" id="nums"></div>
 <div id="hint">В режиме «Лучшие фото» можно поставить свою оценку — она станет главным обучающим сигналом.</div>
 <div class="row"><button data-s="skip">Пропустить</button>
@@ -2202,6 +2202,11 @@ function show(d){
  $('teach').className=mode=='teach'?'on':'';$('fix').className=mode=='fix'?'on':'';
  $('best_mode').className=mode=='best'?'on':'';
  $('liked_search').className=mode=='liked'?'on':'';
+ $('dislike_btn').childNodes[0].nodeValue=mode=='liked'?'Не похоже (не учить)':'👎 Дизлайк (1)';
+ $('like_btn').childNodes[0].nodeValue=mode=='liked'?'❤️ Добавить в лайки':'❤️ Лайк (9)';
+ $('hint').textContent=mode=='liked'
+  ? 'В этом режиме только оценки 6–10 добавляют фото в профиль лайков. Оценки 0–5 и пропуск лишь скрывают фото и не становятся дизлайками.'
+  : 'В режиме «Лучшие фото» можно поставить свою оценку — она станет главным обучающим сигналом.';
  if(cur){$('pic').src='/img?t='+T+'&id='+cur.id;$('info').textContent=cur.text}
  else{$('pic').removeAttribute('src');$('info').textContent='Фото для оценки нет.'}}
 $('focus').onchange=()=>call('/folder',{mode,name:$('focus').value});
