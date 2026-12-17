@@ -248,7 +248,7 @@ IDX_BRIGHT, IDX_SHARP = 0, 16
 
 def dhash(gray):
     """Перцептивный хэш 64 бита: сравниваем соседние пиксели 9x8."""
-    px = gray.resize((9, 8), Image.Resampling.BILINEAR).tobytes()
+    px = gray.resize((9, 8), Image.Resampling.BICUBIC).tobytes()
     bits = 0
     for row in range(8):
         for col in range(8):
@@ -356,23 +356,31 @@ def safe_extract(item):
 
 # ───────────────────────────── 5. Сканирование ──────────────────────────
 def walk(root, skip):
-    """Обход без рекурсии; скрытые папки (.thumbnails) и свои папки мимо."""
-    stack = [root]
+    """Обходит только выбранный корень; игнорирует symlink и выход за root."""
+    root_path = Path(root).resolve()
+    if not root_path.is_dir() or Path(root).is_symlink():
+        raise ValueError("Источник должен быть существующей обычной папкой, не symlink")
+    stack = [root_path]
     while stack:
         folder = stack.pop()
         try:
             with os.scandir(folder) as entries:
                 for e in entries:
-                    if e.name.startswith("."):
+                    if e.name.startswith(".") or e.is_symlink():
+                        continue
+                    candidate = Path(e.path)
+                    try:
+                        resolved = candidate.resolve(strict=True)
+                        resolved.relative_to(root_path)
+                    except (OSError, ValueError):
                         continue
                     if e.is_dir(follow_symlinks=False):
-                        # папки на "_" служебные: прошлые отборы, мусор
-                        if (not e.name.startswith("_")
-                                and Path(e.path).resolve() not in skip):
-                            stack.append(e.path)
-                    elif os.path.splitext(e.name)[1].lower() in EXTENSIONS:
-                        st = e.stat()
-                        yield e.path, st.st_size, int(st.st_mtime)
+                        if not e.name.startswith("_") and resolved not in skip:
+                            stack.append(resolved)
+                    elif (e.is_file(follow_symlinks=False)
+                          and os.path.splitext(e.name)[1].lower() in EXTENSIONS):
+                        st = e.stat(follow_symlinks=False)
+                        yield str(resolved), st.st_size, int(st.st_mtime)
         except OSError as exc:
             print(yellow(f"Нет доступа: {folder} ({exc.strerror})"))
 
@@ -794,16 +802,15 @@ class App:
     def __init__(self, args):
         self.store = Store(Path(args.db).expanduser())
         shared = Path("/storage/emulated/0")
-        default_home = ((shared / "JuicyVault") if (shared / "JuicyVault").is_dir()
-                        else (shared / "Curator" if os.access(shared, os.W_OK)
-                              else Path.home() / "Curator"))
+        default_home = (shared / "Curator" if os.access(shared, os.W_OK)
+                        else Path.home() / "Curator")
         self.home = Path(args.home or self.store.get("home")
                          or default_home).expanduser().resolve()
-        safe_source = shared / "JuicyVault" / "SAFE_PHOTOS"
-        default_source = (safe_source if safe_source.is_dir() else
-                          (shared / "DCIM" if shared.is_dir() else Path.cwd()))
+        # Privacy-first default: never silently scan DCIM, cwd, or the whole gallery.
+        default_source = Path.home() / "CuratorSafePhotos"
         self.source = Path(args.source or self.store.get("source")
                            or default_source).expanduser().resolve()
+        self.source.mkdir(parents=True, exist_ok=True)
         self.store.put("home", str(self.home))
         self.store.put("source", str(self.source))
         self.review = self.home / "review"
@@ -817,53 +824,49 @@ class App:
         self.move = args.move
         self.liked_from = (Path(args.liked_from).expanduser().resolve()
                            if args.liked_from else None)
-        self.vision_model = Path(args.vision_model or (self.home / "models" / "vision_model.onnx")).expanduser().resolve()
+        self.vision_model = Path(args.vision_model or (Path.home() / "curator_models" / "mobileclip_s2" / "vision_model_int8.onnx")).expanduser().resolve()
         self.vision = None
 
 
 
 # ─────────────────────── Vision Engine (optional ONNX) ──────────────────────
 class VisionEngine:
-    """MobileCLIP-compatible ONNX image encoder. Model weights are user-supplied."""
-    MODEL_ID = "mobileclip-s2-xenova-int8-256"
+    """Validated MobileCLIP-S2 ONNX image encoder."""
+    MODEL_ID = "mobileclip-s2-xenova-int8-256-r586c3114"
+    EXPECTED_SHA256 = "584a862f9d0f7a68d7b76e0948b349fe284c1c79352583cc303995e61e5c9528"
     def __init__(self, model_path):
         try:
             import numpy as np
             import onnxruntime as ort
         except ImportError as exc:
-            raise RuntimeError("Для Vision Engine нужны numpy и onnxruntime. "
-                               "Если onnxruntime недоступен в Termux, этот режим пока не запустится.") from exc
+            raise RuntimeError("Для Vision Engine нужны numpy и onnxruntime.") from exc
         if not model_path.is_file():
             raise RuntimeError(f"Не найден ONNX-файл визуальной модели: {model_path}")
+        digest = hashlib.sha256(model_path.read_bytes()).hexdigest()
+        if digest != self.EXPECTED_SHA256:
+            raise RuntimeError("SHA-256 ONNX-файла не совпадает с проверенной MobileCLIP-S2 INT8.")
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 2
         opts.inter_op_num_threads = 1
         opts.enable_mem_pattern = False
         self.np = np
+        providers = [p for p in ("XnnpackExecutionProvider", "NnapiExecutionProvider",
+                                 "CPUExecutionProvider") if p in ort.get_available_providers()]
         self.session = ort.InferenceSession(str(model_path), sess_options=opts,
-                                            providers=["CPUExecutionProvider"])
-        self.input_name = self.session.get_inputs()[0].name
-        self.output_name = self.session.get_outputs()[0].name
-
-    def encode(self, path):
-        np = self.np
-        with Image.open(path) as im:
-            im = ImageOps.exif_transpose(im).convert("RGB")
-            w, h = im.size
-            scale = 256 / min(w, h)
-            im = im.resize((max(256, round(w*scale)), max(256, round(h*scale))), Image.Resampling.BILINEAR)
-            left, top = (im.width-256)//2, (im.height-256)//2
-            im = im.crop((left, top, left+256, top+256))
-            x = np.asarray(im, dtype=np.float32) / 255.0
-        # Xenova MobileCLIP-S2 preprocessor: rescale to [0,1], no mean/std normalization.
-        x = x.transpose(2, 0, 1)[None, ...].astype(np.float32)
-        out = self.session.run([self.output_name], {self.input_name: x})[0]
-        vec = np.asarray(out, dtype=np.float32).reshape(-1)
-        norm = float(np.linalg.norm(vec))
-        if not norm:
-            raise RuntimeError("Визуальная модель вернула нулевой вектор")
-        vec /= norm
-        return array("f", vec.tolist()).tobytes()
+                                            providers=providers or None)
+        inputs, outputs = self.session.get_inputs(), self.session.get_outputs()
+        if len(inputs) != 1 or len(outputs) != 1:
+            raise RuntimeError("Неожиданная структура ONNX: ожидается один вход и один выход.")
+        inp, out = inputs[0], outputs[0]
+        if inp.name != "pixel_values" or inp.type != "tensor(float)":
+            raise RuntimeError(f"Неподдерживаемый вход модели: {inp.name}, {inp.type}")
+        if len(inp.shape) != 4 or inp.shape[1:] != [3, 256, 256]:
+            raise RuntimeError(f"Неверная форма входа MobileCLIP: {inp.shape}")
+        if out.name != "image_embeds" or out.type != "tensor(float)":
+            raise RuntimeError(f"Неподдерживаемый выход модели: {out.name}, {out.type}")
+        if len(out.shape) != 2 or out.shape[1] != 512:
+            raise RuntimeError(f"Ожидался embedding 512D, получено: {out.shape}")
+        self.input_name, self.output_name = inp.name, out.name
 
 
 def get_vision(app):
