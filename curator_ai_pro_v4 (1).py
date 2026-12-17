@@ -385,6 +385,13 @@ def scan(app):
         return False
     db = app.store.db
     skip = {p.resolve() for p in (app.review, app.liked, app.disliked)}
+    # User-provided label folders are training data, not gallery candidates.
+    label_names = {"liked", "disliked", "unpleasure"}
+    try:
+        skip.update(p.resolve() for p in source.iterdir()
+                    if p.is_dir() and p.name.casefold() in label_names)
+    except OSError:
+        pass
     known = {row[0]: row[1:] for row in
              db.execute("SELECT path,size,mtime,ver FROM photos")}
     seen, todo, cached, moved = set(), [], 0, 0
@@ -2096,7 +2103,7 @@ class Panel:
         self.app.store.put("focus", name)
         self.queue = []
         msg = f"Ищу только в папке {name}." if name else "Ищу во всех папках."
-        if name.startswith("_") or name in ("liked", "disliked"):
+        if name.startswith("_") or name.casefold() in ("liked", "disliked", "unpleasure"):
             msg = "Эта папка только для обучения, фото из неё не отбираются."
         return self.reply(data["mode"], msg)
 
