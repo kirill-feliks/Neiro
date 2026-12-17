@@ -170,7 +170,7 @@ class VisionProfileTests(unittest.TestCase):
     def test_liked_only_feedback_never_adds_negative_labels(self):
         source = APP_FILE.read_text(encoding="utf-8")
         start = source.index('        if data["mode"] == "liked":')
-        end = source.index('        if data["score"] == "skip":', start)
+        end = source.index('            self.history.append((("liked_only"', start)
         handler = source[start:end]
         self.assertIn('was_like = score >= LIKE_LINE', handler)
         self.assertIn('if was_like:', handler)
