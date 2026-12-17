@@ -816,6 +816,13 @@ class App:
         self.review = self.home / "review"
         self.liked = self.home / "liked"
         self.disliked = self.home / "disliked"
+        # Public, easy-to-find label folders inside the gallery root.
+        # They are excluded from the normal gallery scan and never modify originals.
+        self.public_liked = self.source / "Liked"
+        self.public_disliked = self.source / "Disliked"
+        if self.source.is_dir():
+            self.public_liked.mkdir(parents=True, exist_ok=True)
+            self.public_disliked.mkdir(parents=True, exist_ok=True)
         self.status_file = Path(args.db).expanduser().with_suffix(".status")
         for folder in (self.review, self.liked, self.disliked):
             folder.mkdir(parents=True, exist_ok=True)
@@ -2119,7 +2126,8 @@ img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:1
 </select></div>
 <div class="row"><button id="fix">🛠 Проверить спорные</button></div>
 <div id="stats">загрузка…</div><div id="job"></div><div id="msg"></div>
-<img id="pic" alt="фото"><div id="info"></div>
+<img id="pic" alt="Фото появится здесь" style="display:none"><div id="info">Загрузка фотографии…</div>
+<div id="liked_path" style="color:#93a0bb;font-size:12px;margin:6px 2px"></div>
 <div class="row"><button id="dislike_btn" class="no" data-s="1">👎 Дизлайк (1)</button>
 <button id="like_btn" class="yes" data-s="9">❤️ Лайк (9)</button></div>
 <div class="row num" id="nums"></div>
@@ -2173,7 +2181,7 @@ document.querySelectorAll('button').forEach(b=>{
 });
 $('report').onclick=e=>{e.preventDefault();$('msg').textContent='Строю графики…';
  location.href='/report?t='+T+'&x='+Date.now()};
-function fill(el,first,list,value,counts){const keep=value??el.value;el.textContent='';
+function fill(el,first,list,value,counts,preferred){const keep=value||el.value||preferred||'';el.textContent='';
  el.add(new Option(first,''));list.forEach((n,i)=>{
   const suffix=counts?' — '+(counts[n]??0)+' фото':'';
   const label=counts?(i+1)+'. '+n+suffix:'📁 '+n;
@@ -2197,7 +2205,8 @@ async function poll(){
  setTimeout(poll,1500)}
 function show(d){
  if(d.folders){fill($('focus'),'🔎 Искать во всех папках',d.folders,d.focus);
-  fill($('train_from'),'Выберите папку для обучения',d.folders,$('train_from').value,d.folder_counts)}
+  fill($('train_from'),'Выберите папку для обучения',d.folders,$('train_from').value,d.folder_counts,d.liked_folder_name);
+  $('liked_path').textContent='Папка лайков: '+(d.liked_folder_path||'')}
  $('msg').textContent=d.msg||'';$('stats').textContent=d.stats;cur=d.item;
  $('teach').className=mode=='teach'?'on':'';$('fix').className=mode=='fix'?'on':'';
  $('best_mode').className=mode=='best'?'on':'';
@@ -2207,11 +2216,15 @@ function show(d){
  $('hint').textContent=mode=='liked'
   ? 'В этом режиме только оценки 6–10 добавляют фото в профиль лайков. Оценки 0–5 и пропуск лишь скрывают фото и не становятся дизлайками.'
   : 'В режиме «Лучшие фото» можно поставить свою оценку — она станет главным обучающим сигналом.';
- if(cur){$('pic').src='/img?t='+T+'&id='+cur.id;$('info').textContent=cur.text}
- else{$('pic').removeAttribute('src');$('info').textContent='Фото для оценки нет.'}}
+ if(cur){
+  $('pic').style.display='block';$('info').textContent=cur.text;
+  $('pic').onload=()=>{$('pic').style.display='block'};
+  $('pic').onerror=()=>{$('pic').style.display='none';$('info').textContent='Не удалось показать фото. Проверь файл и смотри сообщение в Termux.'};
+  $('pic').src='/img?t='+T+'&id='+cur.id+'&v='+Date.now();
+ } else{$('pic').removeAttribute('src');$('pic').style.display='none';$('info').textContent='Фото для оценки нет.'}}
 $('focus').onchange=()=>call('/folder',{mode,name:$('focus').value});
 $('liked_search').onclick=()=>{
- const name=$('train_from').value;
+ const name=$('train_from').value||'Liked';
  if(!name){$('msg').textContent='Сначала выбери папку с лайками.';return}
  if(!confirm('Использовать только папку '+name+' как эталон твоих лайков? Старые оценки и дизлайки будут проигнорированы.'))return;
  mode='liked';$('job').textContent='⏳ Запускаю отдельный поиск по лайкам…';
@@ -2446,18 +2459,20 @@ class Panel:
         return {"stats": stats, "msg": msg, "item": item,
                 "folders": self.folders(),
                 "folder_counts": {name: count for name, count in self.folder_rows},
+                "liked_folder_name": self.app.public_liked.name,
+                "liked_folder_path": str(self.app.public_liked),
                 "focus": self.app.focus, "min_score": self.min_score}
 
     def scan_folders(self):
         """List direct child folders and count supported images recursively."""
         rows = []
-        excluded = {"review", "liked", "disliked"}
+        excluded = {"review"}
         try:
             entries = sorted(os.scandir(self.app.source), key=lambda e: e.name.casefold())
         except OSError:
             return rows
         for entry in entries:
-            if (entry.name.startswith(".") or entry.name in excluded
+            if (entry.name.startswith(".") or entry.name.casefold() in excluded
                     or not entry.is_dir(follow_symlinks=False)):
                 continue
             count, stack = 0, [Path(entry.path)]
@@ -2628,7 +2643,14 @@ def serve(app, args):
                         path = item["path"] if item else None
                     if not path:
                         return self.send_error(404)
-                    self.send(jpeg(path, 1000), "image/jpeg")
+                    try:
+                        if not Path(path).is_file():
+                            return self.send_error(404, "Файл фотографии не найден")
+                        payload = jpeg(path, 1000)
+                        self.send(payload, "image/jpeg")
+                    except Exception as exc:
+                        print(yellow(f"Превью не удалось: {type(exc).__name__}: {exc}"))
+                        return self.send_error(415, "Не удалось декодировать изображение")
                 elif route == "/report":
                     # Отчёт тяжёлый: формируем его отдельно, не блокируя кнопки.
                     target = app.home / "report.html"
