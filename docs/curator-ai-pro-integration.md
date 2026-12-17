@@ -78,3 +78,26 @@ No photo scan, photo move, or photo deletion is performed by these tests.
    representative negative folder or manual dislikes before expecting personal
    visual ranking to activate. Do not treat predicted likes as
    confirmed labels; only manual ratings are ground truth.
+
+
+## Dedicated positive-only liked search
+
+The panel has a separate **Search by my Likes** mode. It takes the selected
+folder as the only positive reference set and builds a MobileCLIP prototype
+from those images plus any additional images explicitly liked in this mode.
+It does not read the legacy ratings table, imported dislikes, or the legacy
+Ridge/MLP/kNN model.
+
+The mode ranks candidates from the existing photo index by cosine similarity
+to the positive prototype. Previously cached candidate embeddings are scored
+immediately; up to 300 new candidate images are encoded per batch. If a batch
+contains no results above the selected threshold, the mode pauses and waits
+for the user to request another batch instead of silently processing the
+entire gallery. When the current batch's qualifying results have been reviewed,
+the next batch can continue automatically.
+
+A low rating or skip in this mode is only marked as seen; it is not saved as a
+negative training label. A positive rating is added to the positive reference
+set. The displayed value is a similarity-based retrieval score, not a
+calibrated probability that the user will like the photo. This mode leaves the
+legacy model and its historical ratings unchanged.
