@@ -2167,19 +2167,21 @@ color:#aebbd4;font-size:9px;line-height:1;font-weight:700;opacity:.55;cursor:poi
 .row{display:grid;gap:8px;margin:8px 0;grid-template-columns:repeat(2,1fr)}
 .num{grid-template-columns:repeat(6,1fr)}.one{grid-template-columns:1fr}
 select{background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:12px;
-padding:13px;font-size:15px;width:100%}.yes{background:#14533c}.no{background:#5c2030}
+padding:13px;font-size:15px;width:100%}
+.threshold{padding:10px 12px;background:#141a29;border:1px solid #2b3652;border-radius:12px}
+.threshold label{font-weight:600}.threshold input{width:100%;accent-color:#5b8cff}
+.threshold small{color:#93a0bb}.yes{background:#14533c}.no{background:#5c2030}
 img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:14px}
 #job{color:#ffc857;margin:6px 2px}#info,#msg{color:#93a0bb;margin:6px 2px;min-height:20px}a{color:#5b8cff}
 </style><main>
 <div class="row"><button id="teach">🎓 Обучать</button>
 <button id="best_mode">⭐ Лучшие фото</button></div>
 <div class="row"><button id="liked_search">❤️ Искать по моим лайкам</button></div>
-<div class="row one"><select id="min_score">
-<option value="8">Показывать прогноз от 8/10</option>
-<option value="9">Показывать прогноз от 9/10</option>
-<option value="10">Только прогноз 10/10</option>
-<option value="7">Показывать прогноз от 7/10</option>
-</select></div>
+<div class="row one threshold">
+<label for="min_score">Порог интереса: <output id="min_score_value">8.0</output>/10</label>
+<input id="min_score" type="range" min="0" max="10" step="0.5" value="8">
+<small>Ниже порог — больше фотографий; выше порог — строже отбор.</small>
+</div>
 <div class="row"><button id="fix">🛠 Проверить спорные</button></div>
 <div id="stats">загрузка…</div><div id="job"></div><div id="msg"></div>
 <img id="pic" alt="Фото появится здесь" style="display:none"><div id="info">Загрузка фотографии…</div>
@@ -2278,6 +2280,7 @@ function show(d){
  if(d.folders){fill($('focus'),'🔎 Искать во всех папках',d.folders,d.focus);
   fill($('train_from'),'Выберите папку для обучения',d.folders,$('train_from').value,d.folder_counts,d.liked_folder_name);
   $('liked_path').textContent='Папка лайков: '+(d.liked_folder_path||'')}
+ if(Number.isFinite(Number(d.min_score))){minScore=Number(d.min_score);$('min_score').value=String(minScore);$('min_score_value').textContent=minScore.toFixed(1)}
  $('msg').textContent=d.msg||'';$('stats').textContent=d.stats;cur=d.item;
  $('teach').className=mode=='teach'?'on':'';$('fix').className=mode=='fix'?'on':'';
  $('best_mode').className=mode=='best'?'on':'';
@@ -2320,6 +2323,8 @@ document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)r
   call('/act',{mode,act:b.dataset.act}).then(()=>working=true)}
  else if(b.dataset.s!==undefined&&cur)call('/rate',{mode,id:cur.id,score:b.dataset.s})});
 $('min_score').value=String(minScore);
+$('min_score_value').textContent=minScore.toFixed(1);
+$('min_score').oninput=()=>{$('min_score_value').textContent=Number($('min_score').value).toFixed(1)};
 $('min_score').onchange=()=>{minScore=Number($('min_score').value);call('/next',{mode,min_score:minScore})};
 call('/next',{mode,min_score:minScore});poll();
 </script></html>"""
@@ -2335,7 +2340,7 @@ class Panel:
         self.queue, self.mode, self.history = [], None, []
         self.items, self.counter, self.rated, self.dirty = {}, 0, 0, False
         self.seen_best = set()
-        self.min_score = 8.0
+        self.min_score = max(0.0, min(10.0, float(app.store.get("panel_min_score", 8.0))))
         score_data = app.store.get("scores") or {}
         self.scores = (score_data.get("s", {}) if self.model and
                        score_data.get("stamp") == self.model.d.get("stamp") else {})
@@ -2479,6 +2484,7 @@ class Panel:
                 next_min = max(0.0, min(10.0, float(min_score)))
                 if next_min != self.min_score:
                     self.min_score = next_min
+                    self.app.store.put("panel_min_score", next_min)
                     # Never reuse a queue built for the previous threshold.
                     self.queue = []
             except (TypeError, ValueError):
@@ -2539,34 +2545,43 @@ class Panel:
                 "focus": self.app.focus, "min_score": self.min_score}
 
     def scan_folders(self):
-        """List direct child folders and count supported images recursively."""
+        """List nested gallery folders by relative path and count their images."""
         rows = []
-        excluded = {"review"}
-        try:
-            entries = sorted(os.scandir(self.app.source),
-                             key=lambda e: (e.name.casefold(), e.name != e.name.lower(), e.name))
-        except OSError:
-            return rows
-        for entry in entries:
-            if (entry.name.startswith(".") or entry.name.casefold() in excluded
-                    or not entry.is_dir(follow_symlinks=False)):
+        excluded = {"review", "liked", "disliked", "unpleasure"}
+        root = self.app.source
+        stack = [root]
+        while stack:
+            parent = stack.pop()
+            try:
+                entries = sorted(os.scandir(parent),
+                                 key=lambda e: e.name.casefold(), reverse=True)
+            except OSError:
                 continue
-            count, stack = 0, [Path(entry.path)]
-            while stack:
-                folder = stack.pop()
-                try:
-                    with os.scandir(folder) as children:
-                        for child in children:
-                            if child.name.startswith("."):
-                                continue
-                            if child.is_dir(follow_symlinks=False):
-                                stack.append(Path(child.path))
-                            elif os.path.splitext(child.name)[1].lower() in EXTENSIONS:
-                                count += 1
-                except OSError:
+            for entry in entries:
+                if (entry.name.startswith(".") or entry.name.startswith("_")
+                        or entry.name.casefold() in excluded
+                        or not entry.is_dir(follow_symlinks=False)):
                     continue
-            rows.append((entry.name, count))
-        return rows
+                folder = Path(entry.path)
+                relative = folder.relative_to(root).as_posix()
+                count, pending = 0, [folder]
+                while pending:
+                    current = pending.pop()
+                    try:
+                        with os.scandir(current) as children:
+                            for child in children:
+                                if child.name.startswith(".") or child.name.startswith("_"):
+                                    continue
+                                if child.is_dir(follow_symlinks=False):
+                                    if child.name.casefold() not in excluded:
+                                        pending.append(Path(child.path))
+                                elif os.path.splitext(child.name)[1].lower() in EXTENSIONS:
+                                    count += 1
+                    except OSError:
+                        continue
+                rows.append((relative, count))
+                stack.append(folder)
+        return sorted(rows, key=lambda row: row[0].casefold())
 
     def folders(self):
         return [name for name, _count in self.folder_rows]
