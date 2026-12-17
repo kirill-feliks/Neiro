@@ -2742,7 +2742,7 @@ def serve(app, args):
     """Панель доступна только с этого телефона и только по секретной ссылке."""
     panel = Panel(app, args)
     # Start one incremental recursive scan in the background. Cached photos
-    # are skipped; only new or changed files are decoded and indexed.
+    # Cached photos are skipped; only new or changed files are decoded and indexed.
     panel.start("scan")
     token = app.store.get("token") or secrets.token_urlsafe(12)
     app.store.put("token", token)        # ссылка не меняется после перезапуска
