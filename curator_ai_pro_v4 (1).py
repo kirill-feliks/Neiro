@@ -2602,7 +2602,10 @@ class Panel:
             # In liked-search mode, Like and Dislike are real supervised labels.
             # Both labels are copied to the public folders and saved to SQLite.
             record = apply_rating(self.app, item, score, self.session, self.model)
-            self.history.append((record, 1))
+            seen = set(self.app.store.get("liked_search_seen", []))
+            seen.add(path)
+            self.app.store.put("liked_search_seen", sorted(seen))
+            self.history.append((("liked_labeled", record, path), 1))
             self.queue.pop(0)
             self.rated += 1
             self.dirty = True
@@ -2663,6 +2666,15 @@ class Panel:
                 self.app.store.put("liked_search_scores", {})
             self.rated -= was_rating
             self.queue.insert(0, item)
+        elif isinstance(record, tuple) and record and record[0] == "liked_labeled":
+            _kind, applied_record, path = record
+            undo(self.app, applied_record)
+            seen = set(self.app.store.get("liked_search_seen", []))
+            seen.discard(path)
+            self.app.store.put("liked_search_seen", sorted(seen))
+            self.app.store.put("liked_search_scores", {})
+            self.rated -= was_rating
+            self.queue.insert(0, applied_record[0])
         else:
             target = record[1] if isinstance(record, tuple) and len(record) > 1 else None
             if target:
