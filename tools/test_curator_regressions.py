@@ -211,12 +211,18 @@ class CoreRegressionTests(unittest.TestCase):
         self.assertIn("Визуальный индекс", source)
         self.assertIn("Крайние оценки сильнее влияют", source)
 
-    def test_panel_has_personal_score_thresholds(self):
+    def test_panel_has_persistent_range_threshold(self):
         source = APP_FILE.read_text(encoding="utf-8")
-        self.assertIn('option value="8"', source)
-        self.assertIn('option value="9"', source)
-        self.assertIn('option value="10"', source)
+        self.assertIn('id="min_score" type="range" min="0" max="10"', source)
+        self.assertIn("min_score_value", source)
         self.assertIn('self.min_score', source)
+        self.assertIn('"panel_min_score"', source)
+
+    def test_panel_starts_incremental_recursive_scan(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertIn('panel.start("scan")', source)
+        self.assertIn('if act == "scan":', source)
+        self.assertIn("Cached photos", source)
 
 
     def test_panel_folder_picker_numbers_and_photo_counts(self):
