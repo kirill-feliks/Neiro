@@ -946,7 +946,9 @@ def _fit_vision_linear(rows, epochs=140, seed=17):
     bias = 0.0
     rng = random.Random(seed)
     order = list(range(len(y)))
-    l2 = 0.025
+    # SGD visits every sample per epoch, so scale L2 by N to keep its
+    # effective strength stable as the rating set grows.
+    l2 = 0.025 / max(1, len(y))
     for epoch in range(epochs):
         rng.shuffle(order)
         rate = 0.045 / (1.0 + epoch / 90.0)
