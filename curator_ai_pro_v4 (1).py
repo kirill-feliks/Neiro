@@ -2253,6 +2253,7 @@ function call(path,body){
  if(pendingRequests>1)$('msg').textContent='⌛ Запрос принят. В очереди: '+pendingRequests;
  const run=async()=>{
   $('msg').textContent=pendingRequests>1?'Выполняю следующий запрос…':'Секунду…';
+  if(body&&body.mode)mode=body.mode;
   try{show(await api(path,body))}
   catch(e){$('msg').textContent='Ошибка связи/запроса. Повтори действие; подробности смотри в Termux.'}
  };
