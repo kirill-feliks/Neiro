@@ -1620,7 +1620,7 @@ def svg_line(values):
     return (f'<svg viewBox="0 0 340 125"><polyline points="{path}" fill="none" '
             f'stroke="#5b8cff" stroke-width="3"/><circle cx="{x}" cy="{y}" r="5" '
             f'fill="#5b8cff"/><text x="{x}" y="{y - 10}" text-anchor="end">'
-            f'IQ {values[-1]}</text></svg>')
+            f'Ранжирование {values[-1]}%</text></svg>')
 
 
 def short_name(index):
@@ -2050,6 +2050,11 @@ class Panel:
         if self.model:
             m = self.model.d["metrics"]
             stats += f" · класс {m['acc']:.0%} · ранжирование {m['pairs']:.0%}"
+        visual = self.app.store.get("vision_ranker")
+        if visual and visual.get("model_id") == VisionEngine.MODEL_ID:
+            vm = visual.get("metrics", {})
+            if vm:
+                stats += f" · визуальное ранжирование {vm.get('pairwise', 0):.0%}"
         item = None
         if self.queue:
             top = self.queue[0]
@@ -2057,7 +2062,10 @@ class Panel:
             self.items = {self.counter: top}
             text = Path(top["path"]).name
             if self.model:
-                text = f"Прогноз {top['score']:.1f} из 10 · {text}"
+                text = f"Прогноз {top['score']:.1f}/10"
+                if "vision_score" in top:
+                    text += f" · визуальный сигнал {top['vision_score']:.1f}/10"
+                text += f" · {Path(top['path']).name}"
             item = {"id": self.counter, "text": text}
         if mode == "best" and not self.model:
             msg = msg or "Сначала поставьте несколько своих оценок и обучите модель — тогда появится рейтинг лучших фото."
