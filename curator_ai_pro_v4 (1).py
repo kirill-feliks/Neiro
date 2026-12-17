@@ -1128,6 +1128,128 @@ def vision_affinity(blob, profile):
     probability = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z))))
     return clamp(probability * 10.0)
 
+def liked_only_search(app, folder, batch_size=300):
+    """Ищет похожие фото по положительному профилю; старые оценки не читаются."""
+    root = Path(folder).expanduser().resolve()
+    try:
+        root.relative_to(app.source.resolve())
+    except ValueError:
+        raise ValueError("Папка лайков должна находиться внутри исходной галереи.")
+    if not root.is_dir():
+        raise ValueError(f"Папка лайков не найдена: {root}")
+    store, db = app.store, app.store.db
+    store.put("liked_only_folder", str(root))
+    engine = get_vision(app)
+
+    extra_likes = set(store.get("liked_only_extra_likes", []))
+    liked_paths = {str(Path(p).resolve()) for p, _size, _mtime in walk(str(root), set())}
+    liked_paths.update(str(Path(p).resolve()) for p in extra_likes if Path(p).is_file())
+    if len(liked_paths) < 12:
+        raise ValueError("В папке лайков должно быть хотя бы 12 доступных фотографий.")
+
+    # Encode only positive examples. No ratings table or negative labels are consulted.
+    for n, path in enumerate(sorted(liked_paths), 1):
+        p = Path(path)
+        if not p.is_file():
+            continue
+        st = p.stat()
+        cached = db.execute(
+            "SELECT size,mtime,model_id FROM vision_embeddings WHERE path=?",
+            (path,)).fetchone()
+        if cached != (st.st_size, int(st.st_mtime), engine.MODEL_ID):
+            try:
+                emb = engine.encode(path)
+                with db:
+                    db.execute("INSERT OR REPLACE INTO vision_embeddings VALUES(?,?,?,?,?,?)",
+                               (path, st.st_size, int(st.st_mtime), emb,
+                                engine.MODEL_ID, time.time()))
+            except Exception as exc:
+                print(yellow(f"Пропуск лайка {p.name}: {str(exc)[:100]}"))
+        if n % 20 == 0 or n == len(liked_paths):
+            set_status(f"Профиль лайков: {n}/{len(liked_paths)}")
+
+    import numpy as np
+    positive_rows = db.execute(
+        "SELECT embedding FROM vision_embeddings WHERE model_id=? AND path IN (" +
+        ",".join("?" for _ in liked_paths) + ")",
+        (engine.MODEL_ID, *sorted(liked_paths))).fetchall()
+    vectors = []
+    for (blob,) in positive_rows:
+        vec = np.frombuffer(blob, dtype=np.float32)
+        if vec.size == 512 and np.isfinite(vec).all():
+            norm = float(np.linalg.norm(vec))
+            if math.isfinite(norm) and norm > 1e-12:
+                vectors.append(vec / norm)
+    if len(vectors) < 12:
+        raise ValueError(f"Получено только {len(vectors)} пригодных лайков; нужно минимум 12.")
+    prototype = np.mean(np.asarray(vectors, dtype=np.float32), axis=0)
+    norm = float(np.linalg.norm(prototype))
+    if not math.isfinite(norm) or norm <= 1e-12:
+        raise ValueError("Не удалось построить устойчивый профиль лайков.")
+    prototype /= norm
+    profile = {"mode": "positive_prototype", "prototype": prototype.tolist()}
+
+    # Candidate pool comes from the existing photo index. Old dislikes are not
+    # consulted, used as negatives, or used to suppress candidate images.
+    rows = db.execute(
+        "SELECT path,size,mtime FROM photos WHERE feats IS NOT NULL AND ver=?",
+        (FEATURE_VERSION,)).fetchall()
+    candidates_rows = []
+    for path, size, mtime in rows:
+        p = Path(path)
+        try:
+            resolved = str(p.resolve())
+            resolved.relative_to(root)
+            continue
+        except ValueError:
+            pass
+        except OSError:
+            continue
+        if resolved in liked_paths or not p.is_file():
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if st.st_size != size or int(st.st_mtime) != mtime:
+            continue
+        candidates_rows.append((path, size, mtime))
+
+    embeddings = {r[0]: (r[1], r[2], r[3]) for r in db.execute(
+        "SELECT path,size,mtime,embedding FROM vision_embeddings WHERE model_id=?",
+        (engine.MODEL_ID,))}
+    pending = [(p, size, mtime) for p, size, mtime in candidates_rows
+               if p not in embeddings or embeddings[p][:2] != (size, mtime)]
+    random.shuffle(pending)
+    batch = pending[:max(1, min(int(batch_size), 500))]
+    for n, (path, size, mtime) in enumerate(batch, 1):
+        try:
+            emb = engine.encode(path)
+            with db:
+                db.execute("INSERT OR REPLACE INTO vision_embeddings VALUES(?,?,?,?,?,?)",
+                           (path, size, mtime, emb, engine.MODEL_ID, time.time()))
+            embeddings[path] = (size, mtime, emb)
+        except Exception as exc:
+            print(yellow(f"Пропуск кандидата {Path(path).name}: {str(exc)[:100]}"))
+        if n % 20 == 0 or n == len(batch):
+            set_status(f"Поиск по лайкам: {n}/{len(batch)} новых кандидатов")
+
+    scores = {}
+    for path, size, mtime in candidates_rows:
+        entry = embeddings.get(path)
+        if not entry or entry[:2] != (size, mtime):
+            continue
+        affinity = vision_affinity(entry[2], profile)
+        if affinity is not None:
+            scores[path] = [round(float(affinity), 4), size, mtime]
+    store.put("liked_search_scores", scores)
+    store.put("liked_search_total", len(candidates_rows))
+    return (f"Профиль построен только по {len(vectors)} лайкам. "
+            f"Добавлено в индекс кандидатов: {len(batch)}; "
+            f"оценено визуально: {len(scores)}/{len(candidates_rows)}. "
+            "Старые дизлайки и оценки не использовались.")
+
+
 def candidates(app):
     """Ещё не оценённые и не пропущенные фото из источника."""
     db = app.store.db
@@ -1906,7 +2028,14 @@ def run_job(app, args):
     before = store.db.execute(count).fetchone()[0]
     message = "Модель обучена."
     try:
-        if act == "train":
+        if act == "liked-search":
+            selected = Path(args.folder).expanduser() if args.folder else None
+            if selected is None:
+                raise ValueError("Не выбрана папка с лайками.")
+            if not selected.is_absolute():
+                selected = app.source / selected
+            message = liked_only_search(app, selected)
+        elif act == "train":
             if not train(store, verbose=False):
                 message = "Нужно ≥12 разных оценок, включая плохие."
         elif act == "self":
@@ -1970,6 +2099,7 @@ img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:1
 </style><main>
 <div class="row"><button id="teach">🎓 Обучать</button>
 <button id="best_mode">⭐ Лучшие фото</button></div>
+<div class="row"><button id="liked_search">❤️ Искать по моим лайкам</button></div>
 <div class="row one"><select id="min_score">
 <option value="8">Показывать прогноз от 8/10</option>
 <option value="9">Показывать прогноз от 9/10</option>
@@ -2007,7 +2137,8 @@ b.textContent=i;b.dataset.s=i;$('nums').appendChild(b)}
 // Plain-language help icons on every action button.
 const helpText=b=>{
  if(b.id==='teach')return 'Обучать: показывает фото для твоих оценок. Используй регулярно — личные оценки улучшают модель.';
- if(b.id==='best_mode')return 'Лучшие фото: показывает кадры с самым высоким прогнозом. Порог 7/8/9/10 меняет строгость отбора.';
+ if(b.id==='best_mode')return 'Лучшие фото: показывает кадры с самым высоким прогнозом обычной модели.';
+ if(b.id==='liked_search')return 'Отдельный поиск: использует только выбранную папку лайков и твои дополнительные лайки. Старые дизлайки и оценки не участвуют. Обрабатывает галерею партиями до 300 новых фото за запуск.';
  if(b.id==='fix')return 'Проверить спорные: показывает кадры, в которых модель менее уверена. Твои оценки особенно полезны здесь.';
  if(b.id==='undo')return 'Отменить: возвращает последнее действие в текущей сессии.';
  if(b.id==='select_number')return 'Выбрать номер: выбирает папку из списка по её номеру.';
@@ -2061,6 +2192,13 @@ function show(d){
  if(cur){$('pic').src='/img?t='+T+'&id='+cur.id;$('info').textContent=cur.text}
  else{$('pic').removeAttribute('src');$('info').textContent='Фото для оценки нет.'}}
 $('focus').onchange=()=>call('/folder',{mode,name:$('focus').value});
+$('liked_search').onclick=()=>{
+ const name=$('train_from').value;
+ if(!name){$('msg').textContent='Сначала выбери папку с лайками.';return}
+ if(!confirm('Использовать только папку '+name+' как эталон твоих лайков? Старые оценки и дизлайки будут проигнорированы.'))return;
+ mode='liked';$('job').textContent='⏳ Запускаю отдельный поиск по лайкам…';
+ call('/act',{mode,act:'liked-search',name}).then(()=>working=true);
+};
 $('select_number').onclick=()=>{
  const n=Number($('train_number').value), folders=[...$('train_from').options].slice(1);
  if(!Number.isInteger(n)||n<1||n>folders.length){$('msg').textContent='Нет папки с таким номером.';return}
@@ -2151,6 +2289,34 @@ class Panel:
 
     # ── очередь фото ──
     def refill(self):
+        if self.mode == "liked":
+            score_map = self.app.store.get("liked_search_scores", {}) or {}
+            seen = set(self.app.store.get("liked_search_seen", []))
+            rows = self.app.store.db.execute(
+                "SELECT path,size,mtime,feats,dhash,w,h FROM photos WHERE feats IS NOT NULL AND ver=?",
+                (FEATURE_VERSION,)).fetchall()
+            items = []
+            for path, size, mtime, blob, hsh, w, h in rows:
+                entry = score_map.get(path)
+                if not entry or path in seen or not Path(path).is_file():
+                    continue
+                if entry[1:] != [size, mtime]:
+                    continue
+                if entry[0] < self.min_score:
+                    continue
+                items.append({"path": path, "key": file_key(size, mtime),
+                              "blob": blob, "dhash": int(hsh, 16),
+                              "w": w, "h": h, "score": float(entry[0]),
+                              "doubt": 0.0, "vision_score": float(entry[0])})
+            items.sort(key=lambda item: -item["score"])
+            self.queue = items[:60]
+            if not self.queue:
+                root = self.app.store.get("liked_only_folder")
+                total = int(self.app.store.get("liked_search_total", 0) or 0)
+                scored = len(score_map)
+                if root and scored < total and not self.busy():
+                    self.start("liked-search", ("--folder", root))
+            return
         items = (list(all_photo_items(self.app)) if self.mode == "best"
                  else list(candidates(self.app)))
         if self.mode == "best" and self.model:
@@ -2237,7 +2403,13 @@ class Panel:
                     text += f" · визуальный сигнал {top['vision_score']:.1f}/10"
                 text += f" · {Path(top['path']).name}"
             item = {"id": self.counter, "text": text}
-        if mode == "best" and not self.model:
+        if mode == "liked" and not item:
+            total = int(self.app.store.get("liked_search_total", 0) or 0)
+            scored = len(self.app.store.get("liked_search_scores", {}) or {})
+            msg = msg or (f"Пока нет новых фото выше {self.min_score:.0f}/10. "
+                          f"Визуально проверено {scored}/{total}. "
+                          "Если индекс не завершён, поиск продолжится следующей партией.")
+        elif mode == "best" and not self.model:
             msg = msg or "Сначала поставьте несколько своих оценок и обучите модель — тогда появится рейтинг лучших фото."
         elif mode == "best" and not item:
             msg = msg or "Пока нет новых фото с прогнозом от 6/10. Оцените ещё фотографии или добавьте новые."
@@ -2294,6 +2466,27 @@ class Panel:
         item = self.items.get(int(data["id"]))
         if not item or not self.queue or item is not self.queue[0]:
             return self.reply(data["mode"], "Фото уже обработано.")
+        if data["mode"] == "liked":
+            path = item["path"]
+            seen = set(self.app.store.get("liked_search_seen", []))
+            extra = set(self.app.store.get("liked_only_extra_likes", []))
+            if data["score"] == "skip":
+                was_like = False
+            else:
+                score = parse_score(str(data["score"]))
+                if score is None:
+                    return self.reply(data["mode"], "Неверная оценка.")
+                was_like = score >= LIKE_LINE
+                if was_like:
+                    extra.add(path)
+            seen.add(path)
+            self.app.store.put("liked_search_seen", sorted(seen))
+            self.app.store.put("liked_only_extra_likes", sorted(extra))
+            self.history.append((("liked_only", item, was_like), 1 if data["score"] != "skip" else 0))
+            self.queue.pop(0)
+            if was_like:
+                self.app.store.put("liked_search_scores", {})
+            return self.reply(data["mode"])
         if data["score"] == "skip":
             with self.app.store.db:
                 self.app.store.db.execute(
@@ -2324,14 +2517,32 @@ class Panel:
         if not self.history:
             return self.reply(data["mode"], "Отменять нечего.")
         record, was_rating = self.history.pop()
-        undo(self.app, record)
-        self.rated -= was_rating
-        self.queue.insert(0, record[0])
-        self.seen_best.discard(record[0]["path"])
+        if isinstance(record, tuple) and record and record[0] == "liked_only":
+            _kind, item, was_like = record
+            seen = set(self.app.store.get("liked_search_seen", []))
+            seen.discard(item["path"])
+            self.app.store.put("liked_search_seen", sorted(seen))
+            if was_like:
+                extra = set(self.app.store.get("liked_only_extra_likes", []))
+                extra.discard(item["path"])
+                self.app.store.put("liked_only_extra_likes", sorted(extra))
+                self.app.store.put("liked_search_scores", {})
+            self.rated -= was_rating
+            self.queue.insert(0, item)
+        else:
+            undo(self.app, record)
+            self.rated -= was_rating
+            self.queue.insert(0, record[0])
+            self.seen_best.discard(record[0]["path"])
         return self.reply(data["mode"], "Отменено.")
 
     def act(self, data):
         extra = ()
+        if data["act"] == "liked-search":
+            name = data.get("name", "")
+            if name not in self.folders():
+                return self.reply("liked", "Сначала выберите папку с лайками.")
+            extra = ("--folder", name)
         if data["act"] == "folder":       # учиться на выбранной папке
             if data.get("name") not in self.folders():
                 return self.reply(data["mode"], "Сначала выберите папку.")
