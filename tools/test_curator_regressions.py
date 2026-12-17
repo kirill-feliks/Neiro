@@ -63,45 +63,53 @@ class VisionProfileTests(unittest.TestCase):
         self.store.db.close()
         self.tmp.cleanup()
 
-    def add_rating_embedding(self, index, score):
+    def add_rating_embedding(self, index, score, origin="manual"):
+        import random
         vec = [0.0] * 512
-        vec[0 if score >= APP.LIKE_LINE else 1] = 1.0
-        path = f"/safe-test/photo_{index}.jpg"
+        if score >= APP.LIKE_LINE:
+            vec[0] = 1.0
+        else:
+            vec[1] = 1.0
+        # Tiny deterministic variation avoids identical training examples.
+        vec[2 + (index % 20)] = 0.02
         blob = array("f", vec).tobytes()
+        path = f"/safe-test/photo_{index}.jpg"
+        hsh = random.Random(1000 + index).getrandbits(64)
         with self.store.db:
             self.store.db.execute(
                 "INSERT INTO vision_embeddings VALUES(?,?,?,?,?,?)",
                 (path, 123, 456, blob, APP.VisionEngine.MODEL_ID, float(index)))
             self.store.db.execute(
                 "INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (f"key-{index}", f"{index:016x}", path, score, APP.pack([0.0] * len(APP.NAMES)),
-                 1, float(index), None, "manual", APP.FEATURE_VERSION))
+                (f"key-{index}", f"{hsh:016x}", path, score,
+                 APP.pack([0.0] * len(APP.NAMES)), 1, float(index),
+                 None, origin, APP.FEATURE_VERSION))
 
-    def test_profile_waits_for_three_likes_and_dislikes(self):
-        try:
-            import numpy  # noqa: F401
-        except ImportError:
-            self.skipTest("NumPy недоступен")
-        for i in range(2):
-            self.add_rating_embedding(i, 9.0)
-        for i in range(2, 5):
-            self.add_rating_embedding(i, 1.0)
+    def test_visual_ranker_requires_enough_manual_labels(self):
+        for i in range(10):
+            self.add_rating_embedding(i, 9.0 if i % 2 == 0 else 1.0)
+        # Imported folder labels are not treated as explicit personal feedback.
+        for i in range(10, 40):
+            self.add_rating_embedding(i, 9.0 if i % 2 == 0 else 1.0, "import")
         self.assertIsNone(APP.vision_profile(self.store, APP.VisionEngine.MODEL_ID))
 
-    def test_profile_builds_after_balanced_manual_feedback(self):
-        try:
-            import numpy  # noqa: F401
-        except ImportError:
-            self.skipTest("NumPy недоступен")
-        for i in range(3):
-            self.add_rating_embedding(i, 9.0)
-        for i in range(3, 6):
-            self.add_rating_embedding(i, 1.0)
+    def test_visual_ranker_trains_and_reports_grouped_holdout(self):
+        for i in range(30):
+            self.add_rating_embedding(i, 9.0 if i % 2 == 0 else 1.0)
         profile = APP.vision_profile(self.store, APP.VisionEngine.MODEL_ID)
         self.assertIsNotNone(profile)
-        positive, negative = profile
-        self.assertAlmostEqual(float(positive[0]), 1.0, places=5)
-        self.assertAlmostEqual(float(negative[1]), 1.0, places=5)
+        self.assertEqual(profile["positive"], 15)
+        self.assertEqual(profile["negative"], 15)
+        metrics = profile["metrics"]
+        self.assertGreaterEqual(metrics["n_test"], 4)
+        self.assertIn("balanced_accuracy", metrics)
+        self.assertIn("pairwise", metrics)
+        positive = array("f", [1.0, 0.0] + [0.0] * 510).tobytes()
+        negative = array("f", [0.0, 1.0] + [0.0] * 510).tobytes()
+        self.assertGreater(APP.vision_affinity(positive, profile),
+                           APP.vision_affinity(negative, profile))
+        # The trained profile is cached and reused until feedback changes.
+        self.assertEqual(profile, APP.vision_profile(self.store, APP.VisionEngine.MODEL_ID))
 
 
 if __name__ == "__main__":
