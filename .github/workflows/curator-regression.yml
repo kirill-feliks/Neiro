@@ -19,6 +19,6 @@ jobs:
       - name: Install test dependencies
         run: python -m pip install --upgrade pip pillow numpy
       - name: Compile application
-        run: python -m py_compile "curator_ai_pro_v4 (1).py" tools/test_curator_regressions.py tools/neiro_preflight.py
+        run: python -m py_compile "curator_ai_pro_v4 (1).py" tools/test_curator_regressions.py tools/neiro_preflight.py tools/neiro_safe_train.py
       - name: Run regression tests
         run: python tools/test_curator_regressions.py
