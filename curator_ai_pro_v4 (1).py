@@ -1119,8 +1119,9 @@ def vision_affinity(blob, profile):
         if prototype.size != 512 or not np.isfinite(prototype).all():
             return None
         similarity = float(np.dot(vec, prototype))
-        # Similarity scale for retrieval only; not a probability or photo-quality score.
-        return clamp((similarity - 0.20) * (10.0 / 0.60))
+        # Map cosine similarity to a convenient 0..10 retrieval scale.
+        # This is not a probability or a photo-quality score.
+        return clamp((similarity + 1.0) * 5.0)
     weights = np.asarray(profile["weights"], dtype=np.float32)
     if weights.size != 512:
         return None
