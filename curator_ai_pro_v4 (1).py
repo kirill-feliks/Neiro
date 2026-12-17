@@ -915,18 +915,24 @@ def get_vision(app):
     return app.vision
 
 
-def vision_index(app):
-    """Index only explicitly rated/imported photos; never sweep the whole gallery."""
+def vision_index(app, folder=None):
+    """Index rated photos, optionally restricted to one selected folder."""
     engine = get_vision(app)
     db = app.store.db
     rows = []
     seen = set()
-    # Liked/Disliked folder imports and later manual ratings are the explicit
-    # training set. This avoids accidentally embedding all 22k gallery images.
+    # A folder-scoped run encodes only files inside that selected folder.
+    folder_root = Path(folder).resolve() if folder else None
     for (path,) in db.execute(
             "SELECT DISTINCT path FROM ratings WHERE path IS NOT NULL "
             "AND origin IN ('import','manual') ORDER BY path"):
-        if path in seen or not Path(path).is_file():
+        candidate = Path(path)
+        if folder_root:
+            try:
+                candidate.resolve().relative_to(folder_root)
+            except (OSError, ValueError):
+                continue
+        if path in seen or not candidate.is_file():
             continue
         seen.add(path)
         try:
@@ -941,8 +947,9 @@ def vision_index(app):
             (path,)).fetchone()
         if not cached or cached != (size, mtime, engine.MODEL_ID):
             todo.append((path, size, mtime))
-    print(f"Vision Engine: {len(todo)} оценённых фото требуют анализа; "
-          f"в обучающей выборке {len(rows)}. Галерея целиком не сканируется.")
+    scope = f' в папке {folder_root.name}' if folder_root else ''
+    print(f"Vision Engine{scope}: {len(todo)} фото требуют анализа; "
+          f"в выборке {len(rows)}. Галерея целиком не сканируется.")
     started = time.time()
     for n, (path, size, mtime) in enumerate(todo, 1):
         try:
@@ -1531,13 +1538,16 @@ def import_folders(app, plan=None):
     session = app.store.next_session()
     added = 0
     liked = app.liked_from or app.liked
-    if not liked.is_dir():
+    if plan is None and not liked.is_dir():
         print(red(f"Папка не найдена: {liked}"))
         return
     cache = {r[0]: r[1:] for r in db.execute(
         "SELECT path,feats,dhash FROM photos WHERE feats IS NOT NULL AND ver=?",
         (FEATURE_VERSION,))}
     for folder, score in plan or ((liked, 9.0), (app.disliked, 1.0)):
+        if not folder.is_dir():
+            print(yellow(f"Папка пропущена, не найдена: {folder}"))
+            continue
         files = [f for f in walk(str(folder), set())
                  if file_key(f[1], f[2]) not in known]
         started = time.time()
@@ -1841,12 +1851,19 @@ def run_job(app, args):
             message = self_train(app)
         elif act == "import":
             plan = None
+            selected = None
             if args.folder:               # выбранная в панели папка
-                plan = ((app.source / args.folder,
-                         1.0 if args.label == "dislike" else 9.0),)
+                selected = (app.source / args.folder).resolve()
+                try:
+                    selected.relative_to(app.source.resolve())
+                except ValueError:
+                    raise ValueError("Выбранная папка находится вне источника фото.")
+                plan = ((selected, 1.0 if args.label == "dislike" else 9.0),)
             import_folders(app, plan)
             added = store.db.execute(count).fetchone()[0] - before
-            message = f"Из папок добавлено оценок: {added}."
+            if selected and args.label != "dislike":
+                vision_index(app, folder=selected)
+            message = f"Из выбранной папки добавлено оценок: {added}."
         elif act == "vision":
             vision_index(app)
             message = "Визуальный индекс MobileCLIP-S2 готов."
@@ -2095,7 +2112,11 @@ class Panel:
         self.collect()
         if min_score is not None:
             try:
-                self.min_score = max(0.0, min(10.0, float(min_score)))
+                next_min = max(0.0, min(10.0, float(min_score)))
+                if next_min != self.min_score:
+                    self.min_score = next_min
+                    # Never reuse a queue built for the previous threshold.
+                    self.queue = []
             except (TypeError, ValueError):
                 pass
         # новая модель готова: следующая очередь уже по её прогнозам
