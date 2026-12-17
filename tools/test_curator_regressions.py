@@ -138,6 +138,19 @@ class VisionProfileTests(unittest.TestCase):
                  APP.pack([0.0] * len(APP.NAMES)), 1, float(index),
                  None, origin, APP.FEATURE_VERSION))
 
+    def test_liked_only_folder_builds_positive_reference_profile(self):
+        for i in range(24):
+            self.add_rating_embedding(i, 9.0, "import")
+        profile = APP.vision_profile(self.store, APP.VisionEngine.MODEL_ID)
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile["mode"], "positive_prototype")
+        self.assertEqual(profile["positive"], 24)
+        self.assertEqual(profile["negative"], 0)
+        positive = array("f", [1.0, 0.0] + [0.0] * 510).tobytes()
+        orthogonal = array("f", [0.0, 1.0] + [0.0] * 510).tobytes()
+        self.assertGreater(APP.vision_affinity(positive, profile),
+                           APP.vision_affinity(orthogonal, profile))
+
     def test_imported_folder_labels_are_usable_with_reduced_weight(self):
         for i in range(10):
             self.add_rating_embedding(i, 9.0 if i % 2 == 0 else 1.0)
