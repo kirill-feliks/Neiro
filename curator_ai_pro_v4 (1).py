@@ -227,9 +227,19 @@ def unpack(blob):
     return values.tolist()
 
 
-def file_key(size, mtime):
-    """Отпечаток файла: переживает перемещение и копирование с датой."""
-    return f"{size}:{mtime}"
+def legacy_file_key(size, mtime):
+    """Old size/mtime key, retained only to recognize existing database ratings."""
+    return f"{int(size)}:{int(mtime)}"
+
+
+def file_key(size, mtime, path=None):
+    """Path-aware identity; legacy keys remain readable without migration."""
+    if path is None:
+        return legacy_file_key(size, mtime)
+    normalized = os.path.normcase(os.path.abspath(os.fspath(path)))
+    payload = f"{normalized}\\0{int(size)}\\0{int(mtime)}".encode(
+        "utf-8", "surrogatepass")
+    return "v2:" + hashlib.blake2b(payload, digest_size=16).hexdigest()
 
 
 # ───────────────────────────── 4. Признаки ──────────────────────────────
@@ -1289,16 +1299,21 @@ def candidates(app):
     """Ещё не оценённые и не пропущенные фото из источника."""
     db = app.store.db
     rated = {r[0] for r in db.execute("SELECT fkey FROM ratings")}
-    rated_paths = {r[0] for r in db.execute("SELECT path FROM ratings")}
+    rated_by_path = {r[0]: r[1] for r in
+                     db.execute("SELECT path,fkey FROM ratings WHERE path IS NOT NULL")}
     skipped = {r[0] for r in
                db.execute("SELECT fkey FROM offered WHERE kind='skip'")}
     prefix = str(app.source / app.focus).rstrip("/") + "/"
     for path, size, mtime, blob, hsh, w, h in db.execute(
             "SELECT path,size,mtime,feats,dhash,w,h FROM photos "
             "WHERE feats IS NOT NULL AND ver=?", (FEATURE_VERSION,)):
-        key = file_key(size, mtime)
+        key = file_key(size, mtime, path)
+        legacy_key = legacy_file_key(size, mtime)
+        # Existing legacy ratings are matched by exact path, not by a
+        # potentially-colliding size/mtime pair from another photograph.
         if (path.startswith(prefix) and key not in rated
-                and key not in skipped and path not in rated_paths):
+                and rated_by_path.get(path) != legacy_key
+                and key not in skipped):
             yield {"path": path, "key": key, "blob": blob,
                    "dhash": int(hsh, 16), "w": w, "h": h}
 
@@ -1354,7 +1369,7 @@ def all_photo_items(app):
         # Не показываем повторно даже слегка изменённые копии дизлайкнутого фото.
         if is_dup(dh, blocked_hashes):
             continue
-        yield {"path": path, "key": file_key(size, mtime), "blob": blob,
+        yield {"path": path, "key": file_key(size, mtime, path), "blob": blob,
                "dhash": dh, "w": w, "h": h}
 
 
@@ -1745,7 +1760,8 @@ def pick(app, threshold, minimum, maximum, auto):
 def import_folders(app, plan=None):
     """Старые папки liked/ и disliked/ становятся обучающими примерами."""
     db = app.store.db
-    known = {r[0] for r in db.execute("SELECT fkey FROM ratings")}
+    known_by_path = {r[0]: r[1] for r in
+                     db.execute("SELECT path,fkey FROM ratings WHERE path IS NOT NULL")}
     hashes = rated_hashes(app.store)
     session = app.store.next_session()
     added = 0
@@ -1777,7 +1793,7 @@ def import_folders(app, plan=None):
                     number = int(hsh, 16)
                     if number not in hashes:       # только точные копии мимо
                         add_rating(app.store, {
-                            "key": file_key(item[1], item[2]),
+                            "key": file_key(item[1], item[2], item[0]),
                             "dhash": number, "blob": pack(feats)},
                             item[0], score, session, None, "import")
                         hashes.append(number)
@@ -2345,7 +2361,7 @@ class Panel:
                     continue
                 if entry[0] < self.min_score:
                     continue
-                items.append({"path": path, "key": file_key(size, mtime),
+                items.append({"path": path, "key": file_key(size, mtime, path),
                               "blob": blob, "dhash": int(hsh, 16),
                               "w": w, "h": h, "score": float(entry[0]),
                               "doubt": 0.0, "vision_score": float(entry[0])})
