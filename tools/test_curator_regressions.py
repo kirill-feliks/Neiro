@@ -62,6 +62,23 @@ class CoreRegressionTests(unittest.TestCase):
         self.assertIn("origin IN ('import','manual')", indexer)
         self.assertNotIn("FROM photos WHERE path LIKE", indexer)
 
+    def test_selected_folder_vision_index_is_scoped(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        start = source.index("def vision_index(app, folder=None):")
+        end = source.index("def _fit_vision_linear", start)
+        indexer = source[start:end]
+        self.assertIn("candidate.resolve().relative_to(folder_root)", indexer)
+        self.assertIn("vision_index(app, folder=selected)", source)
+        self.assertIn("if plan is None and not liked.is_dir()", source)
+
+    def test_best_photo_threshold_change_discards_old_queue(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        start = source.index("def reply(self, mode, msg=\"\", min_score=None):")
+        end = source.index("def scan_folders(self):", start)
+        reply = source[start:end]
+        self.assertIn("if next_min != self.min_score:", reply)
+        self.assertIn("self.queue = []", reply)
+
     def test_panel_has_personal_score_thresholds(self):
         source = APP_FILE.read_text(encoding="utf-8")
         self.assertIn('option value="8"', source)
