@@ -319,7 +319,7 @@ class VisionProfileTests(unittest.TestCase):
         self.assertNotIn("disliked_hashes", search)
         self.assertIn('id="liked_search"', source)
         self.assertIn('id="dislike_btn"', source)
-        self.assertIn('Не похоже (не учить)', source)
+        self.assertIn('Дизлайк (учить)', source)
         self.assertIn('mode == "liked"', source)
         self.assertIn('Старые дизлайки и оценки не использовались', search)
 
