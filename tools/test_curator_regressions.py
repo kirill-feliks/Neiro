@@ -163,7 +163,7 @@ class VisionProfileTests(unittest.TestCase):
         self.assertIn('vision_embeddings', search)
         self.assertNotIn("FROM ratings", search)
         self.assertNotIn("disliked_hashes", search)
-        self.assertIn('data-act="liked-search"', source)
+        self.assertIn('id="liked_search"', source)
         self.assertIn('mode == "liked"', source)
         self.assertIn('Старые дизлайки и оценки не использовались', search)
 
