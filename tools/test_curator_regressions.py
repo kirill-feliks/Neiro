@@ -419,6 +419,16 @@ class SafeTrainingBackupTests(unittest.TestCase):
         path = ROOT / "tools" / "neiro_safe_train.py"
         compile(path.read_text(encoding="utf-8"), str(path), "exec")
 
+    def test_import_uses_public_liked_and_disliked_folders(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertIn('getattr(app, "public_liked", app.liked)', source)
+        self.assertIn('getattr(app, "public_disliked", app.disliked)', source)
+        self.assertIn('((liked, 9.0), (disliked, 1.0))', source)
+
+    def test_safe_training_imports_labels_before_fitting(self):
+        source = (ROOT / "tools" / "neiro_safe_train.py").read_text(encoding="utf-8")
+        self.assertLess(source.index("app_module.import_folders(app)"),
+                        source.index("app_module.train(app.store, quick=False"))
 
 class ReadOnlyPreflightTests(unittest.TestCase):
     def test_preflight_script_compiles(self):
