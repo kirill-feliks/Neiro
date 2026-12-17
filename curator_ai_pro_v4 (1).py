@@ -821,8 +821,8 @@ class App:
         # используем уже установленную MobileCLIP-S2 из штатного установщика.
         model_candidates = [
             Path(args.vision_model).expanduser() if args.vision_model else None,
-            self.home / "models" / "vision_model.onnx",
             Path.home() / "curator_models" / "mobileclip_s2" / "vision_model_int8.onnx",
+            self.home / "models" / "vision_model.onnx",
         ]
         self.vision_model = next(
             (p.resolve() for p in model_candidates if p is not None and p.is_file()),
