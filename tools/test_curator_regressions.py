@@ -331,6 +331,8 @@ class VisionProfileTests(unittest.TestCase):
         self.assertEqual(profile["mode"], "positive_prototype")
         self.assertEqual(profile["positive"], 24)
         self.assertEqual(profile["negative"], 0)
+        self.assertTrue(profile["enabled"])
+        self.assertEqual(profile["profile_version"], 2)
         positive = array("f", [1.0, 0.0] + [0.0] * 510).tobytes()
         orthogonal = array("f", [0.0, 1.0] + [0.0] * 510).tobytes()
         self.assertGreater(APP.vision_affinity(positive, profile),
@@ -346,6 +348,20 @@ class VisionProfileTests(unittest.TestCase):
         self.assertEqual(profile["positive"], 20)
         self.assertEqual(profile["negative"], 20)
 
+    def test_weak_visual_ranker_is_marked_disabled(self):
+        from unittest.mock import patch
+        for i in range(30):
+            self.add_rating_embedding(i, 9.0 if i % 2 == 0 else 1.0)
+        weak = {"accuracy": 0.51, "balanced_accuracy": 0.52,
+                "pairwise": 0.51, "n_test": 10,
+                "positive_test": 5, "negative_test": 5}
+        with patch.object(APP, "_vision_metrics", return_value=weak):
+            profile = APP.vision_profile(self.store, APP.VisionEngine.MODEL_ID)
+        self.assertIsNotNone(profile)
+        self.assertFalse(profile["enabled"])
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertIn('if profile and not profile.get("enabled", True):', source)
+
     def test_visual_ranker_trains_and_reports_grouped_holdout(self):
         for i in range(30):
             self.add_rating_embedding(i, 9.0 if i % 2 == 0 else 1.0)
@@ -353,6 +369,7 @@ class VisionProfileTests(unittest.TestCase):
         self.assertIsNotNone(profile)
         self.assertEqual(profile["positive"], 15)
         self.assertEqual(profile["negative"], 15)
+        self.assertTrue(profile["enabled"])
         metrics = profile["metrics"]
         self.assertGreaterEqual(metrics["n_test"], 4)
         self.assertIn("balanced_accuracy", metrics)
