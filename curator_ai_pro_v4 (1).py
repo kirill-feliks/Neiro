@@ -1912,8 +1912,11 @@ img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:1
 </div>
 <div class="row one"><select id="focus"></select></div>
 <div class="row one"><select id="train_from"></select></div>
-<div class="row"><button id="as_like">❤️ Это лайки</button>
-<button id="as_dislike">👎 Это дизлайки</button></div>
+<div class="row"><input id="train_number" type="number" min="1" step="1"
+placeholder="Номер папки, например 2">
+<button id="select_number">Выбрать номер</button></div>
+<div class="row"><button id="as_like">❤️ Выбранная папка — лайки</button>
+<button id="as_dislike">👎 Выбранная папка — дизлайки</button></div>
 <p><a id="report" href="#">📊 Открыть графики</a></p></main><script>
 const T=new URLSearchParams(location.search).get('t');
 const $=id=>document.getElementById(id);
@@ -1922,8 +1925,11 @@ for(let i=0;i<=10;i++){const b=document.createElement('button');
 b.textContent=i;b.dataset.s=i;$('nums').appendChild(b)}
 $('report').onclick=e=>{e.preventDefault();$('msg').textContent='Строю графики…';
  location.href='/report?t='+T+'&x='+Date.now()};
-function fill(el,first,list,value){const keep=value??el.value;el.textContent='';
- el.add(new Option(first,''));for(const n of list)el.add(new Option('📁 '+n,n));el.value=keep}
+function fill(el,first,list,value,counts){const keep=value??el.value;el.textContent='';
+ el.add(new Option(first,''));list.forEach((n,i)=>{
+  const suffix=counts?' — '+(counts[n]??0)+' фото':'';
+  const label=counts?(i+1)+'. '+n+suffix:'📁 '+n;
+  el.add(new Option(label,n))});el.value=keep}
 async function api(path,body){
  const c=new AbortController(),timer=setTimeout(()=>c.abort(),40000);
  try{const r=await fetch(path+'?t='+T,{method:'POST',body:JSON.stringify(body),signal:c.signal});
@@ -1943,13 +1949,19 @@ async function poll(){
  setTimeout(poll,1500)}
 function show(d){
  if(d.folders){fill($('focus'),'🔎 Искать во всех папках',d.folders,d.focus);
-  fill($('train_from'),'Выберите папку для обучения',d.folders)}
+  fill($('train_from'),'Выберите папку для обучения',d.folders,$('train_from').value,d.folder_counts)}
  $('msg').textContent=d.msg||'';$('stats').textContent=d.stats;cur=d.item;
  $('teach').className=mode=='teach'?'on':'';$('fix').className=mode=='fix'?'on':'';
  $('best_mode').className=mode=='best'?'on':'';
  if(cur){$('pic').src='/img?t='+T+'&id='+cur.id;$('info').textContent=cur.text}
  else{$('pic').removeAttribute('src');$('info').textContent='Фото для оценки нет.'}}
 $('focus').onchange=()=>call('/folder',{mode,name:$('focus').value});
+$('select_number').onclick=()=>{
+ const n=Number($('train_number').value), folders=[...$('train_from').options].slice(1);
+ if(!Number.isInteger(n)||n<1||n>folders.length){$('msg').textContent='Нет папки с таким номером.';return}
+ $('train_from').value=folders[n-1].value;
+ $('msg').textContent='Выбрана папка №'+n+': '+folders[n-1].text;
+};
 for(const [id,label,word] of [['as_like','like','лайки'],['as_dislike','dislike','дизлайки']])
  $(id).onclick=()=>{const name=$('train_from').value;
   if(!name){$('msg').textContent='Сначала выберите папку.';return}
@@ -1984,6 +1996,8 @@ class Panel:
                        score_data.get("stamp") == self.model.d.get("stamp") else {})
         self.worker, self.pending, self.waiting = None, False, []
         self.done, self.fresh = "", False
+        # Cache folder counts once; /next is called after every photo.
+        self.folder_rows = self.scan_folders()
 
     # ── фоновые задачи (отдельный процесс: панель не тормозит) ──
     def busy(self):
@@ -2119,16 +2133,41 @@ class Panel:
         elif mode == "best" and not item:
             msg = msg or "Пока нет новых фото с прогнозом от 6/10. Оцените ещё фотографии или добавьте новые."
         return {"stats": stats, "msg": msg, "item": item,
-                "folders": self.folders(), "focus": self.app.focus,
-                "min_score": self.min_score}
+                "folders": self.folders(),
+                "folder_counts": {name: count for name, count in self.folder_rows},
+                "focus": self.app.focus, "min_score": self.min_score}
+
+    def scan_folders(self):
+        """List direct child folders and count supported images recursively."""
+        rows = []
+        excluded = {"review", "liked", "disliked"}
+        try:
+            entries = sorted(os.scandir(self.app.source), key=lambda e: e.name.casefold())
+        except OSError:
+            return rows
+        for entry in entries:
+            if (entry.name.startswith(".") or entry.name.casefold() in excluded
+                    or not entry.is_dir(follow_symlinks=False)):
+                continue
+            count, stack = 0, [Path(entry.path)]
+            while stack:
+                folder = stack.pop()
+                try:
+                    with os.scandir(folder) as children:
+                        for child in children:
+                            if child.name.startswith("."):
+                                continue
+                            if child.is_dir(follow_symlinks=False):
+                                stack.append(Path(child.path))
+                            elif os.path.splitext(child.name)[1].lower() in EXTENSIONS:
+                                count += 1
+                except OSError:
+                    continue
+            rows.append((entry.name, count))
+        return rows
 
     def folders(self):
-        try:
-            return sorted(e.name for e in os.scandir(self.app.source)
-                          if e.is_dir() and not e.name.startswith(".")
-                          and e.name != "review")
-        except OSError:
-            return []
+        return [name for name, _count in self.folder_rows]
 
     def folder(self, data):
         name = data.get("name", "")
