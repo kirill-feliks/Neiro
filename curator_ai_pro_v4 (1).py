@@ -890,9 +890,11 @@ class VisionEngine:
         x = x.transpose(2, 0, 1)[None, ...].astype(np.float32)
         out = self.session.run([self.output_name], {self.input_name: x})[0]
         vec = np.asarray(out, dtype=np.float32).reshape(-1)
+        if vec.size != 512 or not np.isfinite(vec).all():
+            raise RuntimeError(f"Некорректный эмбеддинг MobileCLIP: размер={vec.size}, конечные={bool(np.isfinite(vec).all())}")
         norm = float(np.linalg.norm(vec))
-        if not norm:
-            raise RuntimeError("Визуальная модель вернула нулевой вектор")
+        if not math.isfinite(norm) or norm <= 1e-12:
+            raise RuntimeError("Визуальная модель вернула нулевой или некорректный вектор")
         vec /= norm
         return array("f", vec.tolist()).tobytes()
 
@@ -1070,15 +1072,19 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
         "SELECT path,embedding FROM vision_embeddings WHERE model_id=?", (VisionEngine.MODEL_ID,))} if profile else {}
     for n, item in enumerate(items, 1):
         item["score"], item["doubt"] = 5.0, random.random()
-        if item["path"] in known:
+        from_cache = item["path"] in known
+        if from_cache:
+            # В кэше уже лежит итоговый score (включая visual ranker):
+            # повторное смешивание на каждом открытии панели искажало рейтинг.
             item["score"], item["doubt"] = known[item["path"]]
         elif model and not cached_only:
             apply_model(model, item)
             fresh += 1
-        affinity = vision_affinity(vision_rows.get(item["path"]), profile) if profile else None
-        if affinity is not None:
-            item["score"] = clamp(item["score"] * 0.55 + affinity * 0.45)
-            item["vision_score"] = round(affinity, 2)
+        if not from_cache:
+            affinity = vision_affinity(vision_rows.get(item["path"]), profile) if profile else None
+            if affinity is not None:
+                item["score"] = clamp(item["score"] * 0.55 + affinity * 0.45)
+                item["vision_score"] = round(affinity, 2)
         if len(items) > 1500 and (n % 250 == 0 or n == len(items)):
             progress(n, len(items), started, label)
     if fresh:
