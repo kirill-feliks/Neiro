@@ -100,6 +100,13 @@ def main():
         "--vision-model", args.model, "--workers", str(args.workers)])
     app = app_module.App(cli)
     try:
+        before = app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        print("[INFO] Импортирую папки Liked (плюс) и Disliked (минус). "
+              "Повторно уже учтённые фото не добавляются.", flush=True)
+        app_module.import_folders(app)
+        after = app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        print(f"[OK] Новых размеченных фото: {after - before}; "
+              f"всего оценок: {after}", flush=True)
         model = app_module.train(app.store, quick=False, verbose=True, save=True)
         if model is None:
             raise RuntimeError("Обучение не стартовало: недостаточно пригодных оценок.")
