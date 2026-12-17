@@ -303,6 +303,10 @@ class VisionProfileTests(unittest.TestCase):
 
 
 class ReadOnlyPreflightTests(unittest.TestCase):
+    def test_preflight_script_compiles(self):
+        path = ROOT / "tools" / "neiro_preflight.py"
+        compile(path.read_text(encoding="utf-8"), str(path), "exec")
+
     def test_preflight_store_discards_cache_writes(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location(
