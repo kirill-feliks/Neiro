@@ -817,15 +817,26 @@ class App:
         self.move = args.move
         self.liked_from = (Path(args.liked_from).expanduser().resolve()
                            if args.liked_from else None)
-        self.vision_model = Path(args.vision_model or (self.home / "models" / "vision_model.onnx")).expanduser().resolve()
+        # Сначала сохраняем привычный путь проекта. Если там модели нет,
+        # используем уже установленную MobileCLIP-S2 из штатного установщика.
+        model_candidates = [
+            Path(args.vision_model).expanduser() if args.vision_model else None,
+            self.home / "models" / "vision_model.onnx",
+            Path.home() / "curator_models" / "mobileclip_s2" / "vision_model_int8.onnx",
+        ]
+        self.vision_model = next(
+            (p.resolve() for p in model_candidates if p is not None and p.is_file()),
+            next((p.resolve() for p in model_candidates if p is not None),
+                 self.home / "models" / "vision_model.onnx"))
         self.vision = None
 
 
 
 # ─────────────────────── Vision Engine (optional ONNX) ──────────────────────
 class VisionEngine:
-    """MobileCLIP-compatible ONNX image encoder. Model weights are user-supplied."""
+    """MobileCLIP-S2 ONNX image encoder; outputs normalized 512D embeddings."""
     MODEL_ID = "mobileclip-s2-xenova-int8-256"
+    EXPECTED_SHA256 = "584a862f9d0f7a68d7b76e0948b349fe284c1c79352583cc303995e61e5c9528"
     def __init__(self, model_path):
         try:
             import numpy as np
@@ -840,10 +851,30 @@ class VisionEngine:
         opts.inter_op_num_threads = 1
         opts.enable_mem_pattern = False
         self.np = np
+        # Не даём незнакомому или повреждённому файлу молча стать «моделью».
+        digest = hashlib.sha256()
+        with model_path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != self.EXPECTED_SHA256:
+            raise RuntimeError("SHA-256 MobileCLIP-S2 не совпадает с проверенной моделью.")
+        available = set(ort.get_available_providers())
+        providers = [p for p in ("NnapiExecutionProvider",
+                                 "XnnpackExecutionProvider",
+                                 "CPUExecutionProvider") if p in available]
+        if not providers:
+            providers = ["CPUExecutionProvider"]
         self.session = ort.InferenceSession(str(model_path), sess_options=opts,
-                                            providers=["CPUExecutionProvider"])
-        self.input_name = self.session.get_inputs()[0].name
-        self.output_name = self.session.get_outputs()[0].name
+                                            providers=providers)
+        inputs, outputs = self.session.get_inputs(), self.session.get_outputs()
+        if not inputs or not outputs:
+            raise RuntimeError("В ONNX-модели отсутствуют входы или выходы.")
+        self.input_name = inputs[0].name
+        self.output_name = outputs[0].name
+        shape = inputs[0].shape
+        if len(shape) != 4 or shape[1:] != [3, 256, 256]:
+            raise RuntimeError(f"Неожиданный вход MobileCLIP: {shape}; ожидался [batch,3,256,256].")
+        self.providers = self.session.get_providers()
 
     def encode(self, path):
         np = self.np
@@ -917,7 +948,9 @@ def vision_profile(store, model_id):
             pos.append(vec)
         elif score <= STRONG_MINUS:
             neg.append(vec)
-    if not pos and not neg:
+    # Один-два примера слишком легко смещают профиль. Ждём минимум
+    # три независимые ручные оценки с каждой стороны.
+    if len(pos) < 3 or len(neg) < 3:
         return None
     def center(items):
         if not items: return None
@@ -1020,10 +1053,18 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
     """Прогнозы кэшируются: пока модель та же, повторно ничего не считается."""
     items = list(all_photo_items(app) if include_rated else candidates(app))
     cache = app.store.get("scores") or {}
-    same = bool(model) and cache.get("stamp") == model.d.get("stamp")
+    # Профиль вкуса может измениться после новой ручной оценки даже без
+    # переобучения Ridge/MLP. Отдельная метка не даёт повторно смешивать
+    # уже смешанный прогноз и не оставляет устаревший CLIP-рейтинг.
+    vision_stamp = app.store.db.execute(
+        "SELECT COALESCE(MAX(r.ts),0) FROM ratings r JOIN vision_embeddings v "
+        "ON v.path=r.path WHERE v.model_id=?", (VisionEngine.MODEL_ID,)).fetchone()[0]
+    same = (bool(model) and cache.get("stamp") == model.d.get("stamp")
+            and cache.get("vision_stamp", 0) == vision_stamp)
     known = cache.get("s", {}) if same or cached_only else {}
     started, fresh = time.time(), 0
-    # Vision ranker is active only when embeddings and explicit user ratings exist.
+    # Vision ranker включается только после достаточного числа ручных лайков
+    # и дизлайков, привязанных к реально закэшированным эмбеддингам.
     profile = vision_profile(app.store, VisionEngine.MODEL_ID)
     vision_rows = {r[0]: r[1] for r in app.store.db.execute(
         "SELECT path,embedding FROM vision_embeddings WHERE model_id=?", (VisionEngine.MODEL_ID,))} if profile else {}
@@ -1044,7 +1085,8 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
         merged = dict(known)
         merged.update({i["path"]: (round(i["score"], 3), round(i["doubt"], 3))
                        for i in items})
-        app.store.put("scores", {"stamp": model.d.get("stamp"), "s": merged})
+        app.store.put("scores", {"stamp": model.d.get("stamp"),
+                                 "vision_stamp": vision_stamp, "s": merged})
     return items
 
 
@@ -1682,6 +1724,9 @@ def run_job(app, args):
             import_folders(app, plan)
             added = store.db.execute(count).fetchone()[0] - before
             message = f"Из папок добавлено оценок: {added}."
+        elif act == "vision":
+            vision_index(app)
+            message = "Визуальный индекс MobileCLIP-S2 готов."
         elif act == "pick":
             old = store.get("last_pick")
             pick(app, args.threshold, 20, 100, True)
@@ -1693,7 +1738,7 @@ def run_job(app, args):
             report(app, open_it=False)
             message = "Графики обновлены: нажмите «Открыть графики»."
         model = load_model(store)
-        if model and act in ("train", "self", "import", "scores"):
+        if model and act in ("train", "self", "import", "scores", "vision"):
             app.focus = ""                # прогнозы нужны для всей базы
             score_all(app, model, "Прогнозы", include_rated=True)
             if act == "scores":
@@ -1731,6 +1776,7 @@ img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:1
 <div class="row"><button data-s="skip">Пропустить</button>
 <button id="undo">↩ Отменить</button></div>
 <div class="row"><button data-act="import">❤️ Учить на папках</button>
+<button data-act="vision">👁 Построить визуальный индекс</button>
 <button data-act="self">🤖 Самообучение</button>
 <button data-act="train">🧠 Обучить</button>
 <button data-act="pick">⭐ Отобрать лучшие</button>
