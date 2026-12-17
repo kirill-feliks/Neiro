@@ -104,6 +104,7 @@ class VisionProfileTests(unittest.TestCase):
         self.assertGreaterEqual(metrics["n_test"], 4)
         self.assertIn("balanced_accuracy", metrics)
         self.assertIn("pairwise", metrics)
+        self.assertGreater(metrics["pairwise"], 0.9)
         positive = array("f", [1.0, 0.0] + [0.0] * 510).tobytes()
         negative = array("f", [0.0, 1.0] + [0.0] * 510).tobytes()
         self.assertGreater(APP.vision_affinity(positive, profile),
