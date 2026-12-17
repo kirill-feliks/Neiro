@@ -1250,7 +1250,7 @@ def liked_only_search(app, folder, batch_size=300):
     for path, size, mtime in rows:
         p = Path(path)
         try:
-            resolved = str(p.resolve())
+            resolved = p.resolve()
             resolved.relative_to(root)
             continue
         except ValueError:
