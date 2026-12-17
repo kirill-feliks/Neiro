@@ -22,6 +22,42 @@ class CoreRegressionTests(unittest.TestCase):
         source = APP_FILE.read_text(encoding="utf-8")
         compile(source, str(APP_FILE), "exec")
 
+    def test_path_aware_file_keys_separate_same_size_and_mtime(self):
+        first = APP.file_key(123, 456, "/gallery/a.jpg")
+        second = APP.file_key(123, 456, "/gallery/b.jpg")
+        self.assertNotEqual(first, second)
+        self.assertEqual(APP.legacy_file_key(123, 456), "123:456")
+
+    def test_legacy_rating_collision_does_not_hide_another_photo(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "gallery"
+            root.mkdir()
+            first, second = root / "first.jpg", root / "second.jpg"
+            first.write_bytes(b"same-size")
+            second.write_bytes(b"same-size")
+            import os
+            os.utime(first, (1000, 1000))
+            os.utime(second, (1000, 1000))
+            size, mtime = first.stat().st_size, int(first.stat().st_mtime)
+            store = APP.Store(Path(tmp) / "test.db")
+            blob = APP.pack([0.0] * len(APP.NAMES))
+            with store.db:
+                for path in (first, second):
+                    store.db.execute(
+                        "INSERT INTO photos VALUES(?,?,?,?,?,?,?,?,?)",
+                        (str(path), size, mtime, APP.FEATURE_VERSION,
+                         blob, "0000000000000000", 100, 100, None))
+                store.db.execute(
+                    "INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (APP.legacy_file_key(size, mtime),
+                     "0000000000000000", str(first), 9.0, blob,
+                     1, 1.0, None, "manual", APP.FEATURE_VERSION))
+            app = SimpleNamespace(store=store, source=root, focus="")
+            remaining = list(APP.candidates(app))
+            self.assertEqual([item["path"] for item in remaining], [str(second)])
+            store.db.close()
+
     def test_feature_pack_round_trip(self):
         values = [0.0, 0.25, 1.0, -2.0, 8.5]
         self.assertEqual(APP.unpack(APP.pack(values)), values)
