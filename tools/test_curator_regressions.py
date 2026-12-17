@@ -53,6 +53,22 @@ class CoreRegressionTests(unittest.TestCase):
         self.assertIn("vec.size != 512", source)
         self.assertIn("not np.isfinite(vec).all()", source)
 
+    def test_visual_index_is_limited_to_rated_photos(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        start = source.index("def vision_index(app):")
+        end = source.index("def _fit_vision_linear", start)
+        indexer = source[start:end]
+        self.assertIn("SELECT DISTINCT path FROM ratings", indexer)
+        self.assertIn("origin IN ('import','manual')", indexer)
+        self.assertNotIn("FROM photos WHERE path LIKE", indexer)
+
+    def test_panel_has_personal_score_thresholds(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertIn('option value="8"', source)
+        self.assertIn('option value="9"', source)
+        self.assertIn('option value="10"', source)
+        self.assertIn('self.min_score', source)
+
 
 class VisionProfileTests(unittest.TestCase):
     def setUp(self):
@@ -85,13 +101,15 @@ class VisionProfileTests(unittest.TestCase):
                  APP.pack([0.0] * len(APP.NAMES)), 1, float(index),
                  None, origin, APP.FEATURE_VERSION))
 
-    def test_visual_ranker_requires_enough_manual_labels(self):
+    def test_imported_folder_labels_are_usable_with_reduced_weight(self):
         for i in range(10):
             self.add_rating_embedding(i, 9.0 if i % 2 == 0 else 1.0)
-        # Imported folder labels are not treated as explicit personal feedback.
         for i in range(10, 40):
             self.add_rating_embedding(i, 9.0 if i % 2 == 0 else 1.0, "import")
-        self.assertIsNone(APP.vision_profile(self.store, APP.VisionEngine.MODEL_ID))
+        profile = APP.vision_profile(self.store, APP.VisionEngine.MODEL_ID)
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile["positive"], 20)
+        self.assertEqual(profile["negative"], 20)
 
     def test_visual_ranker_trains_and_reports_grouped_holdout(self):
         for i in range(30):
