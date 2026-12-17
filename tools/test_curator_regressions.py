@@ -153,6 +153,30 @@ class VisionProfileTests(unittest.TestCase):
                  APP.pack([0.0] * len(APP.NAMES)), 1, float(index),
                  None, origin, APP.FEATURE_VERSION))
 
+    def test_dedicated_liked_search_isolated_from_legacy_ratings(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        start = source.index("def liked_only_search(")
+        end = source.index("\\ndef candidates(", start)
+        search = source[start:end]
+        self.assertIn('store.put("liked_only_folder"', search)
+        self.assertIn('liked_only_extra_likes', search)
+        self.assertIn('vision_embeddings', search)
+        self.assertNotIn("FROM ratings", search)
+        self.assertNotIn("disliked_hashes", search)
+        self.assertIn('data-act="liked-search"', source)
+        self.assertIn('mode == "liked"', source)
+        self.assertIn('Старые дизлайки и оценки не использовались', search)
+
+    def test_liked_only_feedback_never_adds_negative_labels(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        start = source.index('        if data["mode"] == "liked":')
+        end = source.index('        if data["score"] == "skip":', start)
+        handler = source[start:end]
+        self.assertIn('was_like = score >= LIKE_LINE', handler)
+        self.assertIn('if was_like:', handler)
+        self.assertNotIn("add_rating(", handler)
+        self.assertNotIn("train(", handler)
+
     def test_liked_only_folder_builds_positive_reference_profile(self):
         for i in range(24):
             self.add_rating_embedding(i, 9.0, "import")
