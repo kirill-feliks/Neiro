@@ -1213,9 +1213,10 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
     # переобучения Ridge/MLP. Отдельная метка не даёт повторно смешивать
     # уже смешанный прогноз и не оставляет устаревший CLIP-рейтинг.
     vision_stamp = app.store.db.execute(
-        "SELECT COALESCE(MAX(CASE WHEN r.ts > v.ts THEN r.ts ELSE v.ts END),0) "
-        "FROM ratings r JOIN vision_embeddings v ON v.path=r.path "
-        "WHERE v.model_id=?", (VisionEngine.MODEL_ID,)).fetchone()[0]
+        "SELECT COALESCE(MAX(ts),0) FROM ("
+        "SELECT MAX(ts) AS ts FROM ratings UNION ALL "
+        "SELECT MAX(ts) AS ts FROM vision_embeddings WHERE model_id=?)",
+        (VisionEngine.MODEL_ID,)).fetchone()[0]
     same = (bool(model) and cache.get("stamp") == model.d.get("stamp")
             and cache.get("vision_stamp", 0) == vision_stamp)
     known = cache.get("s", {}) if same or cached_only else {}
