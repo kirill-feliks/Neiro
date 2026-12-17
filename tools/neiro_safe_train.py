@@ -123,6 +123,15 @@ def main():
                           f"metrics={profile.get('metrics')}")
                 else:
                     print("[WARN] Visual ranker пока не собран: недостаточно примеров обоих классов.")
+                liked_folder = getattr(app, "public_liked", Path(args.source) / "Liked")
+                if liked_folder.is_dir():
+                    print("[INFO] Строю отдельный положительный профиль из Liked "
+                          "(без превращения лайков в дизлайки и без изменения файлов).", flush=True)
+                    try:
+                        print(app_module.liked_only_search(app, liked_folder, batch_size=300))
+                    except Exception as liked_exc:
+                        print(f"[WARN] Профиль Liked не завершён: "
+                              f"{type(liked_exc).__name__}: {liked_exc}")
             except Exception as exc:
                 print(f"[WARN] MobileCLIP index не завершён: {type(exc).__name__}: {exc}")
                 print("[INFO] Уже сохранённые эмбеддинги останутся в базе; повторный запуск продолжит с пропуском готовых.")
