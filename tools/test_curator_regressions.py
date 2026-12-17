@@ -48,6 +48,14 @@ class CoreRegressionTests(unittest.TestCase):
         self.assertIn('cache.get("vision_stamp", 0) == vision_stamp', source)
         self.assertIn("if not from_cache:", source)
 
+    def test_score_cache_stamp_tracks_candidate_visual_embeddings(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        start = source.index("vision_stamp = app.store.db.execute(")
+        end = source.index("same =", start)
+        query = source[start:end]
+        self.assertIn("FROM vision_embeddings WHERE model_id=?", query)
+        self.assertIn("SELECT MAX(ts) AS ts FROM ratings", query)
+
     def test_mobileclip_embeddings_are_validated(self):
         source = APP_FILE.read_text(encoding="utf-8")
         self.assertIn("vec.size != 512", source)
