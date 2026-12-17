@@ -2160,8 +2160,8 @@ PANEL = """<!doctype html><html lang="ru"><meta charset="utf-8">
 font:15px system-ui,sans-serif}main{max-width:600px;margin:auto}
 button{background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:12px;
 padding:13px 4px;font-size:15px}button.on{background:#5b8cff;border-color:#5b8cff}
-.help{display:inline-block;margin-left:7px;padding:0 4px;border-radius:50%;
-color:#aebbd4;font-size:12px;font-weight:700;opacity:.9;cursor:pointer}
+.help{display:inline-block;margin-left:3px;padding:0 2px;border-radius:50%;
+color:#aebbd4;font-size:9px;line-height:1;font-weight:700;opacity:.55;cursor:pointer;vertical-align:middle}
 .row{display:grid;gap:8px;margin:8px 0;grid-template-columns:repeat(2,1fr)}
 .num{grid-template-columns:repeat(6,1fr)}.one{grid-template-columns:1fr}
 select{background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:12px;
