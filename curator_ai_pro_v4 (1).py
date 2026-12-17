@@ -385,6 +385,13 @@ def scan(app):
         return False
     db = app.store.db
     skip = {p.resolve() for p in (app.review, app.liked, app.disliked)}
+    # User-provided label folders are training data, not gallery candidates.
+    label_names = {"liked", "disliked", "unpleasure"}
+    try:
+        skip.update(p.resolve() for p in source.iterdir()
+                    if p.is_dir() and p.name.casefold() in label_names)
+    except OSError:
+        pass
     known = {row[0]: row[1:] for row in
              db.execute("SELECT path,size,mtime,ver FROM photos")}
     seen, todo, cached, moved = set(), [], 0, 0
@@ -762,8 +769,7 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
     bad = [p for p, t in zip(final, y) if t < LIKE_LINE][:400]
     pairs = (sum((g > b) + 0.5 * (g == b) for g in good for b in bad)
              / (len(good) * len(bad))) if good and bad else 0.5
-    iq = round(70 + 60 * max(0.0, 2 * pairs - 1) + 20 * min(1.0, len(y) / 600))
-
+ 
     stage(4, "финальное обучение")
     rel = relevance(z, y, wt)
     top = top_features(rel)
@@ -774,7 +780,7 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
         net.fit([[row[j] for j in top] for row in z], y, wt, epochs, seed)
         nets.append(net.state())
     metrics = {"n": len(y), "mae": mae, "base": base, "acc": accuracy,
-               "pairs": pairs, "iq": iq, "seconds": time.time() - started}
+               "pairs": pairs, "seconds": time.time() - started}
     data = {"ver": FEATURE_VERSION, "mean": mean, "std": std, "ridge": ridge,
             "bias": bias, "rel": rel, "top": top, "nets": nets,
             "blend": best_blend, "metrics": metrics, "count": len(y),
@@ -785,7 +791,8 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
         return Model(data)
     store.put("model", data)
     if not quick:
-        store.put("history", (store.get("history", []) + [iq])[-30:])
+        store.put("pairwise_history",
+                  (store.get("pairwise_history", []) + [round(pairs * 100)])[-30:])
     return Model(data)
 
 
@@ -809,6 +816,23 @@ class App:
         self.review = self.home / "review"
         self.liked = self.home / "liked"
         self.disliked = self.home / "disliked"
+        # Public, easy-to-find label folders inside the gallery root.
+        # They are excluded from the normal gallery scan and never modify originals.
+        def existing_label_folder(label, fallback):
+            if self.source.is_dir():
+                try:
+                    match = next((p for p in self.source.iterdir()
+                                  if p.is_dir() and p.name.casefold() == label.casefold()), None)
+                    if match is not None:
+                        return match
+                except OSError:
+                    pass
+            return fallback
+        self.public_liked = existing_label_folder("Liked", self.source / "Liked")
+        self.public_disliked = existing_label_folder("Disliked", self.source / "Disliked")
+        if self.source.is_dir():
+            self.public_liked.mkdir(parents=True, exist_ok=True)
+            self.public_disliked.mkdir(parents=True, exist_ok=True)
         self.status_file = Path(args.db).expanduser().with_suffix(".status")
         for folder in (self.review, self.liked, self.disliked):
             folder.mkdir(parents=True, exist_ok=True)
@@ -817,15 +841,28 @@ class App:
         self.move = args.move
         self.liked_from = (Path(args.liked_from).expanduser().resolve()
                            if args.liked_from else None)
-        self.vision_model = Path(args.vision_model or (self.home / "models" / "vision_model.onnx")).expanduser().resolve()
+        # Сначала сохраняем привычный путь проекта. Если там модели нет,
+        # используем уже установленную MobileCLIP-S2 из штатного установщика.
+        model_candidates = [
+            Path(args.vision_model).expanduser() if args.vision_model else None,
+            Path.home() / "curator_models" / "mobileclip_s2" / "vision_model_int8.onnx",
+            self.source / "models" / "vision_model.onnx",
+            self.home / "models" / "vision_model.onnx",
+        ]
+        self.vision_model = next(
+            (p.resolve() for p in model_candidates if p is not None and p.is_file()),
+            next((p.resolve() for p in model_candidates if p is not None),
+                 self.home / "models" / "vision_model.onnx"))
         self.vision = None
 
 
 
 # ─────────────────────── Vision Engine (optional ONNX) ──────────────────────
 class VisionEngine:
-    """MobileCLIP-compatible ONNX image encoder. Model weights are user-supplied."""
-    MODEL_ID = "mobileclip-s2-xenova-int8-256"
+    """MobileCLIP-S2 ONNX image encoder; outputs normalized 512D embeddings."""
+    # Official Xenova MobileCLIP-S2 quantized ONNX variant.
+    MODEL_ID = "mobileclip-s2-xenova-quantized-256"
+    EXPECTED_SHA256 = "16e40c4f6be7111ebc8230d0ae8dce6314a1e5e3ac010584e9c256e7acb7262d"
     def __init__(self, model_path):
         try:
             import numpy as np
@@ -840,10 +877,30 @@ class VisionEngine:
         opts.inter_op_num_threads = 1
         opts.enable_mem_pattern = False
         self.np = np
+        # Не даём незнакомому или повреждённому файлу молча стать «моделью».
+        digest = hashlib.sha256()
+        with model_path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != self.EXPECTED_SHA256:
+            raise RuntimeError("SHA-256 MobileCLIP-S2 не совпадает с проверенной моделью.")
+        available = set(ort.get_available_providers())
+        providers = [p for p in ("NnapiExecutionProvider",
+                                 "XnnpackExecutionProvider",
+                                 "CPUExecutionProvider") if p in available]
+        if not providers:
+            providers = ["CPUExecutionProvider"]
         self.session = ort.InferenceSession(str(model_path), sess_options=opts,
-                                            providers=["CPUExecutionProvider"])
-        self.input_name = self.session.get_inputs()[0].name
-        self.output_name = self.session.get_outputs()[0].name
+                                            providers=providers)
+        inputs, outputs = self.session.get_inputs(), self.session.get_outputs()
+        if not inputs or not outputs:
+            raise RuntimeError("В ONNX-модели отсутствуют входы или выходы.")
+        self.input_name = inputs[0].name
+        self.output_name = outputs[0].name
+        shape = inputs[0].shape
+        if len(shape) != 4 or shape[1:] != [3, 256, 256]:
+            raise RuntimeError(f"Неожиданный вход MobileCLIP: {shape}; ожидался [batch,3,256,256].")
+        self.providers = self.session.get_providers()
 
     def encode(self, path):
         np = self.np
@@ -859,9 +916,11 @@ class VisionEngine:
         x = x.transpose(2, 0, 1)[None, ...].astype(np.float32)
         out = self.session.run([self.output_name], {self.input_name: x})[0]
         vec = np.asarray(out, dtype=np.float32).reshape(-1)
+        if vec.size != 512 or not np.isfinite(vec).all():
+            raise RuntimeError(f"Некорректный эмбеддинг MobileCLIP: размер={vec.size}, конечные={bool(np.isfinite(vec).all())}")
         norm = float(np.linalg.norm(vec))
-        if not norm:
-            raise RuntimeError("Визуальная модель вернула нулевой вектор")
+        if not math.isfinite(norm) or norm <= 1e-12:
+            raise RuntimeError("Визуальная модель вернула нулевой или некорректный вектор")
         vec /= norm
         return array("f", vec.tolist()).tobytes()
 
@@ -873,19 +932,41 @@ def get_vision(app):
     return app.vision
 
 
-def vision_index(app):
-    """Incrementally cache embeddings; one image at a time, resumable."""
+def vision_index(app, folder=None):
+    """Index rated photos, optionally restricted to one selected folder."""
     engine = get_vision(app)
     db = app.store.db
-    prefix = str(app.source).rstrip("/") + "/"
-    rows = list(db.execute("SELECT path,size,mtime FROM photos WHERE path LIKE ? AND err IS NULL",
-                           (prefix + "%",)))
+    rows = []
+    seen = set()
+    # A folder-scoped run encodes only files inside that selected folder.
+    folder_root = Path(folder).resolve() if folder else None
+    for (path,) in db.execute(
+            "SELECT DISTINCT path FROM ratings WHERE path IS NOT NULL "
+            "AND origin IN ('import','manual') ORDER BY path"):
+        candidate = Path(path)
+        if folder_root:
+            try:
+                candidate.resolve().relative_to(folder_root)
+            except (OSError, ValueError):
+                continue
+        if path in seen or not candidate.is_file():
+            continue
+        seen.add(path)
+        try:
+            st = Path(path).stat()
+            rows.append((path, st.st_size, int(st.st_mtime)))
+        except OSError:
+            continue
     todo = []
     for path, size, mtime in rows:
-        cached = db.execute("SELECT size,mtime,model_id FROM vision_embeddings WHERE path=?", (path,)).fetchone()
+        cached = db.execute(
+            "SELECT size,mtime,model_id FROM vision_embeddings WHERE path=?",
+            (path,)).fetchone()
         if not cached or cached != (size, mtime, engine.MODEL_ID):
             todo.append((path, size, mtime))
-    print(f"Vision Engine: {len(todo)} фото требуют анализа; всего в индексе {len(rows)}.")
+    scope = f' в папке {folder_root.name}' if folder_root else ''
+    print(f"Vision Engine{scope}: {len(todo)} фото требуют анализа; "
+          f"в выборке {len(rows)}. Галерея целиком не сканируется.")
     started = time.time()
     for n, (path, size, mtime) in enumerate(todo, 1):
         try:
@@ -897,34 +978,146 @@ def vision_index(app):
             print(yellow(f"Пропуск {Path(path).name}: {str(exc)[:120]}"))
         if n % 20 == 0 or n == len(todo):
             progress(n, len(todo), started, "Vision")
-    print(green("Индекс визуальных признаков сохранён. Можно продолжить позже."))
+    print(green("Индекс оценённых фото сохранён. Можно продолжить позже."))
+
+
+def _fit_vision_linear(rows, epochs=140, seed=17):
+    """Небольшой L2-регуляризованный logistic ranker для нормированных 512D-векторов."""
+    import numpy as np
+    x = np.asarray([row[0] for row in rows], dtype=np.float32)
+    y = np.asarray([row[1] for row in rows], dtype=np.float32)
+    positives = max(1, int(y.sum()))
+    negatives = max(1, len(y) - positives)
+    class_weights = np.where(y > 0.5, len(y) / (2.0 * positives),
+                             len(y) / (2.0 * negatives)).astype(np.float32)
+    source_weights = np.asarray([row[2] for row in rows], dtype=np.float32)
+    weights = class_weights * source_weights
+    w = np.zeros(x.shape[1], dtype=np.float32)
+    bias = 0.0
+    rng = random.Random(seed)
+    order = list(range(len(y)))
+    # SGD visits every sample per epoch, so scale L2 by N to keep its
+    # effective strength stable as the rating set grows.
+    l2 = 0.025 / max(1, len(y))
+    for epoch in range(epochs):
+        rng.shuffle(order)
+        rate = 0.045 / (1.0 + epoch / 90.0)
+        for i in order:
+            z = float(np.dot(w, x[i]) + bias)
+            p = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z))))
+            grad = (p - float(y[i])) * float(weights[i])
+            w -= rate * (grad * x[i] + l2 * w)
+            bias -= rate * grad
+    return w, float(bias)
+
+
+def _vision_metrics(rows, weights, bias):
+    """Метрики считаются только на строках, не участвовавших в обучении."""
+    import numpy as np
+    labels, probs = [], []
+    for vec, label, _weight, _hsh in rows:
+        z = float(np.dot(weights, vec) + bias)
+        probs.append(1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z)))))
+        labels.append(int(label))
+    pos = [p for p, y in zip(probs, labels) if y == 1]
+    neg = [p for p, y in zip(probs, labels) if y == 0]
+    if not pos or not neg:
+        return None
+    pred = [p >= 0.5 for p in probs]
+    tpr = sum(pred[i] for i, y in enumerate(labels) if y == 1) / len(pos)
+    tnr = sum(not pred[i] for i, y in enumerate(labels) if y == 0) / len(neg)
+    pairwise = sum((p > n) + 0.5 * (p == n) for p in pos for n in neg) / (len(pos) * len(neg))
+    return {"accuracy": sum(p == bool(y) for p, y in zip(pred, labels)) / len(labels),
+            "balanced_accuracy": (tpr + tnr) / 2.0,
+            "pairwise": pairwise, "n_test": len(labels),
+            "positive_test": len(pos), "negative_test": len(neg)}
 
 
 def vision_profile(store, model_id):
-    """Centroids from explicit ratings; dislikes pull the preference away."""
-    np = None
+    """Train/cache a personal visual classifier from manual and folder labels."""
     try:
         import numpy as np
     except ImportError:
         return None
     rows = store.db.execute(
-        "SELECT v.embedding,r.score FROM vision_embeddings v JOIN ratings r ON r.path=v.path "
-        "WHERE v.model_id=? ORDER BY r.ts DESC LIMIT 2500", (model_id,)).fetchall()
-    pos, neg = [], []
-    for blob, score in rows:
-        vec = np.frombuffer(blob, dtype=np.float32)
+        "SELECT v.embedding,r.score,r.dhash,r.ts,v.ts,r.origin FROM vision_embeddings v "
+        "JOIN ratings r ON r.path=v.path "
+        "WHERE v.model_id=? AND r.origin IN ('manual','import') "
+        "ORDER BY r.ts DESC LIMIT 2500", (model_id,)).fetchall()
+    stamp = max((max(float(row[3] or 0), float(row[4] or 0))
+                 for row in rows), default=0.0)
+    cached = store.get("vision_ranker")
+    if (cached and cached.get("model_id") == model_id
+            and cached.get("stamp") == stamp and cached.get("n") == len(rows)):
+        return cached
+    samples = []
+    for blob, score, hsh, _rating_ts, _embedding_ts, origin in rows:
         if score >= LIKE_LINE:
-            pos.append(vec)
+            label = 1
         elif score <= STRONG_MINUS:
-            neg.append(vec)
-    if not pos and not neg:
+            label = 0
+        else:
+            continue
+        vec = np.frombuffer(blob, dtype=np.float32)
+        if vec.size != 512 or not np.isfinite(vec).all():
+            continue
+        norm = float(np.linalg.norm(vec))
+        if not math.isfinite(norm) or norm <= 1e-12:
+            continue
+        source_weight = 0.65 if origin == "import" else 1.0
+        samples.append((vec / norm, label, source_weight, int(hsh, 16)))
+    positives = sum(row[1] == 1 for row in samples)
+    negatives = len(samples) - positives
+    # A dedicated Liked folder is a valid positive-only taste reference.
+    # It cannot learn rejection boundaries, so use a normalized prototype
+    # and label its output as similarity, not calibrated quality.
+    if positives >= 12 and negatives < 12:
+        positive_vectors = [row[0] for row in samples if row[1] == 1]
+        prototype = np.mean(np.asarray(positive_vectors, dtype=np.float32), axis=0)
+        norm = float(np.linalg.norm(prototype))
+        if not math.isfinite(norm) or norm <= 1e-12:
+            store.put("vision_ranker", None)
+            return None
+        prototype /= norm
+        result = {"model_id": model_id, "stamp": stamp, "n": len(rows),
+                  "positive": positives, "negative": negatives,
+                  "mode": "positive_prototype",
+                  "prototype": prototype.astype(float).tolist(),
+                  "weights": [], "bias": 0.0, "metrics": None,
+                  "trained_at": time.time()}
+        store.put("vision_ranker", result)
+        return result
+    # A discriminative ranker requires both classes and grouped holdout.
+    if positives < 12 or negatives < 12:
+        store.put("vision_ranker", None)
         return None
-    def center(items):
-        if not items: return None
-        c = np.mean(np.stack(items), axis=0)
-        n = float(np.linalg.norm(c))
-        return c / n if n else c
-    return center(pos), center(neg)
+    folds = make_folds(samples, 5)
+    holdout = None
+    for fold in sorted(set(folds)):
+        test = [row for row, assigned in zip(samples, folds) if assigned == fold]
+        train_rows = [row for row, assigned in zip(samples, folds) if assigned != fold]
+        tp = sum(row[1] == 1 for row in test)
+        tn = sum(row[1] == 0 for row in test)
+        rp = sum(row[1] == 1 for row in train_rows)
+        rn = sum(row[1] == 0 for row in train_rows)
+        if tp >= 2 and tn >= 2 and rp >= 10 and rn >= 10:
+            holdout = train_rows, test
+            break
+    if holdout is None:
+        store.put("vision_ranker", None)
+        return None
+    train_rows, test_rows = holdout
+    test_weights, test_bias = _fit_vision_linear(train_rows, seed=23)
+    metrics = _vision_metrics(test_rows, test_weights, test_bias)
+    if metrics is None:
+        return None
+    weights, bias = _fit_vision_linear(samples, seed=29)
+    result = {"model_id": model_id, "stamp": stamp, "n": len(rows),
+              "positive": positives, "negative": negatives,
+              "weights": weights.astype(float).tolist(), "bias": bias,
+              "metrics": metrics, "trained_at": time.time()}
+    store.put("vision_ranker", result)
+    return result
 
 
 def vision_affinity(blob, profile):
@@ -932,12 +1125,158 @@ def vision_affinity(blob, profile):
         return None
     import numpy as np
     vec = np.frombuffer(blob, dtype=np.float32)
-    pos, neg = profile
-    p = float(np.dot(vec, pos)) if pos is not None else 0.0
-    n = float(np.dot(vec, neg)) if neg is not None else 0.0
-    # cosine difference -> 0..10; not an objective beauty score
-    raw = 5.0 + 5.0 * (p - n) / (2.0 if pos is not None and neg is not None else 1.0)
-    return clamp(raw)
+    if vec.size != 512 or not np.isfinite(vec).all():
+        return None
+    norm = float(np.linalg.norm(vec))
+    if not math.isfinite(norm) or norm <= 1e-12:
+        return None
+    vec = vec / norm
+    if profile.get("mode") == "positive_prototype":
+        prototype = np.asarray(profile.get("prototype", []), dtype=np.float32)
+        if prototype.size != 512 or not np.isfinite(prototype).all():
+            return None
+        similarity = float(np.dot(vec, prototype))
+        # Map cosine similarity to a convenient 0..10 retrieval scale.
+        # This is not a probability or a photo-quality score.
+        return clamp((similarity + 1.0) * 5.0)
+    weights = np.asarray(profile["weights"], dtype=np.float32)
+    if weights.size != 512:
+        return None
+    z = float(np.dot(vec, weights) + profile["bias"])
+    probability = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z))))
+    return clamp(probability * 10.0)
+
+def liked_only_search(app, folder, batch_size=300):
+    """Ищет похожие фото по положительному профилю; старые оценки не читаются."""
+    root = Path(folder).expanduser().resolve()
+    try:
+        root.relative_to(app.source.resolve())
+    except ValueError:
+        raise ValueError("Папка лайков должна находиться внутри исходной галереи.")
+    if not root.is_dir():
+        raise ValueError(f"Папка лайков не найдена: {root}")
+    store, db = app.store, app.store.db
+    store.put("liked_only_folder", str(root))
+    engine = get_vision(app)
+
+    extra_likes = set(store.get("liked_only_extra_likes", []))
+    liked_paths = {str(Path(p).resolve()) for p, _size, _mtime in walk(str(root), set())}
+    liked_paths.update(str(Path(p).resolve()) for p in extra_likes if Path(p).is_file())
+    if len(liked_paths) < 12:
+        raise ValueError("В папке лайков должно быть хотя бы 12 доступных фотографий.")
+
+    # Encode only positive examples. No ratings table or negative labels are consulted.
+    for n, path in enumerate(sorted(liked_paths), 1):
+        p = Path(path)
+        if not p.is_file():
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        cached = db.execute(
+            "SELECT size,mtime,model_id FROM vision_embeddings WHERE path=?",
+            (path,)).fetchone()
+        if cached != (st.st_size, int(st.st_mtime), engine.MODEL_ID):
+            try:
+                emb = engine.encode(path)
+                with db:
+                    db.execute("INSERT OR REPLACE INTO vision_embeddings VALUES(?,?,?,?,?,?)",
+                               (path, st.st_size, int(st.st_mtime), emb,
+                                engine.MODEL_ID, time.time()))
+            except Exception as exc:
+                print(yellow(f"Пропуск лайка {p.name}: {str(exc)[:100]}"))
+        if n % 20 == 0 or n == len(liked_paths):
+            set_status(f"Профиль лайков: {n}/{len(liked_paths)}")
+
+    import numpy as np
+    positive_rows = db.execute(
+        "SELECT path,size,mtime,embedding FROM vision_embeddings "
+        "WHERE model_id=? AND path IN (" +
+        ",".join("?" for _ in liked_paths) + ")",
+        (engine.MODEL_ID, *sorted(liked_paths))).fetchall()
+    vectors = []
+    for path, size, mtime, blob in positive_rows:
+        try:
+            current = Path(path).stat()
+        except OSError:
+            continue
+        if current.st_size != size or int(current.st_mtime) != mtime:
+            continue
+        vec = np.frombuffer(blob, dtype=np.float32)
+        if vec.size == 512 and np.isfinite(vec).all():
+            norm = float(np.linalg.norm(vec))
+            if math.isfinite(norm) and norm > 1e-12:
+                vectors.append(vec / norm)
+    if len(vectors) < 12:
+        raise ValueError(f"Получено только {len(vectors)} пригодных лайков; нужно минимум 12.")
+    prototype = np.mean(np.asarray(vectors, dtype=np.float32), axis=0)
+    norm = float(np.linalg.norm(prototype))
+    if not math.isfinite(norm) or norm <= 1e-12:
+        raise ValueError("Не удалось построить устойчивый профиль лайков.")
+    prototype /= norm
+    profile = {"mode": "positive_prototype", "prototype": prototype.tolist()}
+
+    # Candidate pool comes from the existing photo index. Old dislikes are not
+    # consulted, used as negatives, or used to suppress candidate images.
+    rows = db.execute(
+        "SELECT path,size,mtime FROM photos WHERE feats IS NOT NULL AND ver=?",
+        (FEATURE_VERSION,)).fetchall()
+    candidates_rows = []
+    for path, size, mtime in rows:
+        p = Path(path)
+        try:
+            resolved = str(p.resolve())
+            resolved.relative_to(root)
+            continue
+        except ValueError:
+            pass
+        except OSError:
+            continue
+        if resolved in liked_paths or not p.is_file():
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if st.st_size != size or int(st.st_mtime) != mtime:
+            continue
+        candidates_rows.append((path, size, mtime))
+
+    embeddings = {r[0]: (r[1], r[2], r[3]) for r in db.execute(
+        "SELECT path,size,mtime,embedding FROM vision_embeddings WHERE model_id=?",
+        (engine.MODEL_ID,))}
+    pending = [(p, size, mtime) for p, size, mtime in candidates_rows
+               if p not in embeddings or embeddings[p][:2] != (size, mtime)]
+    random.shuffle(pending)
+    batch = pending[:max(1, min(int(batch_size), 500))]
+    for n, (path, size, mtime) in enumerate(batch, 1):
+        try:
+            emb = engine.encode(path)
+            with db:
+                db.execute("INSERT OR REPLACE INTO vision_embeddings VALUES(?,?,?,?,?,?)",
+                           (path, size, mtime, emb, engine.MODEL_ID, time.time()))
+            embeddings[path] = (size, mtime, emb)
+        except Exception as exc:
+            print(yellow(f"Пропуск кандидата {Path(path).name}: {str(exc)[:100]}"))
+        if n % 20 == 0 or n == len(batch):
+            set_status(f"Поиск по лайкам: {n}/{len(batch)} новых кандидатов")
+
+    scores = {}
+    for path, size, mtime in candidates_rows:
+        entry = embeddings.get(path)
+        if not entry or entry[:2] != (size, mtime):
+            continue
+        affinity = vision_affinity(entry[2], profile)
+        if affinity is not None:
+            scores[path] = [round(float(affinity), 4), size, mtime]
+    store.put("liked_search_scores", scores)
+    store.put("liked_search_total", len(candidates_rows))
+    return (f"Профиль построен только по {len(vectors)} лайкам. "
+            f"Добавлено в индекс кандидатов: {len(batch)}; "
+            f"оценено визуально: {len(scores)}/{len(candidates_rows)}. "
+            "Старые дизлайки и оценки не использовались.")
+
 
 def candidates(app):
     """Ещё не оценённые и не пропущенные фото из источника."""
@@ -1020,31 +1359,76 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
     """Прогнозы кэшируются: пока модель та же, повторно ничего не считается."""
     items = list(all_photo_items(app) if include_rated else candidates(app))
     cache = app.store.get("scores") or {}
-    same = bool(model) and cache.get("stamp") == model.d.get("stamp")
+    # Профиль вкуса может измениться после новой ручной оценки даже без
+    # переобучения Ridge/MLP. Отдельная метка не даёт повторно смешивать
+    # уже смешанный прогноз и не оставляет устаревший CLIP-рейтинг.
+    vision_stamp = app.store.db.execute(
+        "SELECT COALESCE(MAX(ts),0) FROM ("
+        "SELECT MAX(ts) AS ts FROM ratings UNION ALL "
+        "SELECT MAX(ts) AS ts FROM vision_embeddings WHERE model_id=?)",
+        (VisionEngine.MODEL_ID,)).fetchone()[0]
+    same = (bool(model) and cache.get("stamp") == model.d.get("stamp")
+            and cache.get("vision_stamp", 0) == vision_stamp)
     known = cache.get("s", {}) if same or cached_only else {}
     started, fresh = time.time(), 0
-    # Vision ranker is active only when embeddings and explicit user ratings exist.
+    # Vision ranker включается только после достаточного числа ручных лайков
+    # и дизлайков, привязанных к реально закэшированным эмбеддингам.
     profile = vision_profile(app.store, VisionEngine.MODEL_ID)
     vision_rows = {r[0]: r[1] for r in app.store.db.execute(
         "SELECT path,embedding FROM vision_embeddings WHERE model_id=?", (VisionEngine.MODEL_ID,))} if profile else {}
+    # Fast two-stage retrieval: rank with the cached lightweight model first,
+    # then MobileCLIP-encode only the top 300 unembedded candidates. Never
+    # launch a full-gallery ONNX pass from opening the panel.
+    if profile and not cached_only and model:
+        for candidate in items:
+            apply_model(model, candidate)
+        shortlist = sorted(
+            (i for i in items if i["path"] not in vision_rows
+             and Path(i["path"]).is_file()),
+            key=lambda i: -i["score"])[:300]
+        if shortlist:
+            try:
+                engine = get_vision(app)
+                for n, candidate in enumerate(shortlist, 1):
+                    try:
+                        st = Path(candidate["path"]).stat()
+                        emb = engine.encode(candidate["path"])
+                        with app.store.db:
+                            app.store.db.execute(
+                                "INSERT OR REPLACE INTO vision_embeddings VALUES(?,?,?,?,?,?)",
+                                (candidate["path"], st.st_size, int(st.st_mtime),
+                                 emb, engine.MODEL_ID, time.time()))
+                        vision_rows[candidate["path"]] = emb
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        if n == 1:
+                            print(yellow(f"MobileCLIP: {str(exc)[:100]}"))
+            except (ImportError, RuntimeError) as exc:
+                print(yellow(f"Визуальный поиск недоступен: {str(exc)[:120]}"))
     for n, item in enumerate(items, 1):
         item["score"], item["doubt"] = 5.0, random.random()
-        if item["path"] in known:
+        from_cache = item["path"] in known
+        if from_cache:
+            # В кэше уже лежит итоговый score (включая visual ranker):
+            # повторное смешивание на каждом открытии панели искажало рейтинг.
             item["score"], item["doubt"] = known[item["path"]]
         elif model and not cached_only:
-            apply_model(model, item)
+            # Already scored above when building the visual shortlist.
+            if "score" not in item:
+                apply_model(model, item)
             fresh += 1
-        affinity = vision_affinity(vision_rows.get(item["path"]), profile) if profile else None
-        if affinity is not None:
-            item["score"] = clamp(item["score"] * 0.55 + affinity * 0.45)
-            item["vision_score"] = round(affinity, 2)
+        if not from_cache:
+            affinity = vision_affinity(vision_rows.get(item["path"]), profile) if profile else None
+            if affinity is not None:
+                item["score"] = clamp(item["score"] * 0.55 + affinity * 0.45)
+                item["vision_score"] = round(affinity, 2)
         if len(items) > 1500 and (n % 250 == 0 or n == len(items)):
             progress(n, len(items), started, label)
     if fresh:
         merged = dict(known)
         merged.update({i["path"]: (round(i["score"], 3), round(i["doubt"], 3))
                        for i in items})
-        app.store.put("scores", {"stamp": model.d.get("stamp"), "s": merged})
+        app.store.put("scores", {"stamp": model.d.get("stamp"),
+                                 "vision_stamp": vision_stamp, "s": merged})
     return items
 
 
@@ -1366,13 +1750,16 @@ def import_folders(app, plan=None):
     session = app.store.next_session()
     added = 0
     liked = app.liked_from or app.liked
-    if not liked.is_dir():
+    if plan is None and not liked.is_dir():
         print(red(f"Папка не найдена: {liked}"))
         return
     cache = {r[0]: r[1:] for r in db.execute(
         "SELECT path,feats,dhash FROM photos WHERE feats IS NOT NULL AND ver=?",
         (FEATURE_VERSION,))}
     for folder, score in plan or ((liked, 9.0), (app.disliked, 1.0)):
+        if not folder.is_dir():
+            print(yellow(f"Папка пропущена, не найдена: {folder}"))
+            continue
         files = [f for f in walk(str(folder), set())
                  if file_key(f[1], f[2]) not in known]
         started = time.time()
@@ -1429,14 +1816,13 @@ def dashboard(app):
     skill = max(0.0, 1 - m["mae"] / m["base"])
     r, n, k = (round(x * 100) for x in model["blend"])
     lines = [
-        f"IQ (условный): {bold(m['iq'])}  {bar(m['iq'] - 70, 80, 16, cyan)}",
-        f"Угадывает да/нет:  {m['acc']:.0%}",
-        f"Верно ранжирует:   {m['pairs']:.0%}  (50% = монетка)",
-        f"Ошибка: ±{m['mae']:.2f} балла (наугад ±{m['base']:.2f})",
-        f"Польза над «наугад»: {bar(skill, 1, 12)} {skill:.0%}",
+        f"Угадывает класс:    {m['acc']:.0%}",
+        f"Ранжирование:       {m['pairs']:.0%}  (50% = случайный порядок)",
+        f"Ошибка оценки:      ±{m['mae']:.2f} балла (база ±{m['base']:.2f})",
+        f"Польза над базой:   {bar(skill, 1, 12)} {skill:.0%}",
         f"Ансамбль: ridge {r}% · сеть {n}% · соседи {k}%",
-        f"Рост IQ: {spark(app.store.get('history', []))}",
-        f"Обучено на {m['n']} за {m['seconds']:.1f} с",
+        f"История ранжирования: {spark(app.store.get('pairwise_history', []))}",
+        f"Обучено на {m['n']} оценках за {m['seconds']:.1f} с",
     ]
     # самая честная метрика: прогноз сделан ДО того, как вы поставили оценку
     live = db.execute("SELECT score,pred FROM ratings WHERE pred IS NOT NULL "
@@ -1489,7 +1875,7 @@ def svg_line(values):
     return (f'<svg viewBox="0 0 340 125"><polyline points="{path}" fill="none" '
             f'stroke="#5b8cff" stroke-width="3"/><circle cx="{x}" cy="{y}" r="5" '
             f'fill="#5b8cff"/><text x="{x}" y="{y - 10}" text-anchor="end">'
-            f'IQ {values[-1]}</text></svg>')
+            f'Ранжирование {values[-1]}%</text></svg>')
 
 
 def short_name(index):
@@ -1575,7 +1961,8 @@ def report(app, open_it=True, web=False):
         except (OSError, ValueError, SyntaxError):
             continue
 
-    kpis = [(m["iq"], "IQ (условный)"), (f'{m["acc"]:.0%}', "угадывает да/нет"),
+    kpis = [(f'{m["pairs"]:.0%}', "ранжирование на отложенных фото"),
+            (f'{m["acc"]:.0%}', "угадывает класс"),
             (m["n"], "оценок в обучении"), (len(items), "ещё не оценено")]
     parts = ["ridge", "нейросеть", "соседи"]
     sections = [
@@ -1585,7 +1972,7 @@ def report(app, open_it=True, web=False):
         ("Кто принимает решение, %",
          svg_bars([round(x * 100) for x in data["blend"]], parts,
                   ["#5b8cff", "#b18cff", "#35d49a"])),
-        ("Рост IQ", svg_line(app.store.get("history", []))),
+        ("История качества ранжирования", svg_line(app.store.get("pairwise_history", []))),
         ("Ваши оценки", svg_bars(counts, range(11), ["#ff6b81"] * 4 +
                                  ["#ffc857"] * 4 + ["#35d49a"] * 3)),
         ("Прогноз по неоценённым фото",
@@ -1669,19 +2056,36 @@ def run_job(app, args):
     before = store.db.execute(count).fetchone()[0]
     message = "Модель обучена."
     try:
-        if act == "train":
+        if act == "liked-search":
+            selected = Path(args.folder).expanduser() if args.folder else None
+            if selected is None:
+                raise ValueError("Не выбрана папка с лайками.")
+            if not selected.is_absolute():
+                selected = app.source / selected
+            message = liked_only_search(app, selected)
+        elif act == "train":
             if not train(store, verbose=False):
                 message = "Нужно ≥12 разных оценок, включая плохие."
         elif act == "self":
             message = self_train(app)
         elif act == "import":
             plan = None
+            selected = None
             if args.folder:               # выбранная в панели папка
-                plan = ((app.source / args.folder,
-                         1.0 if args.label == "dislike" else 9.0),)
+                selected = (app.source / args.folder).resolve()
+                try:
+                    selected.relative_to(app.source.resolve())
+                except ValueError:
+                    raise ValueError("Выбранная папка находится вне источника фото.")
+                plan = ((selected, 1.0 if args.label == "dislike" else 9.0),)
             import_folders(app, plan)
             added = store.db.execute(count).fetchone()[0] - before
-            message = f"Из папок добавлено оценок: {added}."
+            if selected and args.label != "dislike":
+                vision_index(app, folder=selected)
+            message = f"Из выбранной папки добавлено оценок: {added}."
+        elif act == "vision":
+            vision_index(app)
+            message = "Визуальный индекс MobileCLIP-S2 готов."
         elif act == "pick":
             old = store.get("last_pick")
             pick(app, args.threshold, 20, 100, True)
@@ -1693,7 +2097,7 @@ def run_job(app, args):
             report(app, open_it=False)
             message = "Графики обновлены: нажмите «Открыть графики»."
         model = load_model(store)
-        if model and act in ("train", "self", "import", "scores"):
+        if model and act in ("train", "self", "scores"):
             app.focus = ""                # прогнозы нужны для всей базы
             score_all(app, model, "Прогнозы", include_rated=True)
             if act == "scores":
@@ -1712,6 +2116,8 @@ PANEL = """<!doctype html><html lang="ru"><meta charset="utf-8">
 font:15px system-ui,sans-serif}main{max-width:600px;margin:auto}
 button{background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:12px;
 padding:13px 4px;font-size:15px}button.on{background:#5b8cff;border-color:#5b8cff}
+.help{display:inline-block;margin-left:7px;padding:0 4px;border-radius:50%;
+color:#aebbd4;font-size:12px;font-weight:700;opacity:.9;cursor:pointer}
 .row{display:grid;gap:8px;margin:8px 0;grid-template-columns:repeat(2,1fr)}
 .num{grid-template-columns:repeat(6,1fr)}.one{grid-template-columns:1fr}
 select{background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:12px;
@@ -1721,34 +2127,75 @@ img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:1
 </style><main>
 <div class="row"><button id="teach">🎓 Обучать</button>
 <button id="best_mode">⭐ Лучшие фото</button></div>
+<div class="row"><button id="liked_search">❤️ Искать по моим лайкам</button></div>
+<div class="row one"><select id="min_score">
+<option value="8">Показывать прогноз от 8/10</option>
+<option value="9">Показывать прогноз от 9/10</option>
+<option value="10">Только прогноз 10/10</option>
+<option value="7">Показывать прогноз от 7/10</option>
+</select></div>
 <div class="row"><button id="fix">🛠 Проверить спорные</button></div>
 <div id="stats">загрузка…</div><div id="job"></div><div id="msg"></div>
-<img id="pic" alt="фото"><div id="info"></div>
-<div class="row"><button class="no" data-s="1">👎 Дизлайк (1)</button>
-<button class="yes" data-s="9">❤️ Лайк (9)</button></div>
+<img id="pic" alt="Фото появится здесь" style="display:none"><div id="info">Загрузка фотографии…</div>
+<div id="liked_path" style="color:#93a0bb;font-size:12px;margin:6px 2px"></div>
+<div class="row"><button id="dislike_btn" class="no" data-s="1">👎 Дизлайк (1)</button>
+<button id="like_btn" class="yes" data-s="9">❤️ Лайк (9)</button></div>
 <div class="row num" id="nums"></div>
 <div id="hint">В режиме «Лучшие фото» можно поставить свою оценку — она станет главным обучающим сигналом.</div>
 <div class="row"><button data-s="skip">Пропустить</button>
 <button id="undo">↩ Отменить</button></div>
 <div class="row"><button data-act="import">❤️ Учить на папках</button>
+<button data-act="vision">👁 Построить визуальный индекс</button>
 <button data-act="self">🤖 Самообучение</button>
 <button data-act="train">🧠 Обучить</button>
 <button data-act="pick">⭐ Отобрать лучшие</button>
 </div>
 <div class="row one"><select id="focus"></select></div>
 <div class="row one"><select id="train_from"></select></div>
-<div class="row"><button id="as_like">❤️ Это лайки</button>
-<button id="as_dislike">👎 Это дизлайки</button></div>
+<div class="row"><input id="train_number" type="number" min="1" step="1"
+placeholder="Номер папки, например 2">
+<button id="select_number">Выбрать номер</button></div>
+<div class="row"><button id="as_like">❤️ Выбранная папка — лайки</button>
+<button id="as_dislike">👎 Выбранная папка — дизлайки</button></div>
 <p><a id="report" href="#">📊 Открыть графики</a></p></main><script>
 const T=new URLSearchParams(location.search).get('t');
 const $=id=>document.getElementById(id);
-let mode='teach',cur=null,busy=false,working=false;
+let mode='teach',cur=null,busy=false,working=false,minScore=8;
 for(let i=0;i<=10;i++){const b=document.createElement('button');
 b.textContent=i;b.dataset.s=i;$('nums').appendChild(b)}
+// Plain-language help icons on every action button.
+const helpText=b=>{
+ if(b.id==='teach')return 'Обучать: показывает фото для твоих оценок. Используй регулярно — личные оценки улучшают модель.';
+ if(b.id==='best_mode')return 'Лучшие фото: показывает кадры с самым высоким прогнозом обычной модели.';
+ if(b.id==='liked_search')return 'Отдельный поиск: использует только выбранную папку лайков и твои дополнительные лайки. Старые дизлайки и оценки не участвуют. Обрабатывает галерею партиями до 300 новых фото за запуск.';
+ if(mode==='liked'&&b.dataset.s!==undefined)return 'В режиме поиска по лайкам: оценка 6–10 добавит фото в положительный профиль. Оценка 0–5 лишь скроет фото из этой очереди и НЕ станет дизлайком для обучения.';
+ if(b.id==='fix')return 'Проверить спорные: показывает кадры, в которых модель менее уверена. Твои оценки особенно полезны здесь.';
+ if(b.id==='undo')return 'Отменить: возвращает последнее действие в текущей сессии.';
+ if(b.id==='select_number')return 'Выбрать номер: выбирает папку из списка по её номеру.';
+ if(b.id==='as_like')return 'Эталон лайков: импортирует выбранную папку как понравившиеся фото и строит по ней визуальный профиль вкуса.';
+ if(b.id==='as_dislike')return 'Дизлайки: импортирует выбранную папку как нежелательные примеры. Они помогают отличать подходящие фото от неподходящих.';
+ if(b.dataset.act==='import')return 'Учить на папках: импортирует настроенные папки лайков и дизлайков. Для старта используй выбранную папку Liked.';
+ if(b.dataset.act==='vision')return 'Визуальный индекс: строит MobileCLIP-признаки для оценённых фото. Уже готовые векторы берутся из кэша.';
+ if(b.dataset.act==='self')return 'Самообучение: осторожно улучшает модель по её уверенным прогнозам. Не заменяет твои оценки.';
+ if(b.dataset.act==='train')return 'Обучить: переобучает персональную модель на сохранённых оценках. Для разделения классов нужны и лайки, и дизлайки.';
+ if(b.dataset.act==='pick')return 'Отобрать лучшие: копирует выбранные кадры в отдельную папку review. Оригиналы остаются на месте.';
+ if(b.dataset.s==='skip')return 'Пропустить: не ставит оценку и убирает фото из текущей очереди.';
+ if(b.dataset.s!==undefined)return 'Оценка '+b.dataset.s+'/10: сообщает модели, насколько тебе нравится этот кадр. Крайние оценки сильнее влияют на обучение.';
+ return 'Нажми, чтобы выполнить действие.';
+};
+document.querySelectorAll('button').forEach(b=>{
+ const h=document.createElement('span');h.className='help';h.textContent='ⓘ';
+ h.setAttribute('role','button');h.setAttribute('aria-label','Подсказка');
+ h.addEventListener('click',e=>{e.stopPropagation();alert(helpText(b))});
+ b.appendChild(h);
+});
 $('report').onclick=e=>{e.preventDefault();$('msg').textContent='Строю графики…';
  location.href='/report?t='+T+'&x='+Date.now()};
-function fill(el,first,list,value){const keep=value??el.value;el.textContent='';
- el.add(new Option(first,''));for(const n of list)el.add(new Option('📁 '+n,n));el.value=keep}
+function fill(el,first,list,value,counts,preferred){const keep=value||el.value||preferred||'';el.textContent='';
+ el.add(new Option(first,''));list.forEach((n,i)=>{
+  const suffix=counts?' — '+(counts[n]??0)+' фото':'';
+  const label=counts?(i+1)+'. '+n+suffix:'📁 '+n;
+  el.add(new Option(label,n))});el.value=keep}
 async function api(path,body){
  const c=new AbortController(),timer=setTimeout(()=>c.abort(),40000);
  try{const r=await fetch(path+'?t='+T,{method:'POST',body:JSON.stringify(body),signal:c.signal});
@@ -1768,13 +2215,37 @@ async function poll(){
  setTimeout(poll,1500)}
 function show(d){
  if(d.folders){fill($('focus'),'🔎 Искать во всех папках',d.folders,d.focus);
-  fill($('train_from'),'Выберите папку для обучения',d.folders)}
+  fill($('train_from'),'Выберите папку для обучения',d.folders,$('train_from').value,d.folder_counts,d.liked_folder_name);
+  $('liked_path').textContent='Папка лайков: '+(d.liked_folder_path||'')}
  $('msg').textContent=d.msg||'';$('stats').textContent=d.stats;cur=d.item;
  $('teach').className=mode=='teach'?'on':'';$('fix').className=mode=='fix'?'on':'';
  $('best_mode').className=mode=='best'?'on':'';
- if(cur){$('pic').src='/img?t='+T+'&id='+cur.id;$('info').textContent=cur.text}
- else{$('pic').removeAttribute('src');$('info').textContent='Фото для оценки нет.'}}
+ $('liked_search').className=mode=='liked'?'on':'';
+ $('dislike_btn').childNodes[0].nodeValue=mode=='liked'?'Не похоже (не учить)':'👎 Дизлайк (1)';
+ $('like_btn').childNodes[0].nodeValue=mode=='liked'?'❤️ Добавить в лайки':'❤️ Лайк (9)';
+ $('hint').textContent=mode=='liked'
+  ? 'В этом режиме только оценки 6–10 добавляют фото в профиль лайков. Оценки 0–5 и пропуск лишь скрывают фото и не становятся дизлайками.'
+  : 'В режиме «Лучшие фото» можно поставить свою оценку — она станет главным обучающим сигналом.';
+ if(cur){
+  $('pic').style.display='block';$('info').textContent=cur.text;
+  $('pic').onload=()=>{$('pic').style.display='block'};
+  $('pic').onerror=()=>{$('pic').style.display='none';$('info').textContent='Не удалось показать фото. Проверь файл и смотри сообщение в Termux.'};
+  $('pic').src='/img?t='+T+'&id='+cur.id+'&v='+Date.now();
+ } else{$('pic').removeAttribute('src');$('pic').style.display='none';$('info').textContent='Фото для оценки нет.'}}
 $('focus').onchange=()=>call('/folder',{mode,name:$('focus').value});
+$('liked_search').onclick=()=>{
+ const name=$('train_from').value||'Liked';
+ if(!name){$('msg').textContent='Сначала выбери папку с лайками.';return}
+ if(!confirm('Использовать только папку '+name+' как эталон твоих лайков? Старые оценки и дизлайки будут проигнорированы.'))return;
+ mode='liked';$('job').textContent='⏳ Запускаю отдельный поиск по лайкам…';
+ call('/act',{mode,act:'liked-search',name}).then(()=>working=true);
+};
+$('select_number').onclick=()=>{
+ const n=Number($('train_number').value), folders=[...$('train_from').options].slice(1);
+ if(!Number.isInteger(n)||n<1||n>folders.length){$('msg').textContent='Нет папки с таким номером.';return}
+ $('train_from').value=folders[n-1].value;
+ $('msg').textContent='Выбрана папка №'+n+': '+folders[n-1].text;
+};
 for(const [id,label,word] of [['as_like','like','лайки'],['as_dislike','dislike','дизлайки']])
  $(id).onclick=()=>{const name=$('train_from').value;
   if(!name){$('msg').textContent='Сначала выберите папку.';return}
@@ -1787,7 +2258,9 @@ document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)r
  else if(b.dataset.act){$('job').textContent='⏳ Запускаю…';
   call('/act',{mode,act:b.dataset.act}).then(()=>working=true)}
  else if(b.dataset.s!==undefined&&cur)call('/rate',{mode,id:cur.id,score:b.dataset.s})});
-call('/next',{mode});poll();
+$('min_score').value=String(minScore);
+$('min_score').onchange=()=>{minScore=Number($('min_score').value);call('/next',{mode,min_score:minScore})};
+call('/next',{mode,min_score:minScore});poll();
 </script></html>"""
 
 
@@ -1801,11 +2274,14 @@ class Panel:
         self.queue, self.mode, self.history = [], None, []
         self.items, self.counter, self.rated, self.dirty = {}, 0, 0, False
         self.seen_best = set()
+        self.min_score = 8.0
         score_data = app.store.get("scores") or {}
         self.scores = (score_data.get("s", {}) if self.model and
                        score_data.get("stamp") == self.model.d.get("stamp") else {})
         self.worker, self.pending, self.waiting = None, False, []
         self.done, self.fresh = "", False
+        # Cache folder counts once; /next is called after every photo.
+        self.folder_rows = self.scan_folders()
 
     # ── фоновые задачи (отдельный процесс: панель не тормозит) ──
     def busy(self):
@@ -1854,7 +2330,43 @@ class Panel:
 
     # ── очередь фото ──
     def refill(self):
-        items = (all_photo_items(self.app) if self.mode == "best"
+        if self.mode == "liked":
+            score_map = self.app.store.get("liked_search_scores", {}) or {}
+            seen = set(self.app.store.get("liked_search_seen", []))
+            rows = self.app.store.db.execute(
+                "SELECT path,size,mtime,feats,dhash,w,h FROM photos WHERE feats IS NOT NULL AND ver=?",
+                (FEATURE_VERSION,)).fetchall()
+            items = []
+            for path, size, mtime, blob, hsh, w, h in rows:
+                entry = score_map.get(path)
+                if not entry or path in seen or not Path(path).is_file():
+                    continue
+                if entry[1:] != [size, mtime]:
+                    continue
+                if entry[0] < self.min_score:
+                    continue
+                items.append({"path": path, "key": file_key(size, mtime),
+                              "blob": blob, "dhash": int(hsh, 16),
+                              "w": w, "h": h, "score": float(entry[0]),
+                              "doubt": 0.0, "vision_score": float(entry[0])})
+            items.sort(key=lambda item: -item["score"])
+            self.queue = items[:60]
+            if not self.queue:
+                root = self.app.store.get("liked_only_folder")
+                total = int(self.app.store.get("liked_search_total", 0) or 0)
+                scored = len(score_map)
+                eligible = [path for path, entry in score_map.items()
+                            if entry and float(entry[0]) >= self.min_score]
+                eligible_unseen = any(path not in seen for path in eligible)
+                # Continue automatically only after the user has reviewed the
+                # current batch's eligible results. If a batch has no matches,
+                # pause instead of silently processing the entire gallery.
+                if (root and scored < total and not self.done.startswith("Ошибка:")
+                        and (scored == 0 or (eligible and not eligible_unseen))
+                        and not self.busy()):
+                    self.start("liked-search", ("--folder", root))
+            return
+        items = (list(all_photo_items(self.app)) if self.mode == "best"
                  else list(candidates(self.app)))
         if self.mode == "best" and self.model:
             # Для глобального топа нельзя ранжировать случайные 500 кадров:
@@ -1885,7 +2397,7 @@ class Panel:
             # Режим «Лучшие» показывает только верх рейтинга; «спорные»
             # оставляет прежний порядок уверенных/неуверенных прогнозов.
             if self.mode == "best":
-                ranked = [i for i in ranked if i["score"] >= 6.0]
+                ranked = [i for i in ranked if i["score"] >= self.min_score]
             for item in ranked:
                 if self.mode == "best" and item["path"] in self.seen_best:
                     continue
@@ -1899,8 +2411,17 @@ class Panel:
         else:
             self.queue = build_queue(self.app, self.model, items=items)
 
-    def reply(self, mode, msg=""):
+    def reply(self, mode, msg="", min_score=None):
         self.collect()
+        if min_score is not None:
+            try:
+                next_min = max(0.0, min(10.0, float(min_score)))
+                if next_min != self.min_score:
+                    self.min_score = next_min
+                    # Never reuse a queue built for the previous threshold.
+                    self.queue = []
+            except (TypeError, ValueError):
+                pass
         # новая модель готова: следующая очередь уже по её прогнозам
         if mode != self.mode or self.fresh:
             self.mode, self.queue, self.fresh = mode, [], False
@@ -1911,32 +2432,79 @@ class Panel:
         total = self.app.store.db.execute(
             "SELECT COUNT(*) FROM ratings").fetchone()[0]
         stats = f"Оценок: {total} · за сегодня: {self.rated}"
-        if self.model:
+        if mode == "liked":
+            stats += " · отдельный профиль: только лайки"
+        elif self.model:
             m = self.model.d["metrics"]
-            stats += f" · точность {m['acc']:.0%} · IQ {m['iq']}"
+            stats += f" · класс {m['acc']:.0%} · ранжирование {m['pairs']:.0%}"
+        visual = self.app.store.get("vision_ranker")
+        if visual and visual.get("model_id") == VisionEngine.MODEL_ID:
+            vm = visual.get("metrics", {})
+            if vm:
+                stats += f" · визуальное ранжирование {vm.get('pairwise', 0):.0%}"
         item = None
         if self.queue:
             top = self.queue[0]
             self.counter += 1
             self.items = {self.counter: top}
             text = Path(top["path"]).name
-            if self.model:
-                text = f"Прогноз {top['score']:.1f} из 10 · {text}"
+            if mode == "liked":
+                text = f"Сходство с лайками {top['score']:.1f}/10 · {Path(top['path']).name}"
+            elif self.model:
+                text = f"Прогноз {top['score']:.1f}/10"
+                if "vision_score" in top:
+                    text += f" · визуальный сигнал {top['vision_score']:.1f}/10"
+                text += f" · {Path(top['path']).name}"
             item = {"id": self.counter, "text": text}
-        if mode == "best" and not self.model:
+        if mode == "liked" and not item:
+            total = int(self.app.store.get("liked_search_total", 0) or 0)
+            scored = len(self.app.store.get("liked_search_scores", {}) or {})
+            msg = msg or (f"Пока нет новых фото выше {self.min_score:.0f}/10. "
+                          f"Визуально проверено {scored}/{total}. "
+                          "Нажми «Искать по моим лайкам», чтобы проверить следующую партию.")
+        elif mode == "best" and not self.model:
             msg = msg or "Сначала поставьте несколько своих оценок и обучите модель — тогда появится рейтинг лучших фото."
         elif mode == "best" and not item:
             msg = msg or "Пока нет новых фото с прогнозом от 6/10. Оцените ещё фотографии или добавьте новые."
         return {"stats": stats, "msg": msg, "item": item,
-                "folders": self.folders(), "focus": self.app.focus}
+                "folders": self.folders(),
+                "folder_counts": {name: count for name, count in self.folder_rows},
+                "liked_folder_name": self.app.public_liked.name,
+                "liked_folder_path": str(self.app.public_liked),
+                "focus": self.app.focus, "min_score": self.min_score}
+
+    def scan_folders(self):
+        """List direct child folders and count supported images recursively."""
+        rows = []
+        excluded = {"review"}
+        try:
+            entries = sorted(os.scandir(self.app.source),
+                             key=lambda e: (e.name.casefold(), e.name != e.name.lower(), e.name))
+        except OSError:
+            return rows
+        for entry in entries:
+            if (entry.name.startswith(".") or entry.name.casefold() in excluded
+                    or not entry.is_dir(follow_symlinks=False)):
+                continue
+            count, stack = 0, [Path(entry.path)]
+            while stack:
+                folder = stack.pop()
+                try:
+                    with os.scandir(folder) as children:
+                        for child in children:
+                            if child.name.startswith("."):
+                                continue
+                            if child.is_dir(follow_symlinks=False):
+                                stack.append(Path(child.path))
+                            elif os.path.splitext(child.name)[1].lower() in EXTENSIONS:
+                                count += 1
+                except OSError:
+                    continue
+            rows.append((entry.name, count))
+        return rows
 
     def folders(self):
-        try:
-            return sorted(e.name for e in os.scandir(self.app.source)
-                          if e.is_dir() and not e.name.startswith(".")
-                          and e.name != "review")
-        except OSError:
-            return []
+        return [name for name, _count in self.folder_rows]
 
     def folder(self, data):
         name = data.get("name", "")
@@ -1946,14 +2514,35 @@ class Panel:
         self.app.store.put("focus", name)
         self.queue = []
         msg = f"Ищу только в папке {name}." if name else "Ищу во всех папках."
-        if name.startswith("_") or name in ("liked", "disliked"):
+        if name.startswith("_") or name.casefold() in ("liked", "disliked", "unpleasure"):
             msg = "Эта папка только для обучения, фото из неё не отбираются."
-        return self.reply(data["mode"], msg)
+        return self.reply(data["mode"], msg, data.get("min_score"))
 
     def rate(self, data):
         item = self.items.get(int(data["id"]))
         if not item or not self.queue or item is not self.queue[0]:
             return self.reply(data["mode"], "Фото уже обработано.")
+        if data["mode"] == "liked":
+            path = item["path"]
+            seen = set(self.app.store.get("liked_search_seen", []))
+            extra = set(self.app.store.get("liked_only_extra_likes", []))
+            if data["score"] == "skip":
+                was_like = False
+            else:
+                score = parse_score(str(data["score"]))
+                if score is None:
+                    return self.reply(data["mode"], "Неверная оценка.")
+                was_like = score >= LIKE_LINE
+                if was_like:
+                    extra.add(path)
+            seen.add(path)
+            self.app.store.put("liked_search_seen", sorted(seen))
+            self.app.store.put("liked_only_extra_likes", sorted(extra))
+            self.history.append((("liked_only", item, was_like), 1 if data["score"] != "skip" else 0))
+            self.queue.pop(0)
+            if was_like:
+                self.app.store.put("liked_search_scores", {})
+            return self.reply(data["mode"])
         if data["score"] == "skip":
             with self.app.store.db:
                 self.app.store.db.execute(
@@ -1984,14 +2573,32 @@ class Panel:
         if not self.history:
             return self.reply(data["mode"], "Отменять нечего.")
         record, was_rating = self.history.pop()
-        undo(self.app, record)
-        self.rated -= was_rating
-        self.queue.insert(0, record[0])
-        self.seen_best.discard(record[0]["path"])
+        if isinstance(record, tuple) and record and record[0] == "liked_only":
+            _kind, item, was_like = record
+            seen = set(self.app.store.get("liked_search_seen", []))
+            seen.discard(item["path"])
+            self.app.store.put("liked_search_seen", sorted(seen))
+            if was_like:
+                extra = set(self.app.store.get("liked_only_extra_likes", []))
+                extra.discard(item["path"])
+                self.app.store.put("liked_only_extra_likes", sorted(extra))
+                self.app.store.put("liked_search_scores", {})
+            self.rated -= was_rating
+            self.queue.insert(0, item)
+        else:
+            undo(self.app, record)
+            self.rated -= was_rating
+            self.queue.insert(0, record[0])
+            self.seen_best.discard(record[0]["path"])
         return self.reply(data["mode"], "Отменено.")
 
     def act(self, data):
         extra = ()
+        if data["act"] == "liked-search":
+            name = data.get("name", "")
+            if name not in self.folders():
+                return self.reply("liked", "Сначала выберите папку с лайками.")
+            extra = ("--folder", name)
         if data["act"] == "folder":       # учиться на выбранной папке
             if data.get("name") not in self.folders():
                 return self.reply(data["mode"], "Сначала выберите папку.")
@@ -2011,12 +2618,6 @@ def serve(app, args):
     if shutil.which("termux-wake-lock"):
         subprocess.run(["termux-wake-lock"], check=False)
     lock = threading.Lock()
-    if panel.model:
-        total_indexed = app.store.db.execute(
-            "SELECT COUNT(*) FROM photos WHERE feats IS NOT NULL AND ver=?",
-            (FEATURE_VERSION,)).fetchone()[0]
-        if len(panel.scores) < total_indexed:
-            panel.start("scores")          # прогнозы для всей коллекции, в фоне
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -2053,7 +2654,14 @@ def serve(app, args):
                         path = item["path"] if item else None
                     if not path:
                         return self.send_error(404)
-                    self.send(jpeg(path, 1000), "image/jpeg")
+                    try:
+                        if not Path(path).is_file():
+                            return self.send_error(404, "Файл фотографии не найден")
+                        payload = jpeg(path, 1000)
+                        self.send(payload, "image/jpeg")
+                    except Exception as exc:
+                        print(yellow(f"Превью не удалось: {type(exc).__name__}: {exc}"))
+                        return self.send_error(415, "Не удалось декодировать изображение")
                 elif route == "/report":
                     # Отчёт тяжёлый: формируем его отдельно, не блокируя кнопки.
                     target = app.home / "report.html"
@@ -2071,7 +2679,7 @@ def serve(app, args):
 
         def do_POST(self):
             route, _, ok = self.query()
-            actions = {"/next": lambda d: panel.reply(d["mode"]),
+            actions = {"/next": lambda d: panel.reply(d["mode"], min_score=d.get("min_score")),
                        "/rate": panel.rate, "/undo": panel.undo,
                        "/act": panel.act, "/status": panel.status,
                        "/folder": panel.folder}

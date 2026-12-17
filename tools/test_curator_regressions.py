@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Регрессионные проверки Curator AI Pro. Без доступа к пользовательским фото."""
+from __future__ import annotations
+
+import importlib.util
+import math
+import tempfile
+import unittest
+from array import array
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+APP_FILE = ROOT / "curator_ai_pro_v4 (1).py"
+SPEC = importlib.util.spec_from_file_location("curator_app_under_test", APP_FILE)
+APP = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(APP)
+
+
+class CoreRegressionTests(unittest.TestCase):
+    def test_source_compiles(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        compile(source, str(APP_FILE), "exec")
+
+    def test_feature_pack_round_trip(self):
+        values = [0.0, 0.25, 1.0, -2.0, 8.5]
+        self.assertEqual(APP.unpack(APP.pack(values)), values)
+
+    def test_score_is_clamped(self):
+        self.assertEqual(APP.clamp(-100), 0.0)
+        self.assertEqual(APP.clamp(100), 10.0)
+        self.assertEqual(APP.clamp(6.25), 6.25)
+
+    def test_original_source_selection_logic_is_preserved(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertIn('args.source or self.store.get("source")', source)
+        self.assertIn('default_source = (safe_source if safe_source.is_dir() else', source)
+        self.assertNotIn('Path.home() / "CuratorSafePhotos"', source)
+
+    def test_app_creates_public_liked_and_disliked_folders(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "gallery"
+            root.mkdir()
+            home = Path(tmp) / "work"
+            args = SimpleNamespace(
+                db=str(Path(tmp) / "curator.db"), home=str(home),
+                source=str(root), workers=2, move=False,
+                liked_from=None, vision_model=None)
+            app = APP.App(args)
+            self.assertTrue((root / "Liked").is_dir())
+            self.assertTrue((root / "Disliked").is_dir())
+            self.assertEqual(app.public_liked, root / "Liked")
+            app.store.db.close()
+
+    def test_app_reuses_existing_lowercase_liked_folder(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "gallery"
+            (root / "liked").mkdir(parents=True)
+            home = Path(tmp) / "work"
+            args = SimpleNamespace(
+                db=str(Path(tmp) / "curator.db"), home=str(home),
+                source=str(root), workers=2, move=False,
+                liked_from=None, vision_model=None)
+            app = APP.App(args)
+            self.assertEqual(app.public_liked, root / "liked")
+            self.assertTrue((root / "Disliked").is_dir())
+            app.store.db.close()
+
+    def test_panel_image_preview_has_visible_error_fallback(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertIn("Не удалось показать фото", source)
+        self.assertIn("Превью не удалось:", source)
+        self.assertIn('route == "/img"', source)
+
+    def test_mobileclip_fallback_points_to_installed_model(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertIn('Path.home() / "curator_models" / "mobileclip_s2" / "vision_model_int8.onnx"', source)
+        self.assertIn(APP.VisionEngine.EXPECTED_SHA256, source)
+
+    def test_visual_cache_has_its_own_version_stamp(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertIn('"vision_stamp": vision_stamp', source)
+        self.assertIn('cache.get("vision_stamp", 0) == vision_stamp', source)
+        self.assertIn("if not from_cache:", source)
+
+    def test_score_cache_stamp_tracks_candidate_visual_embeddings(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        start = source.index("vision_stamp = app.store.db.execute(")
+        end = source.index("same =", start)
+        query = source[start:end]
+        self.assertIn("FROM vision_embeddings WHERE model_id=?", query)
+        self.assertIn("SELECT MAX(ts) AS ts FROM ratings", query)
+
+    def test_mobileclip_embeddings_are_validated(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertIn("vec.size != 512", source)
+        self.assertIn("not np.isfinite(vec).all()", source)
+
+    def test_visual_index_is_limited_to_rated_photos(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        start = source.index("def vision_index(app")
+        end = source.index("def _fit_vision_linear", start)
+        indexer = source[start:end]
+        self.assertIn("SELECT DISTINCT path FROM ratings", indexer)
+        self.assertIn("origin IN ('import','manual')", indexer)
+        self.assertNotIn("FROM photos WHERE path LIKE", indexer)
+
+    def test_selected_folder_vision_index_is_scoped(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        start = source.index("def vision_index(app, folder=None):")
+        end = source.index("def _fit_vision_linear", start)
+        indexer = source[start:end]
+        self.assertIn("candidate.resolve().relative_to(folder_root)", indexer)
+        self.assertIn("vision_index(app, folder=selected)", source)
+        self.assertIn("if plan is None and not liked.is_dir()", source)
+
+    def test_best_photo_threshold_change_discards_old_queue(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        start = source.index("def reply(self, mode, msg=\"\", min_score=None):")
+        end = source.index("def scan_folders(self):", start)
+        reply = source[start:end]
+        self.assertIn("if next_min != self.min_score:", reply)
+        self.assertIn("self.queue = []", reply)
+
+    def test_panel_buttons_have_plain_language_help(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertIn("Plain-language help icons on every action button", source)
+        self.assertIn("Эталон лайков", source)
+        self.assertIn("Визуальный индекс", source)
+        self.assertIn("Крайние оценки сильнее влияют", source)
+
+    def test_panel_has_personal_score_thresholds(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertIn('option value="8"', source)
+        self.assertIn('option value="9"', source)
+        self.assertIn('option value="10"', source)
+        self.assertIn('self.min_score', source)
+
+
+    def test_panel_folder_picker_numbers_and_photo_counts(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "gallery"
+            (source / "Liked" / "nested").mkdir(parents=True)
+            (source / "liked").mkdir()
+            (source / "Disliked").mkdir()
+            (source / "Unpleasure").mkdir()
+            (source / ".hidden").mkdir()
+            (source / "review").mkdir()
+            (source / "Liked" / "one.jpg").write_bytes(b"x")
+            (source / "Liked" / "nested" / "two.png").write_bytes(b"x")
+            (source / "liked" / "three.jpg").write_bytes(b"x")
+            (source / "Disliked" / "bad.jpg").write_bytes(b"x")
+            (source / "Unpleasure" / "bad.webp").write_bytes(b"x")
+            (source / ".hidden" / "ignored.jpg").write_bytes(b"x")
+            store = APP.Store(Path(tmp) / "test.db")
+            app = SimpleNamespace(store=store, source=source, focus="")
+            panel = APP.Panel(app, SimpleNamespace())
+            self.assertEqual(panel.folder_rows, [
+                ("Disliked", 1), ("liked", 1), ("Liked", 2), ("Unpleasure", 1)])
+            self.assertEqual(panel.folders(), ["Disliked", "liked", "Liked", "Unpleasure"])
+            store.db.close()
+
+
+class VisionProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = APP.Store(Path(self.tmp.name) / "test.db")
+
+    def tearDown(self):
+        self.store.db.close()
+        self.tmp.cleanup()
+
+    def add_rating_embedding(self, index, score, origin="manual"):
+        import random
+        vec = [0.0] * 512
+        if score >= APP.LIKE_LINE:
+            vec[0] = 1.0
+        else:
+            vec[1] = 1.0
+        # Tiny deterministic variation avoids identical training examples.
+        vec[2 + (index % 20)] = 0.02
+        blob = array("f", vec).tobytes()
+        path = f"/safe-test/photo_{index}.jpg"
+        hsh = random.Random(1000 + index).getrandbits(64)
+        with self.store.db:
+            self.store.db.execute(
+                "INSERT INTO vision_embeddings VALUES(?,?,?,?,?,?)",
+                (path, 123, 456, blob, APP.VisionEngine.MODEL_ID, float(index)))
+            self.store.db.execute(
+                "INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (f"key-{index}", f"{hsh:016x}", path, score,
+                 APP.pack([0.0] * len(APP.NAMES)), 1, float(index),
+                 None, origin, APP.FEATURE_VERSION))
+
+    def test_dedicated_liked_search_isolated_from_legacy_ratings(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        start = source.index("def liked_only_search(")
+        end = source.index("def candidates(", start)
+        search = source[start:end]
+        self.assertIn('store.put("liked_only_folder"', search)
+        self.assertIn('liked_only_extra_likes', search)
+        self.assertIn('vision_embeddings', search)
+        self.assertNotIn("FROM ratings", search)
+        self.assertNotIn("disliked_hashes", search)
+        self.assertIn('id="liked_search"', source)
+        self.assertIn('id="dislike_btn"', source)
+        self.assertIn('Не похоже (не учить)', source)
+        self.assertIn('mode == "liked"', source)
+        self.assertIn('Старые дизлайки и оценки не использовались', search)
+
+    def test_liked_only_feedback_never_adds_negative_labels(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        start = source.index('        if data["mode"] == "liked":')
+        end = source.index('            self.history.append((("liked_only"', start)
+        handler = source[start:end]
+        self.assertIn('was_like = score >= LIKE_LINE', handler)
+        self.assertIn('if was_like:', handler)
+        self.assertNotIn("add_rating(", handler)
+        self.assertNotIn("train(", handler)
+
+    def test_liked_only_folder_builds_positive_reference_profile(self):
+        for i in range(24):
+            self.add_rating_embedding(i, 9.0, "import")
+        profile = APP.vision_profile(self.store, APP.VisionEngine.MODEL_ID)
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile["mode"], "positive_prototype")
+        self.assertEqual(profile["positive"], 24)
+        self.assertEqual(profile["negative"], 0)
+        positive = array("f", [1.0, 0.0] + [0.0] * 510).tobytes()
+        orthogonal = array("f", [0.0, 1.0] + [0.0] * 510).tobytes()
+        self.assertGreater(APP.vision_affinity(positive, profile),
+                           APP.vision_affinity(orthogonal, profile))
+
+    def test_imported_folder_labels_are_usable_with_reduced_weight(self):
+        for i in range(10):
+            self.add_rating_embedding(i, 9.0 if i % 2 == 0 else 1.0)
+        for i in range(10, 40):
+            self.add_rating_embedding(i, 9.0 if i % 2 == 0 else 1.0, "import")
+        profile = APP.vision_profile(self.store, APP.VisionEngine.MODEL_ID)
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile["positive"], 20)
+        self.assertEqual(profile["negative"], 20)
+
+    def test_visual_ranker_trains_and_reports_grouped_holdout(self):
+        for i in range(30):
+            self.add_rating_embedding(i, 9.0 if i % 2 == 0 else 1.0)
+        profile = APP.vision_profile(self.store, APP.VisionEngine.MODEL_ID)
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile["positive"], 15)
+        self.assertEqual(profile["negative"], 15)
+        metrics = profile["metrics"]
+        self.assertGreaterEqual(metrics["n_test"], 4)
+        self.assertIn("balanced_accuracy", metrics)
+        self.assertIn("pairwise", metrics)
+        self.assertGreater(metrics["pairwise"], 0.9)
+        positive = array("f", [1.0, 0.0] + [0.0] * 510).tobytes()
+        negative = array("f", [0.0, 1.0] + [0.0] * 510).tobytes()
+        self.assertGreater(APP.vision_affinity(positive, profile),
+                           APP.vision_affinity(negative, profile))
+        # The trained profile is cached and reused until feedback or an embedding changes.
+        self.assertEqual(profile, APP.vision_profile(self.store, APP.VisionEngine.MODEL_ID))
+        with self.store.db:
+            self.store.db.execute(
+                "UPDATE vision_embeddings SET ts=999 WHERE path=?",
+                ("/safe-test/photo_0.jpg",))
+        refreshed = APP.vision_profile(self.store, APP.VisionEngine.MODEL_ID)
+        self.assertGreater(refreshed["stamp"], profile["stamp"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
