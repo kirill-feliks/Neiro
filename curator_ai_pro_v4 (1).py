@@ -1016,7 +1016,7 @@ def vision_profile(store, model_id):
     except ImportError:
         return None
     rows = store.db.execute(
-        "SELECT v.embedding,r.score,r.dhash,r.ts,v.ts FROM vision_embeddings v "
+        "SELECT v.embedding,r.score,r.dhash,r.ts,v.ts,r.origin FROM vision_embeddings v "
         "JOIN ratings r ON r.path=v.path "
         "WHERE v.model_id=? AND r.origin IN ('manual','import') "
         "ORDER BY r.ts DESC LIMIT 2500", (model_id,)).fetchall()
@@ -1027,7 +1027,7 @@ def vision_profile(store, model_id):
             and cached.get("stamp") == stamp and cached.get("n") == len(rows)):
         return cached
     samples = []
-    for blob, score, hsh, _rating_ts, _embedding_ts in rows:
+    for blob, score, hsh, _rating_ts, _embedding_ts, origin in rows:
         if score >= LIKE_LINE:
             label = 1
         elif score <= STRONG_MINUS:
@@ -1040,7 +1040,7 @@ def vision_profile(store, model_id):
         norm = float(np.linalg.norm(vec))
         if not math.isfinite(norm) or norm <= 1e-12:
             continue
-        source_weight = 0.65 if len(rows) and False else 1.0
+        source_weight = 0.65 if origin == "import" else 1.0
         samples.append((vec / norm, label, source_weight, int(hsh, 16)))
     positives = sum(row[1] == 1 for row in samples)
     negatives = len(samples) - positives
@@ -2257,7 +2257,7 @@ def serve(app, args):
 
         def do_POST(self):
             route, _, ok = self.query()
-            actions = {"/next": lambda d: panel.reply(d["mode"]),
+            actions = {"/next": lambda d: panel.reply(d["mode"], min_score=d.get("min_score")),
                        "/rate": panel.rate, "/undo": panel.undo,
                        "/act": panel.act, "/status": panel.status,
                        "/folder": panel.folder}
