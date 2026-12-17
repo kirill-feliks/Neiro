@@ -933,33 +933,116 @@ def vision_index(app):
     print(green("Индекс визуальных признаков сохранён. Можно продолжить позже."))
 
 
+def _fit_vision_linear(rows, epochs=140, seed=17):
+    """Небольшой L2-регуляризованный logistic ranker для нормированных 512D-векторов."""
+    import numpy as np
+    x = np.asarray([row[0] for row in rows], dtype=np.float32)
+    y = np.asarray([row[1] for row in rows], dtype=np.float32)
+    positives = max(1, int(y.sum()))
+    negatives = max(1, len(y) - positives)
+    weights = np.where(y > 0.5, len(y) / (2.0 * positives),
+                       len(y) / (2.0 * negatives)).astype(np.float32)
+    w = np.zeros(x.shape[1], dtype=np.float32)
+    bias = 0.0
+    rng = random.Random(seed)
+    order = list(range(len(y)))
+    l2 = 0.025
+    for epoch in range(epochs):
+        rng.shuffle(order)
+        rate = 0.045 / (1.0 + epoch / 90.0)
+        for i in order:
+            z = float(np.dot(w, x[i]) + bias)
+            p = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z))))
+            grad = (p - float(y[i])) * float(weights[i])
+            w -= rate * (grad * x[i] + l2 * w)
+            bias -= rate * grad
+    return w, float(bias)
+
+
+def _vision_metrics(rows, weights, bias):
+    """Метрики считаются только на строках, не участвовавших в обучении."""
+    import numpy as np
+    labels, probs = [], []
+    for vec, label, _weight, _hsh in rows:
+        z = float(np.dot(weights, vec) + bias)
+        probs.append(1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z)))))
+        labels.append(int(label))
+    pos = [p for p, y in zip(probs, labels) if y == 1]
+    neg = [p for p, y in zip(probs, labels) if y == 0]
+    if not pos or not neg:
+        return None
+    pred = [p >= 0.5 for p in probs]
+    tpr = sum(pred[i] for i, y in enumerate(labels) if y == 1) / len(pos)
+    tnr = sum(not pred[i] for i, y in enumerate(labels) if y == 0) / len(neg)
+    pairwise = sum((p > n) + 0.5 * (p == n) for p in pos for n in neg) / (len(pos) * len(neg))
+    return {"accuracy": sum(p == bool(y) for p, y in zip(pred, labels)) / len(labels),
+            "balanced_accuracy": (tpr + tnr) / 2.0,
+            "pairwise": pairwise, "n_test": len(labels),
+            "positive_test": len(pos), "negative_test": len(neg)}
+
+
 def vision_profile(store, model_id):
-    """Centroids from explicit ratings; dislikes pull the preference away."""
-    np = None
+    """Train/cache a personal visual classifier using manual labels only."""
     try:
         import numpy as np
     except ImportError:
         return None
     rows = store.db.execute(
-        "SELECT v.embedding,r.score FROM vision_embeddings v JOIN ratings r ON r.path=v.path "
-        "WHERE v.model_id=? ORDER BY r.ts DESC LIMIT 2500", (model_id,)).fetchall()
-    pos, neg = [], []
-    for blob, score in rows:
-        vec = np.frombuffer(blob, dtype=np.float32)
+        "SELECT v.embedding,r.score,r.dhash,r.ts FROM vision_embeddings v "
+        "JOIN ratings r ON r.path=v.path "
+        "WHERE v.model_id=? AND r.origin='manual' "
+        "ORDER BY r.ts DESC LIMIT 2500", (model_id,)).fetchall()
+    stamp = max((float(row[3] or 0) for row in rows), default=0.0)
+    cached = store.get("vision_ranker")
+    if (cached and cached.get("model_id") == model_id
+            and cached.get("stamp") == stamp and cached.get("n") == len(rows)):
+        return cached
+    samples = []
+    for blob, score, hsh, _ts in rows:
         if score >= LIKE_LINE:
-            pos.append(vec)
+            label = 1
         elif score <= STRONG_MINUS:
-            neg.append(vec)
-    # Один-два примера слишком легко смещают профиль. Ждём минимум
-    # три независимые ручные оценки с каждой стороны.
-    if len(pos) < 3 or len(neg) < 3:
+            label = 0
+        else:
+            continue
+        vec = np.frombuffer(blob, dtype=np.float32)
+        if vec.size != 512 or not np.isfinite(vec).all():
+            continue
+        norm = float(np.linalg.norm(vec))
+        if not math.isfinite(norm) or norm <= 1e-12:
+            continue
+        samples.append((vec / norm, label, 1.0, int(hsh, 16)))
+    positives = sum(row[1] == 1 for row in samples)
+    negatives = len(samples) - positives
+    # Need enough examples for both fitting and a meaningful grouped holdout.
+    if positives < 12 or negatives < 12:
         return None
-    def center(items):
-        if not items: return None
-        c = np.mean(np.stack(items), axis=0)
-        n = float(np.linalg.norm(c))
-        return c / n if n else c
-    return center(pos), center(neg)
+    folds = make_folds(samples, 5)
+    holdout = None
+    for fold in sorted(set(folds)):
+        test = [row for row, assigned in zip(samples, folds) if assigned == fold]
+        train_rows = [row for row, assigned in zip(samples, folds) if assigned != fold]
+        tp = sum(row[1] == 1 for row in test)
+        tn = sum(row[1] == 0 for row in test)
+        rp = sum(row[1] == 1 for row in train_rows)
+        rn = sum(row[1] == 0 for row in train_rows)
+        if tp >= 2 and tn >= 2 and rp >= 10 and rn >= 10:
+            holdout = train_rows, test
+            break
+    if holdout is None:
+        return None
+    train_rows, test_rows = holdout
+    test_weights, test_bias = _fit_vision_linear(train_rows, seed=23)
+    metrics = _vision_metrics(test_rows, test_weights, test_bias)
+    if metrics is None:
+        return None
+    weights, bias = _fit_vision_linear(samples, seed=29)
+    result = {"model_id": model_id, "stamp": stamp, "n": len(rows),
+              "positive": positives, "negative": negatives,
+              "weights": weights.astype(float).tolist(), "bias": bias,
+              "metrics": metrics, "trained_at": time.time()}
+    store.put("vision_ranker", result)
+    return result
 
 
 def vision_affinity(blob, profile):
@@ -967,12 +1050,13 @@ def vision_affinity(blob, profile):
         return None
     import numpy as np
     vec = np.frombuffer(blob, dtype=np.float32)
-    pos, neg = profile
-    p = float(np.dot(vec, pos)) if pos is not None else 0.0
-    n = float(np.dot(vec, neg)) if neg is not None else 0.0
-    # cosine difference -> 0..10; not an objective beauty score
-    raw = 5.0 + 5.0 * (p - n) / (2.0 if pos is not None and neg is not None else 1.0)
-    return clamp(raw)
+    weights = np.asarray(profile["weights"], dtype=np.float32)
+    if vec.size != 512 or weights.size != 512 or not np.isfinite(vec).all():
+        return None
+    z = float(np.dot(vec, weights) + profile["bias"])
+    probability = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z))))
+    # Персональная оценка предпочтения, а не объективная оценка красоты.
+    return clamp(probability * 10.0)
 
 def candidates(app):
     """Ещё не оценённые и не пропущенные фото из источника."""
