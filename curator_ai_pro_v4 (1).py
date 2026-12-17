@@ -2552,7 +2552,8 @@ class Panel:
     def scan_folders(self):
         """Single-pass recursive folder inventory; counts include descendants."""
         root = self.app.source
-        excluded = {"review", "liked", "disliked", "unpleasure"}
+        excluded = {"review"}
+        label_folders = {"liked", "disliked", "unpleasure"}
         counts = {}
         stack = [(root, "")]
         while stack:
@@ -2567,7 +2568,25 @@ class Panel:
                                 continue
                             relative = (relative_parent + "/" + entry.name).strip("/")
                             counts.setdefault(relative, 0)
-                            stack.append((Path(entry.path), relative))
+                            if entry.name.casefold() in label_folders:
+                                # Keep label folders visible for the likes-search selector,
+                                # but do not expose their contents as rating candidates.
+                                pending = [Path(entry.path)]
+                                while pending:
+                                    current = pending.pop()
+                                    try:
+                                        with os.scandir(current) as children:
+                                            for child in children:
+                                                if child.name.startswith(".") or child.name.startswith("_"):
+                                                    continue
+                                                if child.is_dir(follow_symlinks=False):
+                                                    pending.append(Path(child.path))
+                                                elif os.path.splitext(child.name)[1].lower() in EXTENSIONS:
+                                                    counts[relative] += 1
+                                    except OSError:
+                                        continue
+                            else:
+                                stack.append((Path(entry.path), relative))
                         elif os.path.splitext(entry.name)[1].lower() in EXTENSIONS:
                             if relative_parent:
                                 parts = relative_parent.split("/")
@@ -2585,12 +2604,13 @@ class Panel:
         name = data.get("name", "")
         if name and name not in self.folders():
             return self.reply(data["mode"], "Такой папки нет.")
+        if name.casefold() in ("liked", "disliked", "unpleasure"):
+            return self.reply(data["mode"],
+                              "Эта папка — источник меток, а не галерея для оценки.")
         self.app.focus = name
         self.app.store.put("focus", name)
         self.queue = []
         msg = f"Ищу только в папке {name}." if name else "Ищу во всех папках."
-        if name.startswith("_") or name.casefold() in ("liked", "disliked", "unpleasure"):
-            msg = "Эта папка только для обучения, фото из неё не отбираются."
         return self.reply(data["mode"], msg, data.get("min_score"))
 
     def rate(self, data):
