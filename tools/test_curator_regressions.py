@@ -108,8 +108,14 @@ class VisionProfileTests(unittest.TestCase):
         negative = array("f", [0.0, 1.0] + [0.0] * 510).tobytes()
         self.assertGreater(APP.vision_affinity(positive, profile),
                            APP.vision_affinity(negative, profile))
-        # The trained profile is cached and reused until feedback changes.
+        # The trained profile is cached and reused until feedback or an embedding changes.
         self.assertEqual(profile, APP.vision_profile(self.store, APP.VisionEngine.MODEL_ID))
+        with self.store.db:
+            self.store.db.execute(
+                "UPDATE vision_embeddings SET ts=999 WHERE path=?",
+                ("/safe-test/photo_0.jpg",))
+        refreshed = APP.vision_profile(self.store, APP.VisionEngine.MODEL_ID)
+        self.assertGreater(refreshed["stamp"], profile["stamp"])
 
 
 if __name__ == "__main__":
