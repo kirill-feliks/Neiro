@@ -1010,7 +1010,7 @@ def _vision_metrics(rows, weights, bias):
 
 
 def vision_profile(store, model_id):
-    """Train/cache a personal visual classifier using manual labels only."""
+    """Train/cache a personal visual classifier from manual and folder labels."""
     try:
         import numpy as np
     except ImportError:
