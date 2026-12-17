@@ -12,8 +12,12 @@
 - Selects NNAPI, XNNPACK, and CPU providers in that order when available.
 - Validates the ONNX input contract and 512-dimensional finite output.
 - Added a panel action to build/resume the visual embedding index.
-- The visual preference profile activates only after at least three manually
-  rated likes and three manually rated dislikes have matching embeddings.
+- A regularized 512D logistic preference head is trained on MobileCLIP embeddings
+  using manual ratings only; imported folder labels are excluded from this head.
+- The visual head waits for at least 12 explicit likes and 12 explicit dislikes,
+  and requires a grouped held-out fold with both classes before activation.
+- It reports held-out accuracy, balanced accuracy, and pairwise ranking accuracy;
+  if a valid split cannot be formed, the visual head stays disabled.
 - Fixed score-cache invalidation when the visual preference profile changes.
 - Fixed repeated CLIP blending: a cached final score is no longer blended again
   every time the panel or report requests it.
@@ -23,9 +27,10 @@
 ## Important limits
 
 MobileCLIP-S2 is an image encoder, not a beauty detector and not a trained
-personal preference model by itself. Curator's personal ratings remain the
-source of preference labels. The visual profile is a lightweight similarity
-signal; the existing Ridge/MLP/kNN model remains part of the ensemble.
+personal preference model by itself. Curator's manual ratings are the labels for
+the visual preference head. That head is a small regularized linear classifier,
+not a fine-tuned encoder. The existing Ridge/MLP/kNN model remains part of the
+ensemble. Its validation metrics are separate from the visual head's metrics.
 
 The current preprocessing matches the published Xenova MobileCLIP-S2
 processor settings: RGB, resize shortest edge to 256, center crop 256x256,
@@ -35,8 +40,11 @@ https://huggingface.co/Xenova/mobileclip_s2/blob/main/preprocessor_config.json
 
 The previous on-device test verified that the model loads and returns finite
 512D embeddings on synthetic input. It did not measure ranking quality on
-real photos. The regression tests here also do not certify photo-ranking
-quality. That requires a held-out set of the user's own manual ratings.
+real photos. The regression tests here use synthetic vectors and do not certify
+real-photo ranking quality. The app's visual-head metrics are computed on a
+grouped held-out subset of manual labels, but real-world quality still depends
+on having enough varied, representative ratings. Metrics are not an IQ score
+or a beauty score.
 
 ## Safe validation
 
