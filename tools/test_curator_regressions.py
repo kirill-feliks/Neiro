@@ -164,6 +164,38 @@ class CoreRegressionTests(unittest.TestCase):
             store.db.close()
 
 
+    def test_transfer_never_moves_or_deletes_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "original.jpg"
+            destination = root / "liked"
+            destination.mkdir()
+            source.write_bytes(b"original-photo-bytes")
+            copied = APP.transfer(source, destination)
+            self.assertTrue(source.is_file())
+            self.assertEqual(source.read_bytes(), b"original-photo-bytes")
+            self.assertTrue(copied.is_file())
+            self.assertEqual(copied.read_bytes(), source.read_bytes())
+
+    def test_scan_never_deletes_stale_photo_rows(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        start = source.index("def scan(app):")
+        end = source.index("# ───────────────────────────── 6. Модель", start)
+        scanner = source[start:end]
+        self.assertIn("Never delete stale index rows during a scan", scanner)
+        self.assertIn("записи сохранены", scanner)
+        self.assertNotIn("DELETE FROM photos", scanner)
+
+    def test_move_flag_is_compatibility_only(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertIn("self.move = False", source)
+        start = source.index("def apply_rating(")
+        end = source.index("def undo(", start)
+        handler = source[start:end]
+        self.assertIn("target = transfer(path, folder)", handler)
+        self.assertNotIn("app.move", handler)
+
+
 class VisionProfileTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
