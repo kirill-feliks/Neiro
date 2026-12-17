@@ -446,6 +446,52 @@ class VisionProfileTests(unittest.TestCase):
         self.assertGreater(refreshed["stamp"], profile["stamp"])
 
 
+    def test_liked_only_search_accepts_path_string_candidate_resolution(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import os
+        import numpy as np
+
+        class FakeEngine:
+            MODEL_ID = APP.VisionEngine.MODEL_ID
+            def encode(self, _path):
+                vector = np.zeros(512, dtype=np.float32)
+                vector[0] = 1.0
+                return vector.tobytes()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "gallery"
+            liked = root / "Liked"
+            liked.mkdir(parents=True)
+            candidate = root / "candidate.jpg"
+            candidate.write_bytes(b"candidate")
+            liked_files = []
+            for index in range(12):
+                path = liked / f"like_{index}.jpg"
+                path.write_bytes(b"liked")
+                liked_files.append((str(path), path.stat().st_size,
+                                    int(path.stat().st_mtime)))
+            store = APP.Store(Path(tmp) / "test.db")
+            stat = candidate.stat()
+            with store.db:
+                store.db.execute(
+                    "INSERT INTO photos VALUES(?,?,?,?,?,?,?,?,?)",
+                    (str(candidate), stat.st_size, int(stat.st_mtime),
+                     APP.FEATURE_VERSION, APP.pack([0.0] * len(APP.NAMES)),
+                     "0000000000000000", 10, 10, None))
+            app = SimpleNamespace(source=root, store=store, vision=None,
+                                  vision_model=None)
+            candidate_row = (str(candidate), stat.st_size,
+                             int(stat.st_mtime))
+            all_files = liked_files + [candidate_row]
+            with patch.object(APP, "get_vision", return_value=FakeEngine()), \\
+                 patch.object(APP, "walk", return_value=liked_files):
+                result = APP.liked_only_search(app, liked, batch_size=10)
+            self.assertIn("Профиль построен только по 12 лайкам", result)
+            self.assertIn(str(candidate), store.get("liked_search_scores"))
+            store.db.close()
+
+
 class SafeTrainingBackupTests(unittest.TestCase):
     def test_backup_uses_consistent_sqlite_snapshot(self):
         import importlib.util
