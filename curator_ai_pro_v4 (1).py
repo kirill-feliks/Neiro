@@ -906,12 +906,18 @@ class VisionEngine:
     def encode(self, path):
         np = self.np
         with Image.open(path) as im:
-            im = ImageOps.exif_transpose(im).convert("RGB")
+            # Decode JPEGs at reduced resolution where Pillow supports draft().
+            # Thumbnail before RGB conversion keeps peak RAM bounded on Android.
+            im.draft("RGB", (512, 512))
+            im = ImageOps.exif_transpose(im)
+            im.thumbnail((512, 512), Image.Resampling.BILINEAR)
             w, h = im.size
-            scale = 256 / min(w, h)
-            im = im.resize((max(256, round(w*scale)), max(256, round(h*scale))), Image.Resampling.BILINEAR)
-            left, top = (im.width-256)//2, (im.height-256)//2
-            im = im.crop((left, top, left+256, top+256))
+            if w < 1 or h < 1:
+                raise ValueError("Изображение имеет нулевой размер.")
+            side = min(w, h)
+            left, top = (w - side) // 2, (h - side) // 2
+            im = im.crop((left, top, left + side, top + side))
+            im = im.resize((256, 256), Image.Resampling.BILINEAR).convert("RGB")
             x = np.asarray(im, dtype=np.float32) / 255.0
         # Xenova MobileCLIP-S2 preprocessor: rescale to [0,1], no mean/std normalization.
         x = x.transpose(2, 0, 1)[None, ...].astype(np.float32)
