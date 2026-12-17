@@ -55,7 +55,7 @@ class CoreRegressionTests(unittest.TestCase):
 
     def test_visual_index_is_limited_to_rated_photos(self):
         source = APP_FILE.read_text(encoding="utf-8")
-        start = source.index("def vision_index(app):")
+        start = source.index("def vision_index(app")
         end = source.index("def _fit_vision_linear", start)
         indexer = source[start:end]
         self.assertIn("SELECT DISTINCT path FROM ratings", indexer)
