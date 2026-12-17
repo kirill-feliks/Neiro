@@ -1,0 +1,2233 @@
+#/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Curator AI Pro v3 — персональный отбор фото, профиль Android / Termux.
+
+Установка:
+    pkg update && pkg install python python-pillow
+    termux-setup-storage
+Запуск:
+    python curator.py            # меню
+    python curator.py scan --source /storage/emulated/0/DCIM
+    python curator.py rate
+    python curator.py pick --threshold 7 --min 10 --max 40
+
+Разделы файла:
+    1. Настройки            4. Признаки и dhash      7. Действия (scan/rate/pick)
+    2. Панель (ANSI)        5. Сканирование          8. CLI и меню
+    3. База SQLite          6. Модель (ансамбль)
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import heapq
+import html
+import io
+import json
+import math
+import os
+import random
+import secrets
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import warnings
+from array import array
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from operator import mul
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+try:
+    from PIL import (Image, ImageChops, ImageFilter, ImageOps, ImageStat,
+                     UnidentifiedImageError)
+except ImportError:
+    sys.exit("Нет Pillow. В Termux выполните:  pkg install python-pillow")
+
+# ───────────────────────────── 1. Настройки ─────────────────────────────
+FEATURE_VERSION = 1            # увеличьте, если меняете признаки
+EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+STRONG_PLUS, STRONG_MINUS = 7.5, 3.5
+LIKE_LINE = 5.5                # граница «нравится» для метрики точности
+DUP_DISTANCE = 6               # сколько бит dhash могут отличаться у дубля
+MIN_RATINGS = 12               # минимум оценок для первой модели
+MAX_TRAIN = 2500               # потолок выборки (самые свежие)
+KNN_MEMORY = 500               # сколько оценок помнит «сосед»
+RETRAIN_EVERY = 10             # Android: реже запускаем тяжёлое обучение
+RELAX_STEP, RELAX_FLOOR = 0.25, 5.5
+
+Image.MAX_IMAGE_PIXELS = 120_000_000         # ограничиваем риск переполнения памяти на телефоне
+warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+
+# ───────────────────────────── 2. Панель (ANSI) ─────────────────────────
+COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def paint(text, code):
+    return f"\x1b[{code}m{text}\x1b[0m" if COLOR else str(text)
+
+
+def green(t): return paint(t, "32")
+def red(t): return paint(t, "31")
+def yellow(t): return paint(t, "33")
+def cyan(t): return paint(t, "36")
+def bold(t): return paint(t, "1")
+def dim(t): return paint(t, "2")
+
+
+def width():
+    return max(36, min(shutil.get_terminal_size((50, 24)).columns, 72))
+
+
+def bar(value, total, size=20, color=green):
+    part = 0.0 if total <= 0 else max(0.0, min(1.0, value / total))
+    full = int(round(part * size))
+    return color("█" * full) + dim("░" * (size - full))
+
+
+def spark(values):
+    """Мини-график в одну строку."""
+    if not values:
+        return "—"
+    blocks = "▁▂▃▄▅▆▇█"
+    low, high = min(values), max(values)
+    span = (high - low) or 1
+    return "".join(blocks[int((v - low) / span * 7)] for v in values)
+
+
+def box(title, lines):
+    """Рамка с заголовком; длинные строки обрезаются по ширине экрана."""
+    inner = width() - 4
+    print(cyan("╭─ ") + bold(title) + " " +
+          cyan("─" * max(0, inner - len(title) - 1) + "╮"))
+    for line in lines:
+        visible = ANSI_RE.sub("", line)
+        if len(visible) > inner:
+            line = visible = visible[:inner - 1] + "…"
+        print(cyan("│ ") + line + " " * (inner - len(visible)) + cyan(" │"))
+    print(cyan("╰" + "─" * (inner + 2) + "╯"))
+
+
+JOB = {"file": None}            # сюда фоновый процесс пишет свой статус
+
+
+def set_status(text):
+    if JOB["file"]:
+        try:
+            JOB["file"].write_text(text, encoding="utf-8")
+        except OSError:
+            pass
+
+
+def progress(done, total, started, label):
+    if done % 250 == 0 or done == total or total < 250:
+        set_status(f"{label}: {done} из {total}")
+    elapsed = max(time.time() - started, 1e-6)
+    speed = done / elapsed
+    eta = (total - done) / speed if speed else 0
+    text = (f"{label} {bar(done, total, 14)} {done}/{total} "
+            f"{speed:.0f}/с ост.{int(eta) // 60}:{int(eta) % 60:02d}")
+    print("\r" + text + "\x1b[K" if sys.stdout.isatty() else text,
+          end="" if done < total else "\n", flush=True)
+
+
+def preview(path):
+    """Цветное превью прямо в терминале (символ ▀ = два пикселя)."""
+    if not COLOR:
+        return
+    try:
+        with Image.open(path) as img:
+            img.draft("RGB", (256, 256))
+            img = ImageOps.exif_transpose(img).convert("RGB")
+            img.thumbnail((width() - 4, 40))
+            w, h = img.width, img.height - img.height % 2
+            px = img.load()
+            for y in range(0, h, 2):
+                row = []
+                for x in range(w):
+                    r, g, b = px[x, y]
+                    r2, g2, b2 = px[x, y + 1]
+                    row.append(f"\x1b[38;2;{r};{g};{b};48;2;{r2};{g2};{b2}m▀")
+                print("  " + "".join(row) + "\x1b[0m")
+    except Exception as exc:          # превью не должно ронять сессию
+        print(dim(f"  превью недоступно: {exc}"))
+
+
+def ask(prompt):
+    """input(), который не падает при закрытом вводе."""
+    try:
+        return input(prompt).strip().lower()
+    except EOFError:
+        return "q"
+
+
+# ───────────────────────────── 3. База SQLite ───────────────────────────
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS photos(
+    path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, ver INTEGER,
+    feats BLOB, dhash TEXT, w INTEGER, h INTEGER, err TEXT);
+CREATE INDEX IF NOT EXISTS photos_key ON photos(size, mtime);
+CREATE TABLE IF NOT EXISTS ratings(
+    fkey TEXT PRIMARY KEY, dhash TEXT, path TEXT, score REAL, feats BLOB,
+    session INTEGER, ts REAL, pred REAL, origin TEXT, ver INTEGER);
+CREATE TABLE IF NOT EXISTS offered(fkey TEXT PRIMARY KEY, kind TEXT, ts REAL);
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS vision_embeddings(
+    path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, embedding BLOB,
+    model_id TEXT, ts REAL);
+CREATE INDEX IF NOT EXISTS vision_model_idx ON vision_embeddings(model_id);
+"""
+
+
+class Store:
+    """Кэш, оценки и модель в одном файле. SQLite пишет атомарно."""
+
+    def __init__(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path, timeout=30, check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")   # читать и писать разом
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute("PRAGMA cache_size=-16384")  # около 16 МБ кэша SQLite
+        self.db.execute("PRAGMA temp_store=MEMORY")
+        self.db.execute("PRAGMA busy_timeout=30000")
+        self.db.executescript(SCHEMA)
+        self.db.commit()
+
+    def get(self, key, default=None):
+        row = self.db.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+    def put(self, key, value):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)",
+                            (key, json.dumps(value)))
+
+    def next_session(self):
+        number = self.get("session", 0) + 1
+        self.put("session", number)
+        return number
+
+
+def pack(vector):
+    return array("f", vector).tobytes()
+
+
+def unpack(blob):
+    values = array("f")
+    values.frombytes(blob)
+    return values.tolist()
+
+
+def file_key(size, mtime):
+    """Отпечаток файла: переживает перемещение и копирование с датой."""
+    return f"{size}:{mtime}"
+
+
+# ───────────────────────────── 4. Признаки ──────────────────────────────
+NAMES = (
+    ["яркость", "контраст", "тени", "средние тона", "света", "энтропия",
+     "насыщенность", "разброс насыщ.", "красный", "зелёный", "синий",
+     "разброс R", "разброс G", "разброс B", "красочность", "теплота",
+     "резкость", "детализация", "пропорции", "разрешение", "вертикальность",
+     "симметрия", "акцент в центре"]
+    + ["гистограмма яркости"] * 8 + ["палитра"] * 12
+    + ["гистограмма насыщ."] * 4 + ["свет по зонам"] * 9
+    + ["детали по зонам"] * 9 + ["цветовая композиция"] * 48
+)
+IDX_BRIGHT, IDX_SHARP = 0, 16
+
+
+def dhash(gray):
+    """Перцептивный хэш 64 бита: сравниваем соседние пиксели 9x8."""
+    px = gray.resize((9, 8), Image.Resampling.BILINEAR).tobytes()
+    bits = 0
+    for row in range(8):
+        for col in range(8):
+            bits = (bits << 1) | (px[row * 9 + col] > px[row * 9 + col + 1])
+    return f"{bits:016x}"
+
+
+def hamming(a, b):
+    return bin(a ^ b).count("1")
+
+
+def percentile(hist, total, q):
+    acc = 0
+    for level, count in enumerate(hist):
+        acc += count
+        if acc >= total * q:
+            return level
+    return 255
+
+
+def extract(path):
+    """Возвращает (признаки, dhash, ширина, высота). Всё считает Pillow (C)."""
+    with Image.open(path) as img:
+        w, h = img.size
+        if img.format != "JPEG" and w * h > 40_000_000:
+            raise ValueError("слишком большое изображение для телефона")
+        orientation = img.getexif().get(274, 1)
+        if orientation in (5, 6, 7, 8):
+            w, h = h, w
+        img.draft("RGB", (320, 320))      # JPEG декодируется в 4–64 раза легче
+        img = ImageOps.exif_transpose(img)
+        if img.mode in ("RGBA", "LA", "P"):
+            rgba = img.convert("RGBA")
+            img = Image.alpha_composite(
+                Image.new("RGBA", rgba.size, "white"), rgba)
+        img = img.convert("RGB")
+        img.thumbnail((256, 256))
+
+    big_gray = img.convert("L")
+    small = img.resize((64, 64), Image.Resampling.BILINEAR)
+    gray = small.convert("L")
+    hsv = small.convert("HSV")
+    hue, sat, _ = hsv.split()
+    total = 64 * 64
+
+    lum, rgb, sats = ImageStat.Stat(gray), ImageStat.Stat(small), ImageStat.Stat(sat)
+    lhist = gray.histogram()
+    entropy = -sum(c / total * math.log2(c / total) for c in lhist if c)
+
+    r, g, b = small.split()
+    rg = ImageStat.Stat(ImageChops.difference(r, g))
+    yb = ImageStat.Stat(ImageChops.difference(
+        ImageChops.add(r, g, scale=2.0), b))
+    colorful = (math.hypot(rg.stddev[0], yb.stddev[0])
+                + 0.3 * math.hypot(rg.mean[0], yb.mean[0])) / 100
+
+    lap = big_gray.filter(ImageFilter.Kernel(
+        (3, 3), [0, 1, 0, 1, -4, 1, 0, 1, 0], scale=1, offset=128))
+    edges = big_gray.filter(ImageFilter.FIND_EDGES)
+    # обрезаем рамку: фильтры дают на краях артефакты
+    inner = (1, 1, max(2, lap.width - 1), max(2, lap.height - 1))
+    lap, edges = lap.crop(inner), edges.crop(inner)
+    sharp = math.log1p(ImageStat.Stat(lap).var[0]) / 10
+    detail = ImageStat.Stat(edges).mean[0] / 64
+
+    mirror = ImageChops.difference(gray, ImageOps.mirror(gray))
+    symmetry = 1 - ImageStat.Stat(mirror).mean[0] / 255
+    center = ImageStat.Stat(gray.crop((16, 16, 48, 48))).mean[0]
+    accent = (center - lum.mean[0]) / 255
+
+    f = [lum.mean[0] / 255, lum.stddev[0] / 128,
+         percentile(lhist, total, .05) / 255, percentile(lhist, total, .5) / 255,
+         percentile(lhist, total, .95) / 255, entropy / 8,
+         sats.mean[0] / 255, sats.stddev[0] / 128,
+         *(m / 255 for m in rgb.mean), *(s / 128 for s in rgb.stddev),
+         colorful, (rgb.mean[0] - rgb.mean[2]) / 255,
+         sharp, detail,
+         math.log(w / h), math.log1p(w * h / 1e6) / 4, float(h > w),
+         symmetry, accent]
+
+    f += [sum(lhist[i * 32:(i + 1) * 32]) / total for i in range(8)]
+    mask = sat.point(lambda v: 255 if v > 40 else 0)   # серое не имеет оттенка
+    hhist = hue.histogram(mask)
+    f += [sum(hhist[i * 256 // 12:(i + 1) * 256 // 12]) / total
+          for i in range(12)]
+    shist = sat.histogram()
+    f += [sum(shist[i * 64:(i + 1) * 64]) / total for i in range(4)]
+    f += [v / 255 for v in gray.resize((3, 3), Image.Resampling.BOX).tobytes()]
+    f += [v / 64 for v in edges.resize((3, 3), Image.Resampling.BOX).tobytes()]
+    f += [v / 255 for v in small.resize((4, 4), Image.Resampling.BOX).tobytes()]
+    return f, dhash(gray), w, h
+
+
+def safe_extract(item):
+    """Для потоков: ошибка одной картинки превращается в запись, а не в краш."""
+    path, size, mtime = item
+    try:
+        return item, extract(path), None
+    except (OSError, ValueError, SyntaxError, MemoryError,
+            UnidentifiedImageError, Image.DecompressionBombError) as exc:
+        return item, None, f"{type(exc).__name__}: {exc}"[:200]
+    except Exception as exc:
+        return item, None, f"неожиданно {type(exc).__name__}: {exc}"[:200]
+
+
+# ───────────────────────────── 5. Сканирование ──────────────────────────
+def walk(root, skip):
+    """Обход без рекурсии; скрытые папки (.thumbnails) и свои папки мимо."""
+    stack = [root]
+    while stack:
+        folder = stack.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for e in entries:
+                    if e.name.startswith("."):
+                        continue
+                    if e.is_dir(follow_symlinks=False):
+                        # папки на "_" служебные: прошлые отборы, мусор
+                        if (not e.name.startswith("_")
+                                and Path(e.path).resolve() not in skip):
+                            stack.append(e.path)
+                    elif os.path.splitext(e.name)[1].lower() in EXTENSIONS:
+                        st = e.stat()
+                        yield e.path, st.st_size, int(st.st_mtime)
+        except OSError as exc:
+            print(yellow(f"Нет доступа: {folder} ({exc.strerror})"))
+
+
+def scan(app):
+    source = app.source
+    if not source.is_dir():
+        print(red(f"Папка не найдена: {source}"))
+        print("Выполните termux-setup-storage или укажите --source")
+        return False
+    db = app.store.db
+    skip = {p.resolve() for p in (app.review, app.liked, app.disliked)}
+    known = {row[0]: row[1:] for row in
+             db.execute("SELECT path,size,mtime,ver FROM photos")}
+    seen, todo, cached, moved = set(), [], 0, 0
+    for path, size, mtime in walk(str(source), skip):
+        seen.add(path)
+        if known.get(path) == (size, mtime, FEATURE_VERSION):
+            cached += 1
+            continue
+        # файл переместили: берём готовые признаки по отпечатку и имени
+        twin = None
+        for row in db.execute(
+                "SELECT path,feats,dhash,w,h,err FROM photos "
+                "WHERE size=? AND mtime=? AND ver=?",
+                (size, mtime, FEATURE_VERSION)):
+            if os.path.basename(row[0]) == os.path.basename(path):
+                twin = row
+                break
+        if twin:
+            db.execute("INSERT OR REPLACE INTO photos VALUES(?,?,?,?,?,?,?,?,?)",
+                       (path, size, mtime, FEATURE_VERSION, *twin[1:]))
+            moved += 1
+        else:
+            todo.append((path, size, mtime))
+    db.commit()
+
+    started, done, broken = time.time(), 0, 0
+    if todo:
+        with ThreadPoolExecutor(app.workers) as pool:
+            # порциями: память не растёт, Ctrl+C теряет максимум одну порцию
+            for start in range(0, len(todo), 12):
+                for item, result, error in pool.map(safe_extract,
+                                                    todo[start:start + 12]):
+                    feats, hsh, w, h = result or (None, None, 0, 0)
+                    db.execute(
+                        "INSERT OR REPLACE INTO photos VALUES(?,?,?,?,?,?,?,?,?)",
+                        (*item, FEATURE_VERSION,
+                         pack(feats) if feats else None, hsh, w, h, error))
+                    done += 1
+                    broken += error is not None
+                    if done % 8 == 0 or done == len(todo):
+                        progress(done, len(todo), started, "Скан")
+                db.commit()
+
+    # чистим записи об исчезнувших файлах (только внутри источника)
+    prefix = str(source).rstrip("/") + "/"
+    gone = [(p,) for p in known if p.startswith(prefix) and p not in seen]
+    if seen:            # пустой результат = возможно, отвалился доступ
+        db.executemany("DELETE FROM photos WHERE path=?", gone)
+        db.commit()
+    spent = time.time() - started
+    box("Скан завершён", [
+        f"Найдено фото:   {len(seen)}",
+        f"Из кэша:        {green(cached)}  перемещённых: {moved}",
+        f"Обработано:     {done}  ({done / spent if done and spent else 0:.0f}/с)",
+        f"Битых:          {red(broken) if broken else 0}",
+    ])
+    return True
+
+
+# ───────────────────────────── 6. Модель ────────────────────────────────
+def dot(a, b):
+    return sum(map(mul, a, b))
+
+
+def clamp(v, low=0.0, high=10.0):
+    return low if v < low else high if v > high else v
+
+
+def cholesky_solve(a, b):
+    """Решение симметричной положительно определённой системы a·x = b."""
+    n = len(b)
+    low = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        row = low[i]
+        for j in range(i + 1):
+            s = a[i][j] - dot(row[:j], low[j][:j])
+            row[j] = math.sqrt(max(s, 1e-9)) if i == j else s / low[j][j]
+    y = [0.0] * n
+    for i in range(n):
+        y[i] = (b[i] - dot(low[i][:i], y[:i])) / low[i][i]
+    x = [0.0] * n
+    for i in range(n - 1, -1, -1):
+        x[i] = (y[i] - sum(low[k][i] * x[k] for k in range(i + 1, n))) / low[i][i]
+    return x
+
+
+def gram(rows, targets, weights):
+    """Взвешенные суммы X'X и X'y (только нижний треугольник)."""
+    d = len(rows[0]) if rows else 0
+    a = [[0.0] * (i + 1) for i in range(d)]
+    b = [0.0] * d
+    for x, y, w in zip(rows, targets, weights):
+        for i in range(d):
+            wx = w * x[i]
+            a[i] = [s + wx * v for s, v in zip(a[i], x)]
+            b[i] += wx * y
+    return a, b
+
+
+def relevance(rows, targets, weights):
+    """Насколько каждый признак связан с вашими оценками (модуль корреляции)."""
+    total = sum(weights)
+    my = dot(weights, targets) / total
+    dy = [y - my for y in targets]
+    vy = sum(w * v * v for w, v in zip(weights, dy)) or 1e-9
+    result = []
+    for column in zip(*rows):
+        mx = dot(weights, column) / total
+        cov = sum(w * (x - mx) * v for w, x, v in zip(weights, column, dy))
+        vx = sum(w * (x - mx) ** 2 for w, x in zip(weights, column)) or 1e-9
+        result.append(abs(cov) / math.sqrt(vx * vy))
+    return result
+
+
+class Net:
+    """Маленькая нейросеть: входы → 8 нейронов tanh → 1 выход + прямые связи."""
+
+    def __init__(self, inputs=None, hidden=8, seed=0, state=None):
+        if state:
+            self.w, self.v, self.skip, self.b = state
+            return
+        rnd = random.Random(seed)
+        scale = 1 / math.sqrt(inputs)
+        self.w = [[rnd.uniform(-scale, scale) for _ in range(inputs)]
+                  for _ in range(hidden)]
+        self.v = [rnd.uniform(-.3, .3) for _ in range(hidden)]
+        self.skip, self.b = [0.0] * inputs, 0.0
+
+    def predict(self, x):
+        h = [math.tanh(dot(row, x)) for row in self.w]
+        return self.b + dot(self.v, h) + dot(self.skip, x)
+
+    def fit(self, rows, targets, weights, epochs, seed):
+        rnd = random.Random(seed)
+        order = list(range(len(rows)))
+        mean_w = sum(weights) / len(weights)
+        self.b = dot(weights, targets) / sum(weights)
+        for epoch in range(epochs):
+            rnd.shuffle(order)
+            rate = 0.012 / (1 + 3 * epoch / epochs)
+            keep = 1 - rate * 0.03                  # L2-регуляризация
+            for i in order:
+                x = rows[i]
+                h = [math.tanh(dot(row, x)) for row in self.w]
+                out = self.b + dot(self.v, h) + dot(self.skip, x)
+                step = rate * clamp((out - targets[i]) * weights[i] / mean_w,
+                                    -1.0, 1.0)
+                for j, hj in enumerate(h):
+                    back = step * self.v[j] * (1 - hj * hj)
+                    self.w[j] = [p * keep - back * xi
+                                 for p, xi in zip(self.w[j], x)]
+                    self.v[j] = self.v[j] * keep - step * hj
+                self.skip = [p * keep - step * 0.3 * xi
+                             for p, xi in zip(self.skip, x)]
+                self.b -= step
+
+    def state(self):
+        return [self.w, self.v, self.skip, self.b]
+
+
+def weigh(z, rel, top):
+    """Оставляет главные признаки и растягивает их по важности."""
+    return [z[i] * rel[i] for i in top]
+
+
+def knn_predict(x, memory, k=9):
+    """Мнение по самым похожим оценённым фото (x и память уже взвешены)."""
+    near = heapq.nsmallest(
+        k, ((math.dist(x, m), y, w) for m, y, w in memory))
+    num = den = 0.0
+    for d, y, w in near:
+        s = w / (d * d + 0.25)
+        num += s * y
+        den += s
+    return num / den
+
+
+class Model:
+    """Ансамбль: ridge + нейросети + k ближайших соседей."""
+
+    def __init__(self, data):
+        self.d = data
+        self.nets = [Net(state=s) for s in data["nets"]]
+
+    def scale(self, feats):
+        return [clamp((v - m) / s, -4.0, 4.0)
+                for v, m, s in zip(feats, self.d["mean"], self.d["std"])]
+
+    def predict(self, feats):
+        """Возвращает (оценка 0..10, неуверенность)."""
+        d = self.d
+        z = self.scale(feats)
+        ridge = d["bias"] + dot(d["ridge"], z)
+        sub = [z[i] for i in d["top"]]
+        nets = [n.predict(sub) for n in self.nets]
+        knn = knn_predict(weigh(z, d["rel"], d["top"]), d["memory"])
+        parts = [ridge, sum(nets) / len(nets) if nets else ridge, knn]
+        score = dot(d["blend"], parts)
+        opinions = [ridge, knn, *nets]
+        avg = sum(opinions) / len(opinions)
+        doubt = math.sqrt(sum((o - avg) ** 2 for o in opinions) / len(opinions))
+        return clamp(score), doubt
+
+    def explain(self, feats, count=2):
+        """Какие свойства тянут оценку вверх и вниз (по линейной части)."""
+        groups = {}
+        for name, w, z in zip(NAMES, self.d["ridge"], self.scale(feats)):
+            groups[name] = groups.get(name, 0.0) + w * z
+        ranked = sorted(groups.items(), key=lambda kv: kv[1])
+        up = [n for n, v in reversed(ranked[-count:]) if v > 0.05]
+        down = [n for n, v in ranked[:count] if v < -0.05]
+        return up, down
+
+
+def load_model(store):
+    data = store.get("model")
+    return Model(data) if data and data.get("ver") == FEATURE_VERSION else None
+
+
+def load_samples(store):
+    """Оценки с весами: контраст × свежесть × баланс классов."""
+    rows = store.db.execute(
+        "SELECT feats,score,session,dhash,origin FROM ratings "
+        "WHERE ver=? ORDER BY ts DESC LIMIT ?",
+        (FEATURE_VERSION, MAX_TRAIN)).fetchall()
+    newest = max((r[2] for r in rows), default=0)
+    liked = sum(r[1] >= LIKE_LINE for r in rows)
+    disliked = len(rows) - liked
+    samples = []
+    for blob, score, session, hsh, origin in rows:
+        weight = 2.0 if score >= STRONG_PLUS or score <= STRONG_MINUS else 1.0
+        weight *= max(0.35, 0.5 ** ((newest - session) / 8))
+        side = liked if score >= LIKE_LINE else disliked
+        if liked and disliked:
+            weight *= clamp(math.sqrt(len(rows) / (2 * side)), 0.7, 2.0)
+        if origin == "import":
+            weight *= 0.7          # оценка из папки грубее вашей личной
+        samples.append((unpack(blob), float(score), weight, int(hsh, 16)))
+    random.Random(0).shuffle(samples)     # в памяти «соседей» нужны все классы
+    return samples
+
+
+def make_folds(samples, k):
+    """Дубли и серии кладём в один фолд, иначе точность будет «нарисованной»."""
+    leaders, folds = [], []
+    for _, _, _, hsh in samples:
+        for leader, fold in leaders:
+            if hamming(hsh, leader) <= DUP_DISTANCE:
+                folds.append(fold)
+                break
+        else:
+            fold = len(leaders) % k
+            leaders.append((hsh, fold))
+            folds.append(fold)
+    return folds
+
+
+def top_features(rel, count=32):
+    return heapq.nlargest(count, range(len(rel)), key=rel.__getitem__)
+
+
+def train(store, quick=False, verbose=True, samples=None, save=True):
+    """Кросс-валидация → выбор регуляризации и долей ансамбля → финал."""
+    if samples is None:
+        samples = load_samples(store)
+    scores = [s[1] for s in samples]
+    if len(samples) < MIN_RATINGS or max(scores) - min(scores) < 3:
+        if verbose:
+            print(yellow(f"Оценок: {len(samples)}. Для обучения нужно ≥{MIN_RATINGS} "
+                         "и обязательно с плохими: выберите «2» и оцените "
+                         "несколько десятков фото."))
+        return None
+    started = time.time()
+
+    def stage(number, text):
+        set_status(f"Обучение, шаг {number} из 4: {text}")
+        if verbose:
+            print(f"  {bar(number, 4, 10, cyan)} {text}", flush=True)
+
+    stage(1, "нормализация признаков")
+    feats = [s[0] for s in samples]
+    y = [s[1] for s in samples]
+    wt = [s[2] for s in samples]
+    mean = [sum(c) / len(c) for c in zip(*feats)]
+    std = [max(math.sqrt(sum((v - m) ** 2 for v in c) / len(c)), 0.03)
+           for c, m in zip(zip(*feats), mean)]
+    z = [[clamp((v - m) / s, -4.0, 4.0) for v, m, s in zip(f, mean, std)]
+         for f in feats]
+
+    folds = make_folds(samples, 5)
+    used = sorted(set(folds))
+    k = len(used)
+    parts = []
+    for fold in used:
+        idx = [i for i, f in enumerate(folds) if f == fold]
+        parts.append(gram([z[i] for i in idx], [y[i] for i in idx],
+                          [wt[i] for i in idx]))
+    d = len(mean)
+    total_a = [[sum(p[0][i][j] for p in parts) for j in range(i + 1)]
+               for i in range(d)]
+    total_b = [sum(p[1][i] for p in parts) for i in range(d)]
+    center = dot(wt, y) / sum(wt)
+
+    def solve(skip, lam):
+        """Ridge без фолда skip; свободный член считается отдельно."""
+        idx = [i for i in range(len(z)) if folds[i] != skip]
+        sw = sum(wt[i] for i in idx) or 1e-9
+        xm = [sum(wt[i] * z[i][j] for i in idx) / sw for j in range(d)]
+        ym = sum(wt[i] * y[i] for i in idx) / sw
+        a = [[0.0] * d for _ in range(d)]
+        b = [0.0] * d
+        sa, sb = parts[used.index(skip)] if skip is not None else (None, None)
+        for i in range(d):
+            for j in range(i + 1):
+                v = total_a[i][j] - (sa[i][j] if sa else 0) - sw * xm[i] * xm[j]
+                a[i][j] = a[j][i] = v
+            a[i][i] += lam
+            b[i] = total_b[i] - (sb[i] if sb else 0) - sw * xm[i] * ym
+        w = cholesky_solve(a, b)
+        return w, ym - dot(w, xm)
+
+    stage(2, "подбор ridge-регуляризации")
+    oof = [[center] * len(y) for _ in range(3)]     # ridge, сеть, соседи
+    best_lam, best_err = 30.0, float("inf")
+    if k >= 2:
+        for lam in ((30.0,) if quick else (10.0, 30.0, 100.0, 300.0)):
+            pred = [center] * len(y)
+            for fold in used:
+                w, bias = solve(fold, lam)
+                for i in range(len(y)):
+                    if folds[i] == fold:
+                        pred[i] = clamp(bias + dot(w, z[i]))
+            err = sum(wi * (p - t) ** 2 for wi, p, t in zip(wt, pred, y))
+            if err < best_err:
+                best_lam, best_err, oof[0] = lam, err, pred
+
+    epochs = max(8, min(60, 24000 // len(y)))
+    stage(3, "проверка на отложенных фото")
+    for fold in used if k >= 2 else []:
+        tr = [i for i in range(len(y)) if folds[i] != fold]
+        te = [i for i in range(len(y)) if folds[i] == fold]
+        rel = relevance([z[i] for i in tr], [y[i] for i in tr],
+                        [wt[i] for i in tr])
+        top = top_features(rel)
+        memory = [(weigh(z[i], rel, top), y[i], wt[i])
+                  for i in tr[:KNN_MEMORY]]
+        net = None
+        if not quick:
+            net = Net(len(top), seed=fold)
+            net.fit([[z[i][j] for j in top] for i in tr], [y[i] for i in tr],
+                    [wt[i] for i in tr], epochs, fold)
+        for i in te:
+            oof[2][i] = knn_predict(weigh(z[i], rel, top), memory)
+            oof[1][i] = (clamp(net.predict([z[i][j] for j in top]))
+                         if net else oof[0][i])
+
+    # доли участников: перебор с шагом 0.1, сумма долей = 1
+    best_blend, best_err = [0.6, 0.0, 0.4], float("inf")
+    for a in range(11):
+        for b in range(11 - a if not quick else 1):
+            blend = [a / 10, b / 10, (10 - a - b) / 10]
+            err = sum(wi * (blend[0] * p + blend[1] * q + blend[2] * r - t) ** 2
+                      for wi, p, q, r, t in zip(wt, *oof, y))
+            if err < best_err:
+                best_err, best_blend = err, blend
+    final = [dot(best_blend, col) for col in zip(*oof)]
+
+    # метрики только по предсказаниям «вслепую»
+    mae = sum(abs(p - t) for p, t in zip(final, y)) / len(y)
+    avg = sum(y) / len(y)
+    base = sum(abs(avg - t) for t in y) / len(y) or 1e-9
+    accuracy = sum((p >= LIKE_LINE) == (t >= LIKE_LINE)
+                   for p, t in zip(final, y)) / len(y)
+    good = [p for p, t in zip(final, y) if t >= LIKE_LINE][:400]
+    bad = [p for p, t in zip(final, y) if t < LIKE_LINE][:400]
+    pairs = (sum((g > b) + 0.5 * (g == b) for g in good for b in bad)
+             / (len(good) * len(bad))) if good and bad else 0.5
+    iq = round(70 + 60 * max(0.0, 2 * pairs - 1) + 20 * min(1.0, len(y) / 600))
+
+    stage(4, "финальное обучение")
+    rel = relevance(z, y, wt)
+    top = top_features(rel)
+    ridge, bias = solve(None, best_lam)
+    nets = []
+    for seed in range(0 if quick else 3):
+        net = Net(len(top), seed=100 + seed)
+        net.fit([[row[j] for j in top] for row in z], y, wt, epochs, seed)
+        nets.append(net.state())
+    metrics = {"n": len(y), "mae": mae, "base": base, "acc": accuracy,
+               "pairs": pairs, "iq": iq, "seconds": time.time() - started}
+    data = {"ver": FEATURE_VERSION, "mean": mean, "std": std, "ridge": ridge,
+            "bias": bias, "rel": rel, "top": top, "nets": nets,
+            "blend": best_blend, "metrics": metrics, "count": len(y),
+            "stamp": time.time(),
+            "memory": [(weigh(z[i], rel, top), y[i], wt[i])
+                       for i in range(min(len(y), KNN_MEMORY))]}
+    if not save:
+        return Model(data)
+    store.put("model", data)
+    if not quick:
+        store.put("history", (store.get("history", []) + [iq])[-30:])
+    return Model(data)
+
+
+# ───────────────────────────── 7. Действия ──────────────────────────────
+class App:
+    def __init__(self, args):
+        self.store = Store(Path(args.db).expanduser())
+        shared = Path("/storage/emulated/0")
+        default_home = ((shared / "JuicyVault") if (shared / "JuicyVault").is_dir()
+                        else (shared / "Curator" if os.access(shared, os.W_OK)
+                              else Path.home() / "Curator"))
+        self.home = Path(args.home or self.store.get("home")
+                         or default_home).expanduser().resolve()
+        safe_source = shared / "JuicyVault" / "SAFE_PHOTOS"
+        default_source = (safe_source if safe_source.is_dir() else
+                          (shared / "DCIM" if shared.is_dir() else Path.cwd()))
+        self.source = Path(args.source or self.store.get("source")
+                           or default_source).expanduser().resolve()
+        self.store.put("home", str(self.home))
+        self.store.put("source", str(self.source))
+        self.review = self.home / "review"
+        self.liked = self.home / "liked"
+        self.disliked = self.home / "disliked"
+        self.status_file = Path(args.db).expanduser().with_suffix(".status")
+        for folder in (self.review, self.liked, self.disliked):
+            folder.mkdir(parents=True, exist_ok=True)
+        self.focus = self.store.get("focus", "")     # где искать ("" = везде)
+        self.workers = max(1, min(args.workers, 3))
+        self.move = args.move
+        self.liked_from = (Path(args.liked_from).expanduser().resolve()
+                           if args.liked_from else None)
+        self.vision_model = Path(args.vision_model or (self.home / "models" / "vision_model.onnx")).expanduser().resolve()
+        self.vision = None
+
+
+
+# ─────────────────────── Vision Engine (optional ONNX) ──────────────────────
+class VisionEngine:
+    """MobileCLIP-compatible ONNX image encoder. Model weights are user-supplied."""
+    MODEL_ID = "mobileclip-s2-xenova-int8-256"
+    def __init__(self, model_path):
+        try:
+            import numpy as np
+            import onnxruntime as ort
+        except ImportError as exc:
+            raise RuntimeError("Для Vision Engine нужны numpy и onnxruntime. "
+                               "Если onnxruntime недоступен в Termux, этот режим пока не запустится.") from exc
+        if not model_path.is_file():
+            raise RuntimeError(f"Не найден ONNX-файл визуальной модели: {model_path}")
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 2
+        opts.inter_op_num_threads = 1
+        opts.enable_mem_pattern = False
+        self.np = np
+        self.session = ort.InferenceSession(str(model_path), sess_options=opts,
+                                            providers=["CPUExecutionProvider"])
+        self.input_name = self.session.get_inputs()[0].name
+        self.output_name = self.session.get_outputs()[0].name
+
+    def encode(self, path):
+        np = self.np
+        with Image.open(path) as im:
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            w, h = im.size
+            scale = 256 / min(w, h)
+            im = im.resize((max(256, round(w*scale)), max(256, round(h*scale))), Image.Resampling.BILINEAR)
+            left, top = (im.width-256)//2, (im.height-256)//2
+            im = im.crop((left, top, left+256, top+256))
+            x = np.asarray(im, dtype=np.float32) / 255.0
+        # Xenova MobileCLIP-S2 preprocessor: rescale to [0,1], no mean/std normalization.
+        x = x.transpose(2, 0, 1)[None, ...].astype(np.float32)
+        out = self.session.run([self.output_name], {self.input_name: x})[0]
+        vec = np.asarray(out, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(vec))
+        if not norm:
+            raise RuntimeError("Визуальная модель вернула нулевой вектор")
+        vec /= norm
+        return array("f", vec.tolist()).tobytes()
+
+
+def get_vision(app):
+    if app.vision is not None:
+        return app.vision
+    app.vision = VisionEngine(app.vision_model)
+    return app.vision
+
+
+def vision_index(app):
+    """Incrementally cache embeddings; one image at a time, resumable."""
+    engine = get_vision(app)
+    db = app.store.db
+    prefix = str(app.source).rstrip("/") + "/"
+    rows = list(db.execute("SELECT path,size,mtime FROM photos WHERE path LIKE ? AND err IS NULL",
+                           (prefix + "%",)))
+    todo = []
+    for path, size, mtime in rows:
+        cached = db.execute("SELECT size,mtime,model_id FROM vision_embeddings WHERE path=?", (path,)).fetchone()
+        if not cached or cached != (size, mtime, engine.MODEL_ID):
+            todo.append((path, size, mtime))
+    print(f"Vision Engine: {len(todo)} фото требуют анализа; всего в индексе {len(rows)}.")
+    started = time.time()
+    for n, (path, size, mtime) in enumerate(todo, 1):
+        try:
+            emb = engine.encode(path)
+            with db:
+                db.execute("INSERT OR REPLACE INTO vision_embeddings VALUES(?,?,?,?,?,?)",
+                           (path, size, mtime, emb, engine.MODEL_ID, time.time()))
+        except Exception as exc:
+            print(yellow(f"Пропуск {Path(path).name}: {str(exc)[:120]}"))
+        if n % 20 == 0 or n == len(todo):
+            progress(n, len(todo), started, "Vision")
+    print(green("Индекс визуальных признаков сохранён. Можно продолжить позже."))
+
+
+def vision_profile(store, model_id):
+    """Centroids from explicit ratings; dislikes pull the preference away."""
+    np = None
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    rows = store.db.execute(
+        "SELECT v.embedding,r.score FROM vision_embeddings v JOIN ratings r ON r.path=v.path "
+        "WHERE v.model_id=? ORDER BY r.ts DESC LIMIT 2500", (model_id,)).fetchall()
+    pos, neg = [], []
+    for blob, score in rows:
+        vec = np.frombuffer(blob, dtype=np.float32)
+        if score >= LIKE_LINE:
+            pos.append(vec)
+        elif score <= STRONG_MINUS:
+            neg.append(vec)
+    if not pos and not neg:
+        return None
+    def center(items):
+        if not items: return None
+        c = np.mean(np.stack(items), axis=0)
+        n = float(np.linalg.norm(c))
+        return c / n if n else c
+    return center(pos), center(neg)
+
+
+def vision_affinity(blob, profile):
+    if not blob or not profile:
+        return None
+    import numpy as np
+    vec = np.frombuffer(blob, dtype=np.float32)
+    pos, neg = profile
+    p = float(np.dot(vec, pos)) if pos is not None else 0.0
+    n = float(np.dot(vec, neg)) if neg is not None else 0.0
+    # cosine difference -> 0..10; not an objective beauty score
+    raw = 5.0 + 5.0 * (p - n) / (2.0 if pos is not None and neg is not None else 1.0)
+    return clamp(raw)
+
+def candidates(app):
+    """Ещё не оценённые и не пропущенные фото из источника."""
+    db = app.store.db
+    rated = {r[0] for r in db.execute("SELECT fkey FROM ratings")}
+    rated_paths = {r[0] for r in db.execute("SELECT path FROM ratings")}
+    skipped = {r[0] for r in
+               db.execute("SELECT fkey FROM offered WHERE kind='skip'")}
+    prefix = str(app.source / app.focus).rstrip("/") + "/"
+    for path, size, mtime, blob, hsh, w, h in db.execute(
+            "SELECT path,size,mtime,feats,dhash,w,h FROM photos "
+            "WHERE feats IS NOT NULL AND ver=?", (FEATURE_VERSION,)):
+        key = file_key(size, mtime)
+        if (path.startswith(prefix) and key not in rated
+                and key not in skipped and path not in rated_paths):
+            yield {"path": path, "key": key, "blob": blob,
+                   "dhash": int(hsh, 16), "w": w, "h": h}
+
+
+def rated_hashes(store):
+    return [int(r[0], 16) for r in store.db.execute("SELECT dhash FROM ratings")]
+
+
+def is_dup(hsh, others):
+    return any(hamming(hsh, o) <= DUP_DISTANCE for o in others)
+
+
+def quality_penalty(feats, item, trained_on):
+    """Штраф за явный брак. Чем больше оценок, тем больше доверяем вкусу."""
+    penalty = 0.0
+    if feats[IDX_SHARP] < 0.25:
+        penalty += 0.6                      # сильный смаз
+    if feats[IDX_BRIGHT] < 0.08 or feats[IDX_BRIGHT] > 0.94:
+        penalty += 0.8                      # чёрный или выбитый кадр
+    if item["w"] * item["h"] < 400_000:
+        penalty += 0.5                      # крошечная картинка
+    return penalty * max(0.3, 1 - trained_on / 600)
+
+
+def apply_model(model, item):
+    """Прогноз модели минус штраф за технический брак."""
+    feats = unpack(item["blob"])
+    score, item["doubt"] = model.predict(feats)
+    item["score"] = clamp(
+        score - quality_penalty(feats, item, model.d["count"]))
+
+
+def disliked_hashes(store):
+    """Отпечатки всех дизлайкнутых фото — исключаем и визуальные копии."""
+    return [int(row[0], 16) for row in store.db.execute(
+        "SELECT dhash FROM ratings WHERE score<=? AND dhash IS NOT NULL",
+        (STRONG_MINUS,)) if row[0]]
+
+
+def all_photo_items(app):
+    """Все проиндексированные фото для глобального топа, кроме дизлайков."""
+    prefix = str(app.source / app.focus).rstrip("/") + "/"
+    disliked_paths = {r[0] for r in app.store.db.execute(
+        "SELECT path FROM ratings WHERE score<=?", (STRONG_MINUS,))}
+    blocked_hashes = disliked_hashes(app.store)
+    rows = app.store.db.execute(
+        "SELECT path,size,mtime,feats,dhash,w,h FROM photos "
+        "WHERE feats IS NOT NULL AND ver=?", (FEATURE_VERSION,))
+    for path, size, mtime, blob, hsh, w, h in rows:
+        if not path.startswith(prefix) or path in disliked_paths or not Path(path).is_file():
+            continue
+        dh = int(hsh, 16)
+        # Не показываем повторно даже слегка изменённые копии дизлайкнутого фото.
+        if is_dup(dh, blocked_hashes):
+            continue
+        yield {"path": path, "key": file_key(size, mtime), "blob": blob,
+               "dhash": dh, "w": w, "h": h}
+
+
+def load_scores(store):
+    return (store.get("scores") or {}).get("s", {})
+
+
+def score_all(app, model, label="Оценка", cached_only=False, include_rated=False):
+    """Прогнозы кэшируются: пока модель та же, повторно ничего не считается."""
+    items = list(all_photo_items(app) if include_rated else candidates(app))
+    cache = app.store.get("scores") or {}
+    same = bool(model) and cache.get("stamp") == model.d.get("stamp")
+    known = cache.get("s", {}) if same or cached_only else {}
+    started, fresh = time.time(), 0
+    # Vision ranker is active only when embeddings and explicit user ratings exist.
+    profile = vision_profile(app.store, VisionEngine.MODEL_ID)
+    vision_rows = {r[0]: r[1] for r in app.store.db.execute(
+        "SELECT path,embedding FROM vision_embeddings WHERE model_id=?", (VisionEngine.MODEL_ID,))} if profile else {}
+    for n, item in enumerate(items, 1):
+        item["score"], item["doubt"] = 5.0, random.random()
+        if item["path"] in known:
+            item["score"], item["doubt"] = known[item["path"]]
+        elif model and not cached_only:
+            apply_model(model, item)
+            fresh += 1
+        affinity = vision_affinity(vision_rows.get(item["path"]), profile) if profile else None
+        if affinity is not None:
+            item["score"] = clamp(item["score"] * 0.55 + affinity * 0.45)
+            item["vision_score"] = round(affinity, 2)
+        if len(items) > 1500 and (n % 250 == 0 or n == len(items)):
+            progress(n, len(items), started, label)
+    if fresh:
+        merged = dict(known)
+        merged.update({i["path"]: (round(i["score"], 3), round(i["doubt"], 3))
+                       for i in items})
+        app.store.put("scores", {"stamp": model.d.get("stamp"), "s": merged})
+    return items
+
+
+def build_queue(app, model, limit=60, items=None):
+    """Активное обучение: спорные + лучшие + случайные, без дублей."""
+    if items is None:
+        items = score_all(app, model)
+    if not items:
+        return []
+    random.shuffle(items)
+    if model:
+        pools = [sorted(items, key=lambda i: -i["doubt"]),
+                 sorted(items, key=lambda i: -i["score"]), items]
+        plan = [0, 1, 0, 1, 0, 2]           # 50% / 33% / 17%
+    else:
+        pools, plan = [items], [0]
+    taken = rated_hashes(app.store)
+    queue, chosen, pos = [], set(), [0] * len(pools)
+    step = 0
+    while len(queue) < limit and any(pos[i] < len(pools[i])
+                                     for i in range(len(pools))):
+        which = plan[step % len(plan)]
+        step += 1
+        while pos[which] < len(pools[which]):
+            item = pools[which][pos[which]]
+            pos[which] += 1
+            if item["path"] not in chosen and not is_dup(item["dhash"], taken):
+                chosen.add(item["path"])
+                taken.append(item["dhash"])
+                queue.append(item)
+                break
+    return queue
+
+
+def transfer(source, folder, move):
+    """Копия/перенос без перезаписи чужих файлов; дата файла сохраняется."""
+    target = folder / source.name
+    number = 1
+    while target.exists():
+        target = folder / f"{source.stem}_{number}{source.suffix}"
+        number += 1
+    stat = source.stat()
+    part = target.with_name(target.name + ".part")
+    try:
+        shutil.copyfile(source, part)
+        os.replace(part, target)            # файл появляется только целиком
+    finally:
+        part.unlink(missing_ok=True)
+    try:
+        os.utime(target, (stat.st_atime, stat.st_mtime))
+    except OSError:
+        pass                                # некоторые карты это запрещают
+    if move:
+        source.unlink()
+    return target
+
+
+def add_rating(store, item, path, score, session, pred, origin):
+    with store.db:
+        store.db.execute(
+            "INSERT OR REPLACE INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (item["key"], f"{item['dhash']:016x}", path, score, item["blob"],
+             session, time.time(), pred, origin, FEATURE_VERSION))
+
+
+def apply_rating(app, item, score, session, model):
+    """Сначала файл, потом база. Возвращает данные для отмены."""
+    path = Path(item["path"])
+    folder = (app.liked if score >= STRONG_PLUS
+              else app.disliked if score <= STRONG_MINUS else None)
+    target, moved = None, False
+    if folder and path.parent != folder:
+        # копии из review переносим; оригиналы только копируем (или --move)
+        moved = app.move or app.review in path.parents
+        try:
+            target = transfer(path, folder, moved)
+        except OSError as exc:
+            print(red(f"Не удалось перенести файл: {exc}"))
+            moved = False
+    add_rating(app.store, item, str(target if moved and target else path),
+               score, session, item["score"] if model else None, "manual")
+    # If a reviewed file is moved into liked/disliked, keep its visual vector linked.
+    if target and moved:
+        row = app.store.db.execute(
+            "SELECT size,mtime,embedding,model_id FROM vision_embeddings WHERE path=?",
+            (str(path),)).fetchone()
+        if row:
+            try:
+                st = target.stat()
+                with app.store.db:
+                    app.store.db.execute(
+                        "INSERT OR REPLACE INTO vision_embeddings VALUES(?,?,?,?,?,?)",
+                        (str(target), st.st_size, int(st.st_mtime), row[2], row[3], time.time()))
+            except OSError:
+                pass
+    return item, target, moved
+
+
+def undo(app, record):
+    item, target, moved = record
+    if target and target.exists():
+        if moved:
+            transfer(target, Path(item["path"]).parent, True)
+        else:
+            target.unlink()
+    with app.store.db:
+        app.store.db.execute("DELETE FROM ratings WHERE fkey=?", (item["key"],))
+        app.store.db.execute("DELETE FROM offered WHERE fkey=?", (item["key"],))
+
+
+def parse_score(text):
+    try:
+        value = float(text.replace(",", "."))
+    except ValueError:
+        return None
+    return value if 0 <= value <= 10 else None
+
+
+def latest_review_items(app):
+    """Только последняя папка отбора: старые файлы сюда не попадают."""
+    folder = Path(app.store.get("last_pick", "") or "/nonexistent")
+    if not folder.is_dir():
+        return []
+    done = {r[0] for r in app.store.db.execute("SELECT fkey FROM ratings")}
+    items = []
+    for entry in app.store.get("last_pick_items", []):
+        path = folder / entry["name"]
+        if path.is_file() and entry["key"] not in done:
+            row = app.store.db.execute(
+                "SELECT feats,dhash,w,h FROM photos WHERE path=?",
+                (entry["source"],)).fetchone()
+            if row:
+                items.append({"path": str(path), "key": entry["key"],
+                              "blob": row[0], "dhash": int(row[1], 16),
+                              "w": row[2], "h": row[3],
+                              "score": entry["score"], "doubt": 0.0})
+    return items
+
+
+def rate(app, from_review=False):
+    model = load_model(app.store)
+    queue = latest_review_items(app) if from_review else build_queue(app, model)
+    if not queue:
+        print(yellow("Нечего оценивать. Сделайте scan"
+                     + (" и pick." if from_review else ".")))
+        return
+    session = app.store.next_session()
+    history, rated, index = [], 0, 0
+    print(dim("0..10 оценка · d не нравится · s пропуск · o открыть · "
+              "u отмена · q выход"))
+    try:
+        while index < len(queue):
+            item = queue[index]
+            path = Path(item["path"])
+            if not path.is_file():
+                index += 1
+                continue
+            print()
+            preview(path)
+            info = [f"{path.name}", f"{item['w']}×{item['h']}  "
+                    f"{path.stat().st_size / 1e6:.1f} МБ"]
+            if model:
+                feats = unpack(item["blob"])
+                up, down = model.explain(feats)
+                sure = ("уверена" if item["doubt"] < 0.6 else
+                        "сомневается" if item["doubt"] < 1.3 else "не знает")
+                info.append(f"Прогноз: {bar(item['score'], 10, 10)} "
+                            f"{item['score']:.1f} ({sure})")
+                if up:
+                    info.append(green("+ " + ", ".join(up)))
+                if down:
+                    info.append(red("− " + ", ".join(down)))
+            box(f"Кадр {index + 1}/{len(queue)} · оценено {rated}", info)
+            answer = ask("оценка> ")
+            if answer in ("q", "й"):
+                break
+            if answer in ("o", "щ"):
+                opener = shutil.which("termux-open")
+                if opener:
+                    subprocess.run([opener, str(path)], check=False)
+                else:
+                    print(yellow("Нет termux-open: pkg install termux-tools"))
+                continue
+            if answer in ("u", "г"):
+                if not history:
+                    print(yellow("Отменять нечего."))
+                    continue
+                record, was_rating = history.pop()
+                undo(app, record)
+                rated -= was_rating
+                index -= 1
+                queue[index] = record[0]
+                print(green("Отменено."))
+                continue
+            if answer in ("s", "ы"):
+                with app.store.db:
+                    app.store.db.execute(
+                        "INSERT OR REPLACE INTO offered VALUES(?,?,?)",
+                        (item["key"], "skip", time.time()))
+                history.append(((item, None, False), 0))
+                index += 1
+                continue
+            score = 1.0 if answer in ("d", "в") else parse_score(answer)
+            if score is None:
+                print(yellow("Введите число 0..10, d, s, o, u или q."))
+                continue
+            history.append((apply_rating(app, item, score, session, model), 1))
+            rated += 1
+            index += 1
+            if rated % RETRAIN_EVERY == 0:
+                print(cyan("Быстро дообучаюсь…"))
+                fresh = train(app.store, quick=True, verbose=False)
+                if fresh:
+                    model = fresh
+                    for other in queue[index:]:
+                        apply_model(model, other)
+    finally:
+        # срабатывает и при q, и при Ctrl+C; оценки уже в базе
+        if rated:
+            print(cyan(f"\nСохранено оценок: {rated}. Полное обучение…"))
+            train(app.store)
+            dashboard(app)
+
+
+def histogram_lines(values, buckets, label):
+    peak = max(values, default=0) or 1
+    return [f"{label(i):>4} {bar(v, peak, 18)} {v}"
+            for i, v in zip(buckets, values)]
+
+
+def pick(app, threshold, minimum, maximum, auto):
+    model = load_model(app.store)
+    if not model:
+        print(yellow("Модели ещё нет: сначала оцените фото (rate) или import."))
+        return
+    items = score_all(app, model, "Отбор")
+    seen = {r[0] for r in app.store.db.execute(
+        "SELECT fkey FROM offered WHERE kind='pick'")}
+    fresh = sorted((i for i in items if i["key"] not in seen),
+                   key=lambda i: -i["score"])
+    if not fresh:
+        print(yellow("Свежих фото не осталось: всё оценено или уже предлагалось."))
+        print("Добавьте фото и сделайте scan, или выполните: reset-offered")
+        return
+
+    rated = rated_hashes(app.store)
+
+    def select(limit_score):
+        chosen, hashes = [], list(rated)
+        for item in fresh:
+            if item["score"] < limit_score or len(chosen) >= maximum:
+                break
+            if not is_dup(item["dhash"], hashes):
+                chosen.append(item)
+                hashes.append(item["dhash"])
+        return chosen
+
+    counts = [0] * 10
+    for item in fresh:
+        counts[min(9, int(item["score"]))] += 1
+    box("Прогнозы по свежим фото",
+        histogram_lines(counts, range(10), lambda i: f"{i}–{i + 1}"))
+
+    chosen = select(threshold)
+    if len(chosen) < minimum:
+        print(yellow(f"На пороге {threshold:.2f} найдено {len(chosen)} свежих "
+                     f"фото, нужно минимум {minimum}."))
+        lower, relaxed = threshold, chosen
+        while len(relaxed) < minimum and lower > RELAX_FLOOR:
+            lower = max(RELAX_FLOOR, lower - RELAX_STEP)
+            relaxed = select(lower)
+        if len(relaxed) > len(chosen) and (
+                auto or ask(f"Смягчить до {lower:.2f} ({len(relaxed)} фото)? "
+                            "[y/N] ") in ("y", "д")):
+            threshold, chosen = lower, relaxed
+            print(cyan(f"Порог смягчён до {threshold:.2f}."))
+    if not chosen:
+        print(red("Подходящих новых фото нет. Ничего не скопировано."))
+        return
+
+    # у каждого отбора своя папка, поэтому старое с новым не смешивается
+    stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+    folder, number = app.review / stamp, 1
+    while folder.exists():                    # два отбора за одну секунду
+        number += 1
+        folder = app.review / f"{stamp}_{number}"
+    folder.mkdir(parents=True)
+    manifest = []
+    try:
+        for n, item in enumerate(chosen, 1):
+            source = Path(item["path"])
+            name = f"{n:03d}_{item['score']:.1f}_{source.name}"
+            try:
+                copy = transfer(source, folder, False).rename(folder / name)
+            except OSError as exc:
+                print(red(f"Пропущен {source.name}: {exc}"))
+                continue
+            manifest.append({"name": copy.name, "source": str(source),
+                             "key": item["key"], "score": item["score"]})
+            with app.store.db:
+                app.store.db.execute(
+                    "INSERT OR REPLACE INTO offered VALUES(?,?,?)",
+                    (item["key"], "pick", time.time()))
+    finally:
+        app.store.put("last_pick", str(folder))
+        app.store.put("last_pick_items", manifest)
+    box("Отбор готов", [
+        f"Скопировано: {green(len(manifest))}  порог: {threshold:.2f}",
+        f"Папка: review/{folder.name}",
+        "Дальше: rate --review",
+    ])
+
+
+def import_folders(app, plan=None):
+    """Старые папки liked/ и disliked/ становятся обучающими примерами."""
+    db = app.store.db
+    known = {r[0] for r in db.execute("SELECT fkey FROM ratings")}
+    hashes = rated_hashes(app.store)
+    session = app.store.next_session()
+    added = 0
+    liked = app.liked_from or app.liked
+    if not liked.is_dir():
+        print(red(f"Папка не найдена: {liked}"))
+        return
+    cache = {r[0]: r[1:] for r in db.execute(
+        "SELECT path,feats,dhash FROM photos WHERE feats IS NOT NULL AND ver=?",
+        (FEATURE_VERSION,))}
+    for folder, score in plan or ((liked, 9.0), (app.disliked, 1.0)):
+        files = [f for f in walk(str(folder), set())
+                 if file_key(f[1], f[2]) not in known]
+        started = time.time()
+        def quick_extract(item):          # уже сканированное не читаем снова
+            if item[0] in cache:
+                blob, hsh = cache[item[0]]
+                return item, (unpack(blob), hsh, 0, 0), None
+            return safe_extract(item)
+
+        with ThreadPoolExecutor(app.workers) as pool:
+            for n, (item, result, error) in enumerate(
+                    pool.map(quick_extract, files), 1):
+                if result:
+                    feats, hsh, _, _ = result
+                    number = int(hsh, 16)
+                    if number not in hashes:       # только точные копии мимо
+                        add_rating(app.store, {
+                            "key": file_key(item[1], item[2]),
+                            "dhash": number, "blob": pack(feats)},
+                            item[0], score, session, None, "import")
+                        hashes.append(number)
+                        added += 1
+                progress(n, len(files), started, folder.name)
+    print(green(f"Импортировано оценок: {added}"))
+    if added:
+        train(app.store)
+
+
+def dashboard(app):
+    db = app.store.db
+    one = lambda sql: db.execute(sql).fetchone()[0]
+    photos = one("SELECT COUNT(*) FROM photos WHERE feats IS NOT NULL")
+    broken = one("SELECT COUNT(*) FROM photos WHERE err IS NOT NULL")
+    total = one("SELECT COUNT(*) FROM ratings")
+    liked = one(f"SELECT COUNT(*) FROM ratings WHERE score>={LIKE_LINE}")
+    box("CURATOR · память", [
+        f"Фото в кэше: {photos}   битых: {broken}",
+        f"Оценок:      {total}",
+        f"Нравится:    {bar(liked, total, 16)} {liked}",
+        f"Не нравится: {bar(total - liked, total, 16, red)} {total - liked}",
+        dim(f"Источник: {app.source}"),
+    ])
+    counts = [0] * 11
+    for (score,) in db.execute("SELECT score FROM ratings"):
+        counts[int(score + 0.5)] += 1
+    box("Ваши оценки", histogram_lines(counts, range(11), str))
+
+    model = app.store.get("model")
+    if not model:
+        box("Ум", [f"Ещё не обучена: {total}/{MIN_RATINGS}",
+                   bar(total, MIN_RATINGS, 24, yellow)])
+        return
+    m = model["metrics"]
+    skill = max(0.0, 1 - m["mae"] / m["base"])
+    r, n, k = (round(x * 100) for x in model["blend"])
+    lines = [
+        f"IQ (условный): {bold(m['iq'])}  {bar(m['iq'] - 70, 80, 16, cyan)}",
+        f"Угадывает да/нет:  {m['acc']:.0%}",
+        f"Верно ранжирует:   {m['pairs']:.0%}  (50% = монетка)",
+        f"Ошибка: ±{m['mae']:.2f} балла (наугад ±{m['base']:.2f})",
+        f"Польза над «наугад»: {bar(skill, 1, 12)} {skill:.0%}",
+        f"Ансамбль: ridge {r}% · сеть {n}% · соседи {k}%",
+        f"Рост IQ: {spark(app.store.get('history', []))}",
+        f"Обучено на {m['n']} за {m['seconds']:.1f} с",
+    ]
+    # самая честная метрика: прогноз сделан ДО того, как вы поставили оценку
+    live = db.execute("SELECT score,pred FROM ratings WHERE pred IS NOT NULL "
+                      "ORDER BY ts DESC LIMIT 50").fetchall()
+    if len(live) >= 10:
+        hit = sum((s >= LIKE_LINE) == (p >= LIKE_LINE) for s, p in live)
+        lines.insert(2, f"Вживую (посл. {len(live)}):  {hit / len(live):.0%}")
+    box("Ум", lines)
+
+
+# ───────────────────────── Графический отчёт (HTML) ─────────────────────
+CSS = """
+*{box-sizing:border-box}body{margin:0;padding:16px;background:#0b0f19;color:#e8ecf5;
+font:15px/1.45 system-ui,sans-serif}main{max-width:760px;margin:auto}
+h1{font-size:22px;margin:4px 0}h2{font-size:14px;margin:0 0 12px;color:#93a0bb}
+section{background:#141a29;border:1px solid #232c42;border-radius:14px;padding:16px;margin:12px 0}
+.kpi{display:grid;grid-template-columns:1fr 1fr;gap:10px}.kpi div{background:#141a29;
+border:1px solid #232c42;border-radius:14px;padding:12px}.kpi b{display:block;font-size:28px}
+small,.kpi span{color:#93a0bb}svg{width:100%;height:auto;display:block}
+text{fill:#93a0bb;font:11px system-ui,sans-serif}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+figure{margin:0}img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:10px}
+figcaption{text-align:center;font-size:13px}
+"""
+
+
+def svg_bars(values, labels, colors):
+    peak = max(values, default=0) or 1
+    step = 340 / len(values)
+    out = []
+    for i, (v, label, color) in enumerate(zip(values, labels, colors)):
+        h = 110 * v / peak
+        x = i * step + 3
+        mid = x + (step - 6) / 2
+        out.append(f'<rect x="{x:.1f}" y="{130 - h:.1f}" width="{step - 6:.1f}" '
+                   f'height="{h:.1f}" rx="3" fill="{color}"/>'
+                   f'<text x="{mid:.1f}" y="146" text-anchor="middle">{label}</text>'
+                   f'<text x="{mid:.1f}" y="{124 - h:.1f}" text-anchor="middle">{v}</text>')
+    return f'<svg viewBox="0 0 340 152">{"".join(out)}</svg>'
+
+
+def svg_line(values):
+    if len(values) < 2:
+        return "<small>График появится после двух полных обучений.</small>"
+    low, high = min(values) - 5, max(values) + 5
+    pts = [(20 + 300 * i / (len(values) - 1),
+            110 - 90 * (v - low) / (high - low)) for i, v in enumerate(values)]
+    path = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
+    x, y = pts[-1]
+    return (f'<svg viewBox="0 0 340 125"><polyline points="{path}" fill="none" '
+            f'stroke="#5b8cff" stroke-width="3"/><circle cx="{x}" cy="{y}" r="5" '
+            f'fill="#5b8cff"/><text x="{x}" y="{y - 10}" text-anchor="end">'
+            f'IQ {values[-1]}</text></svg>')
+
+
+def short_name(index):
+    """Одинаковые названия (зоны, столбики гистограмм) различаем номером."""
+    name = NAMES[index]
+    if NAMES.count(name) == 1:
+        return name
+    return f"{name} {NAMES[:index].count(name) + 1}"
+
+
+def svg_network(data):
+    """Схема первой нейросети: толщина линии = сила связи, цвет = знак."""
+    if not data["nets"]:
+        return "<small>Схема появится после полного обучения.</small>"
+    w, v = data["nets"][0][0], data["nets"][0][1]
+    # показываем 10 самых влиятельных входов из 32
+    power = [sum(abs(row[i]) for row in w) for i in range(len(w[0]))]
+    show = heapq.nlargest(10, range(len(power)), key=power.__getitem__)
+    top_w = max(abs(row[i]) for row in w for i in show) or 1
+    top_v = max(map(abs, v)) or 1
+    iy = [20 + 28 * n for n in range(len(show))]
+    hy = [34 + 32 * n for n in range(len(w))]
+
+    def line(x1, y1, x2, y2, value, scale):
+        k = abs(value) / scale
+        color = "#35d49a" if value > 0 else "#ff6b81"
+        return (f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="{color}" '
+                f'stroke-width="{0.3 + 2.2 * k:.2f}" opacity="{0.15 + 0.75 * k:.2f}"/>')
+
+    out = [line(130, iy[a], 225, hy[h], w[h][i], top_w)
+           for h in range(len(w)) for a, i in enumerate(show)]
+    out += [line(225, hy[h], 305, 146, v[h], top_v) for h in range(len(w))]
+    for a, i in enumerate(show):
+        out.append(f'<circle cx="130" cy="{iy[a]}" r="6" fill="#5b8cff"/>'
+                   f'<text x="118" y="{iy[a] + 4}" text-anchor="end">'
+                   f'{short_name(data["top"][i])}</text>')
+    out += [f'<circle cx="225" cy="{y}" r="7" fill="#b18cff"/>' for y in hy]
+    out.append('<circle cx="305" cy="146" r="13" fill="#ffc857"/>'
+               '<text x="305" y="176" text-anchor="middle">вкус</text>')
+    return f'<svg viewBox="0 0 340 292">{"".join(out)}</svg>'
+
+
+def jpeg(path, size):
+    """Уменьшенная копия фото в памяти."""
+    with Image.open(path) as img:
+        img.draft("RGB", (size, size))
+        img = ImageOps.exif_transpose(img).convert("RGB")
+        img.thumbnail((size, size))
+        buffer = io.BytesIO()
+        img.save(buffer, "JPEG", quality=80)
+    return buffer.getvalue()
+
+
+def thumb(path):
+    return "data:image/jpeg;base64," + base64.b64encode(jpeg(path, 320)).decode()
+
+
+def report(app, open_it=True, web=False):
+    model = load_model(app.store)
+    if not model:
+        print(yellow("Отчёт появится после первого обучения (import и rate)."))
+        return
+    db = app.store.db
+    data, m = model.d, model.d["metrics"]
+    counts = [0] * 11
+    for (score,) in db.execute("SELECT score FROM ratings"):
+        counts[int(score + 0.5)] += 1
+    items = score_all(app, model, "Отчёт", cached_only=web)
+    forecast = [0] * 10
+    for item in items:
+        forecast[min(9, int(item["score"]))] += 1
+
+    cards, taken = [], rated_hashes(app.store)
+    for item in sorted(items, key=lambda i: -i["score"]):
+        if len(cards) >= 12:
+            break
+        if is_dup(item["dhash"], taken):
+            continue
+        try:
+            cards.append(f'<figure><img src="{thumb(item["path"])}">'
+                         f'<figcaption>{item["score"]:.1f}</figcaption></figure>')
+            taken.append(item["dhash"])
+        except (OSError, ValueError, SyntaxError):
+            continue
+
+    kpis = [(m["iq"], "IQ (условный)"), (f'{m["acc"]:.0%}', "угадывает да/нет"),
+            (m["n"], "оценок в обучении"), (len(items), "ещё не оценено")]
+    parts = ["ridge", "нейросеть", "соседи"]
+    sections = [
+        ("Нейросеть: что влияет на решение", svg_network(data) +
+         "<small>Зелёная связь повышает сигнал, красная понижает. "
+         "Показана одна из трёх сетей.</small>"),
+        ("Кто принимает решение, %",
+         svg_bars([round(x * 100) for x in data["blend"]], parts,
+                  ["#5b8cff", "#b18cff", "#35d49a"])),
+        ("Рост IQ", svg_line(app.store.get("history", []))),
+        ("Ваши оценки", svg_bars(counts, range(11), ["#ff6b81"] * 4 +
+                                 ["#ffc857"] * 4 + ["#35d49a"] * 3)),
+        ("Прогноз по неоценённым фото",
+         svg_bars(forecast, range(10), ["#5b8cff"] * 10)),
+        ("Лучшие находки", f'<div class="grid">{"".join(cards)}</div>'),
+    ]
+    page = ('<!doctype html><html lang="ru"><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>Curator</title><style>{CSS}</style><main><h1>Curator AI</h1>'
+            f'<small>обновлено {time.strftime("%d.%m.%Y %H:%M:%S")} · '
+            f'папка: {html.escape(app.focus) or "все"}</small>'
+            '<section class="kpi" style="background:none;border:0;padding:0">'
+            + "".join(f"<div><b>{a}</b><span>{b}</span></div>" for a, b in kpis)
+            + "</section>"
+            + "".join(f"<section><h2>{t}</h2>{body}</section>"
+                      for t, body in sections) + "</main></html>")
+    target = app.home / "report.html"
+    target.write_text(page, encoding="utf-8")
+    print(green(f"Отчёт сохранён: {target}"))
+    opener = shutil.which("termux-open")
+    if open_it and opener:
+        subprocess.run([opener, str(target)], check=False)
+
+
+# ───────────────────────────── Самообучение ─────────────────────────────
+def pseudo_samples(app, teacher, pool, limit):
+    """Фото, в которых «учитель» уверен, становятся слабыми примерами."""
+    good, bad = [], []
+    for item in pool:
+        feats = unpack(item["blob"])
+        score, doubt = teacher.predict(feats)
+        if doubt < 0.6 and (score >= 8 or score <= 2):
+            (good if score >= 8 else bad).append(
+                (feats, score, 0.25, item["dhash"]))
+    half = min(limit // 2, len(good), len(bad))     # поровну плюсов и минусов
+    return good[:half] + bad[:half]
+
+
+def mean_error(model, samples):
+    return sum(abs(model.predict(s[0])[0] - s[1]) for s in samples) / len(samples)
+
+
+def self_train(app):
+    """Дообучение на уверенных прогнозах, только если проверка это одобрила."""
+    samples = load_samples(app.store)
+    if len(samples) < 60:
+        return f"Нужно хотя бы 60 ваших оценок, сейчас {len(samples)}."
+    folds = make_folds(samples, 5)
+    check = [s for s, f in zip(samples, folds) if f == 0]   # «экзамен»
+    learn = [s for s, f in zip(samples, folds) if f != 0]
+    teacher = train(app.store, verbose=False, samples=learn, save=False)
+    if not teacher or not check:
+        return "Оценки слишком однообразны для самообучения."
+    taken = rated_hashes(app.store)
+    pool = [i for i in candidates(app) if not is_dup(i["dhash"], taken)]
+    random.shuffle(pool)
+    pool = pool[:3000]
+    extra = pseudo_samples(app, teacher, pool, len(learn) // 2)
+    full = train(app.store, verbose=False)        # честная модель и метрики
+    if len(extra) < 20:
+        return "Пока мало уверенных примеров. Модель обучена на ваших оценках."
+    student = train(app.store, verbose=False, samples=learn + extra, save=False)
+    before, after = mean_error(teacher, check), mean_error(student, check)
+    if after > before * 0.99:
+        return (f"Самообучение не помогло (ошибка {before:.2f} → {after:.2f}), "
+                "оставлена модель только на ваших оценках.")
+    extra = pseudo_samples(app, full, pool, len(samples) // 2)
+    final = train(app.store, verbose=False, samples=samples + extra, save=False)
+    final.d["metrics"] = full.d["metrics"]      # метрики только по вашим оценкам
+    final.d["count"] = len(samples)
+    app.store.put("model", final.d)
+    return (f"Самообучение помогло: ошибка {before:.2f} → {after:.2f}, "
+            f"добавлено {len(extra)} примеров.")
+
+
+def run_job(app, args):
+    """Одна долгая задача панели. Запускается отдельным процессом."""
+    JOB["file"] = app.status_file
+    store, act = app.store, args.act
+    count = "SELECT COUNT(*) FROM ratings"
+    before = store.db.execute(count).fetchone()[0]
+    message = "Модель обучена."
+    try:
+        if act == "train":
+            if not train(store, verbose=False):
+                message = "Нужно ≥12 разных оценок, включая плохие."
+        elif act == "self":
+            message = self_train(app)
+        elif act == "import":
+            plan = None
+            if args.folder:               # выбранная в панели папка
+                plan = ((app.source / args.folder,
+                         1.0 if args.label == "dislike" else 9.0),)
+            import_folders(app, plan)
+            added = store.db.execute(count).fetchone()[0] - before
+            message = f"Из папок добавлено оценок: {added}."
+        elif act == "pick":
+            old = store.get("last_pick")
+            pick(app, args.threshold, 20, 100, True)
+            new = store.get("last_pick")
+            number = len(store.get("last_pick_items", []))
+            message = (f"Отобрано {number} фото в review/{Path(new).name}"
+                       if new != old else "Новых подходящих фото нет.")
+        elif act == "report":
+            report(app, open_it=False)
+            message = "Графики обновлены: нажмите «Открыть графики»."
+        model = load_model(store)
+        if model and act in ("train", "self", "import", "scores"):
+            app.focus = ""                # прогнозы нужны для всей базы
+            score_all(app, model, "Прогнозы", include_rated=True)
+            if act == "scores":
+                message = "Прогнозы готовы."
+    except Exception as exc:              # причина будет видна в панели
+        print(red(f"Фоновая задача: {type(exc).__name__}: {exc}"))
+        message = f"Ошибка: {exc}"
+    store.put("job_done", message)
+
+
+# ───────────────────────────── Веб-панель ───────────────────────────────
+PANEL = """<!doctype html><html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Curator AI Pro v3 — персональный отбор</title><style>
+*{box-sizing:border-box}body{margin:0;padding:12px;background:#0b0f19;color:#e8ecf5;
+font:15px system-ui,sans-serif}main{max-width:600px;margin:auto}
+button{background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:12px;
+padding:13px 4px;font-size:15px}button.on{background:#5b8cff;border-color:#5b8cff}
+.row{display:grid;gap:8px;margin:8px 0;grid-template-columns:repeat(2,1fr)}
+.num{grid-template-columns:repeat(6,1fr)}.one{grid-template-columns:1fr}
+select{background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:12px;
+padding:13px;font-size:15px;width:100%}.yes{background:#14533c}.no{background:#5c2030}
+img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:14px}
+#job{color:#ffc857;margin:6px 2px}#info,#msg{color:#93a0bb;margin:6px 2px;min-height:20px}a{color:#5b8cff}
+</style><main>
+<div class="row"><button id="teach">🎓 Обучать</button>
+<button id="best_mode">⭐ Лучшие фото</button></div>
+<div class="row"><button id="fix">🛠 Проверить спорные</button></div>
+<div id="stats">загрузка…</div><div id="job"></div><div id="msg"></div>
+<img id="pic" alt="фото"><div id="info"></div>
+<div class="row"><button class="no" data-s="1">👎 Дизлайк (1)</button>
+<button class="yes" data-s="9">❤️ Лайк (9)</button></div>
+<div class="row num" id="nums"></div>
+<div id="hint">В режиме «Лучшие фото» можно поставить свою оценку — она станет главным обучающим сигналом.</div>
+<div class="row"><button data-s="skip">Пропустить</button>
+<button id="undo">↩ Отменить</button></div>
+<div class="row"><button data-act="import">❤️ Учить на папках</button>
+<button data-act="self">🤖 Самообучение</button>
+<button data-act="train">🧠 Обучить</button>
+<button data-act="pick">⭐ Отобрать лучшие</button>
+</div>
+<div class="row one"><select id="focus"></select></div>
+<div class="row one"><select id="train_from"></select></div>
+<div class="row"><button id="as_like">❤️ Это лайки</button>
+<button id="as_dislike">👎 Это дизлайки</button></div>
+<p><a id="report" href="#">📊 Открыть графики</a></p></main><script>
+const T=new URLSearchParams(location.search).get('t');
+const $=id=>document.getElementById(id);
+let mode='teach',cur=null,busy=false,working=false;
+for(let i=0;i<=10;i++){const b=document.createElement('button');
+b.textContent=i;b.dataset.s=i;$('nums').appendChild(b)}
+$('report').onclick=e=>{e.preventDefault();$('msg').textContent='Строю графики…';
+ location.href='/report?t='+T+'&x='+Date.now()};
+function fill(el,first,list,value){const keep=value??el.value;el.textContent='';
+ el.add(new Option(first,''));for(const n of list)el.add(new Option('📁 '+n,n));el.value=keep}
+async function api(path,body){
+ const c=new AbortController(),timer=setTimeout(()=>c.abort(),40000);
+ try{const r=await fetch(path+'?t='+T,{method:'POST',body:JSON.stringify(body),signal:c.signal});
+  if(!r.ok)throw 0;return await r.json()}
+ finally{clearTimeout(timer)}}
+async function call(path,body){
+ if(busy)return;busy=true;$('msg').textContent='Секунду…';
+ try{show(await api(path,body))}
+ catch(e){$('msg').textContent='Нет связи. Проверьте, что в Termux запущена панель.'}
+ busy=false}
+async function poll(){
+ if(!busy){try{const d=await api('/status',{});
+  if(d.job)$('job').textContent='⏳ '+d.job+' — лайки ставить можно';
+  else if(working){$('job').textContent='✅ '+d.done;if(!cur)call('/next',{mode})}
+  working=!!d.job}
+  catch(e){$('job').textContent='⚠️ Нет связи, пробую снова…'}}
+ setTimeout(poll,1500)}
+function show(d){
+ if(d.folders){fill($('focus'),'🔎 Искать во всех папках',d.folders,d.focus);
+  fill($('train_from'),'Выберите папку для обучения',d.folders)}
+ $('msg').textContent=d.msg||'';$('stats').textContent=d.stats;cur=d.item;
+ $('teach').className=mode=='teach'?'on':'';$('fix').className=mode=='fix'?'on':'';
+ $('best_mode').className=mode=='best'?'on':'';
+ if(cur){$('pic').src='/img?t='+T+'&id='+cur.id;$('info').textContent=cur.text}
+ else{$('pic').removeAttribute('src');$('info').textContent='Фото для оценки нет.'}}
+$('focus').onchange=()=>call('/folder',{mode,name:$('focus').value});
+for(const [id,label,word] of [['as_like','like','лайки'],['as_dislike','dislike','дизлайки']])
+ $(id).onclick=()=>{const name=$('train_from').value;
+  if(!name){$('msg').textContent='Сначала выберите папку.';return}
+  if(confirm('Учить на ВСЕХ фото из '+name+' как на '+word+'?'))
+   call('/act',{mode,act:'folder',name,label}).then(()=>working=true)};
+document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
+ if(b.id.startsWith('as_'))return;
+ if(b.id=='teach'||b.id=='fix'||b.id=='best_mode'){if(!busy){mode=b.id=='best_mode'?'best':b.id;call('/next',{mode})}}
+ else if(b.id=='undo')call('/undo',{mode});
+ else if(b.dataset.act){$('job').textContent='⏳ Запускаю…';
+  call('/act',{mode,act:b.dataset.act}).then(()=>working=true)}
+ else if(b.dataset.s!==undefined&&cur)call('/rate',{mode,id:cur.id,score:b.dataset.s})});
+call('/next',{mode});poll();
+</script></html>"""
+
+
+class Panel:
+    """Состояние панели. Всё долгое выполняется в отдельном потоке."""
+
+    def __init__(self, app, args):
+        self.app, self.args = app, args
+        self.session = app.store.next_session()
+        self.model = load_model(app.store)
+        self.queue, self.mode, self.history = [], None, []
+        self.items, self.counter, self.rated, self.dirty = {}, 0, 0, False
+        self.seen_best = set()
+        score_data = app.store.get("scores") or {}
+        self.scores = (score_data.get("s", {}) if self.model and
+                       score_data.get("stamp") == self.model.d.get("stamp") else {})
+        self.worker, self.pending, self.waiting = None, False, []
+        self.done, self.fresh = "", False
+
+    # ── фоновые задачи (отдельный процесс: панель не тормозит) ──
+    def busy(self):
+        return self.worker is not None and self.worker.poll() is None
+
+    def start(self, act, extra=()):
+        if self.busy() or self.pending:
+            if (act, extra) not in self.waiting:
+                self.waiting.append((act, extra))
+            return "Добавил в очередь, запущу после текущей задачи."
+        a = self.args
+        command = [sys.executable, str(Path(__file__).resolve()), "job",
+                   "--act", act, "--db", a.db, "--home", str(self.app.home),
+                   "--source", str(self.app.source),
+                   "--threshold", str(a.threshold), "--workers", str(a.workers)]
+        if a.liked_from:
+            command += ["--liked", a.liked_from]
+        command += list(extra)
+        self.app.status_file.write_text("Начинаю", encoding="utf-8")
+        self.app.store.put("job_done", "Задача прервана, нажмите ещё раз.")
+        self.worker = subprocess.Popen(command, stdin=subprocess.DEVNULL)
+        self.pending = True
+        return ""
+
+    def collect(self):
+        """Фоновый процесс закончил: забираем новую модель и прогнозы."""
+        if self.pending and not self.busy():
+            self.pending = False
+            self.done = self.app.store.get("job_done", "")
+            self.model = load_model(self.app.store)
+            self.scores = load_scores(self.app.store)
+            self.fresh = True
+            if self.waiting:
+                self.start(*self.waiting.pop(0))
+
+    def status(self, _=None):
+        self.collect()
+        text = ""
+        if self.busy():
+            try:
+                text = self.app.status_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                pass
+            text = text or "Работаю"
+        return {"job": text, "done": self.done}
+
+    # ── очередь фото ──
+    def refill(self):
+        items = (all_photo_items(self.app) if self.mode == "best"
+                 else list(candidates(self.app)))
+        if self.mode == "best" and self.model:
+            # Для глобального топа нельзя ранжировать случайные 500 кадров:
+            # сначала считаем прогнозы для всего кэша в отдельном процессе.
+            known_paths = set(self.scores)
+            if len(known_paths.intersection(i["path"] for i in items)) < len(items):
+                if not self.busy():
+                    self.start("scores")
+                self.queue = []
+                return
+            for item in items:
+                item["score"], item["doubt"] = self.scores[item["path"]]
+        elif self.model:
+            known = [i for i in items if i["path"] in self.scores]
+            for item in known:
+                item["score"], item["doubt"] = self.scores[item["path"]]
+            if len(known) < 60:       # прогнозов по всей базе ещё нет:
+                known = random.sample(items, min(500, len(items)))  # быстро
+                for item in known:
+                    apply_model(self.model, item)
+            items = known
+        else:
+            for item in items:
+                item["score"], item["doubt"] = 5.0, random.random()
+        if self.mode in ("fix", "best") and self.model:
+            taken, self.queue = ([], []) if self.mode == "best" else (rated_hashes(self.app.store), [])
+            ranked = sorted(items, key=lambda i: i["score"], reverse=True)
+            # Режим «Лучшие» показывает только верх рейтинга; «спорные»
+            # оставляет прежний порядок уверенных/неуверенных прогнозов.
+            if self.mode == "best":
+                ranked = [i for i in ranked if i["score"] >= 6.0]
+            for item in ranked:
+                if self.mode == "best" and item["path"] in self.seen_best:
+                    continue
+                if not is_dup(item["dhash"], taken):
+                    self.queue.append(item)
+                    taken.append(item["dhash"])
+                    if len(self.queue) == 60:
+                        break
+        elif self.mode == "best":
+            self.queue = []
+        else:
+            self.queue = build_queue(self.app, self.model, items=items)
+
+    def reply(self, mode, msg=""):
+        self.collect()
+        # новая модель готова: следующая очередь уже по её прогнозам
+        if mode != self.mode or self.fresh:
+            self.mode, self.queue, self.fresh = mode, [], False
+        if not self.queue:
+            self.refill()
+        while self.queue and not Path(self.queue[0]["path"]).is_file():
+            self.queue.pop(0)
+        total = self.app.store.db.execute(
+            "SELECT COUNT(*) FROM ratings").fetchone()[0]
+        stats = f"Оценок: {total} · за сегодня: {self.rated}"
+        if self.model:
+            m = self.model.d["metrics"]
+            stats += f" · точность {m['acc']:.0%} · IQ {m['iq']}"
+        item = None
+        if self.queue:
+            top = self.queue[0]
+            self.counter += 1
+            self.items = {self.counter: top}
+            text = Path(top["path"]).name
+            if self.model:
+                text = f"Прогноз {top['score']:.1f} из 10 · {text}"
+            item = {"id": self.counter, "text": text}
+        if mode == "best" and not self.model:
+            msg = msg or "Сначала поставьте несколько своих оценок и обучите модель — тогда появится рейтинг лучших фото."
+        elif mode == "best" and not item:
+            msg = msg or "Пока нет новых фото с прогнозом от 6/10. Оцените ещё фотографии или добавьте новые."
+        return {"stats": stats, "msg": msg, "item": item,
+                "folders": self.folders(), "focus": self.app.focus}
+
+    def folders(self):
+        try:
+            return sorted(e.name for e in os.scandir(self.app.source)
+                          if e.is_dir() and not e.name.startswith(".")
+                          and e.name != "review")
+        except OSError:
+            return []
+
+    def folder(self, data):
+        name = data.get("name", "")
+        if name and name not in self.folders():
+            return self.reply(data["mode"], "Такой папки нет.")
+        self.app.focus = name
+        self.app.store.put("focus", name)
+        self.queue = []
+        msg = f"Ищу только в папке {name}." if name else "Ищу во всех папках."
+        if name.startswith("_") or name in ("liked", "disliked"):
+            msg = "Эта папка только для обучения, фото из неё не отбираются."
+        return self.reply(data["mode"], msg)
+
+    def rate(self, data):
+        item = self.items.get(int(data["id"]))
+        if not item or not self.queue or item is not self.queue[0]:
+            return self.reply(data["mode"], "Фото уже обработано.")
+        if data["score"] == "skip":
+            with self.app.store.db:
+                self.app.store.db.execute(
+                    "INSERT OR REPLACE INTO offered VALUES(?,?,?)",
+                    (item["key"], "skip", time.time()))
+            self.history.append(((item, None, False), 0))
+            self.queue.pop(0)
+            return self.reply(data["mode"])
+        score = parse_score(str(data["score"]))
+        if score is None:
+            return self.reply(data["mode"], "Неверная оценка.")
+        self.history.append((apply_rating(self.app, item, score, self.session,
+                                          self.model), 1))
+        self.queue.pop(0)
+        if data["mode"] == "best":
+            self.seen_best.add(item["path"])
+        if score <= STRONG_MINUS:
+            # Удаляем из уже подготовленной очереди визуальные дубли дизлайка.
+            self.queue = [queued for queued in self.queue
+                          if hamming(queued["dhash"], item["dhash"]) > DUP_DISTANCE]
+        self.rated += 1
+        self.dirty = True
+        if self.rated % RETRAIN_EVERY == 0 and not self.busy():
+            self.start("train")               # Android: обновляем модель реже, в фоне
+        return self.reply(data["mode"])
+
+    def undo(self, data):
+        if not self.history:
+            return self.reply(data["mode"], "Отменять нечего.")
+        record, was_rating = self.history.pop()
+        undo(self.app, record)
+        self.rated -= was_rating
+        self.queue.insert(0, record[0])
+        self.seen_best.discard(record[0]["path"])
+        return self.reply(data["mode"], "Отменено.")
+
+    def act(self, data):
+        extra = ()
+        if data["act"] == "folder":       # учиться на выбранной папке
+            if data.get("name") not in self.folders():
+                return self.reply(data["mode"], "Сначала выберите папку.")
+            extra = ("--folder", data["name"], "--label", data.get("label", ""))
+            data["act"] = "import"
+        msg = self.start(data["act"], extra)
+        if not msg and data["act"] in ("train", "self"):
+            self.dirty = False
+        return self.reply(data["mode"], msg)
+
+
+def serve(app, args):
+    """Панель доступна только с этого телефона и только по секретной ссылке."""
+    panel = Panel(app, args)
+    token = app.store.get("token") or secrets.token_urlsafe(12)
+    app.store.put("token", token)        # ссылка не меняется после перезапуска
+    if shutil.which("termux-wake-lock"):
+        subprocess.run(["termux-wake-lock"], check=False)
+    lock = threading.Lock()
+    if panel.model:
+        total_indexed = app.store.db.execute(
+            "SELECT COUNT(*) FROM photos WHERE feats IS NOT NULL AND ver=?",
+            (FEATURE_VERSION,)).fetchone()[0]
+        if len(panel.scores) < total_indexed:
+            panel.start("scores")          # прогнозы для всей коллекции, в фоне
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def send(self, body, kind):
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def query(self):
+            url = urlparse(self.path)
+            q = {k: v[0] for k, v in parse_qs(url.query).items()}
+            host = self.headers.get("Host", "").split(":")[0]
+            ok = (host in ("127.0.0.1", "localhost") and
+                  secrets.compare_digest(q.get("t", ""), token))
+            return url.path, q, ok
+
+        def do_GET(self):
+            route, q, ok = self.query()
+            if not ok:
+                return self.send_error(403)
+            html_type = "text/html; charset=utf-8"
+            try:
+                if route == "/":
+                    self.send(PANEL.encode(), html_type)
+                elif route == "/img":
+                    # Не держим общий lock во время чтения/перекодирования JPEG.
+                    with lock:
+                        item = panel.items.get(int(q.get("id", 0)))
+                        path = item["path"] if item else None
+                    if not path:
+                        return self.send_error(404)
+                    self.send(jpeg(path, 1000), "image/jpeg")
+                elif route == "/report":
+                    # Отчёт тяжёлый: формируем его отдельно, не блокируя кнопки.
+                    target = app.home / "report.html"
+                    if not target.is_file():
+                        return self.send(
+                            "<meta charset=utf-8><h2>Сначала обучите "
+                            "модель.</h2>".encode(), html_type)
+                    self.send(target.read_bytes(), html_type)
+                else:
+                    self.send_error(404)
+            except ConnectionError:
+                pass                      # браузер закрыл вкладку: не страшно
+            except (OSError, ValueError, SyntaxError) as exc:
+                print(yellow(f"Панель: {exc}"))
+
+        def do_POST(self):
+            route, _, ok = self.query()
+            actions = {"/next": lambda d: panel.reply(d["mode"]),
+                       "/rate": panel.rate, "/undo": panel.undo,
+                       "/act": panel.act, "/status": panel.status,
+                       "/folder": panel.folder}
+            if not ok or route not in actions:
+                return self.send_error(403)
+            try:
+                size = min(int(self.headers.get("Content-Length", 0)), 4096)
+                data = json.loads(self.rfile.read(size))
+                with lock:
+                    try:
+                        result = actions[route](data)
+                    except Exception as exc:    # ошибка видна в панели
+                        print(red(f"Ошибка: {type(exc).__name__}: {exc}"))
+                        result = {"stats": "", "item": None,
+                                  "msg": f"Ошибка: {exc}"}
+                self.send(json.dumps(result).encode(), "application/json")
+            except ConnectionError:
+                pass
+            except (OSError, ValueError) as exc:
+                print(yellow(f"Панель: {exc}"))
+
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    except OSError:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    server.block_on_close = False
+    url = f"http://127.0.0.1:{server.server_address[1]}/?t={token}"
+    box("Панель запущена", ["Открываю в браузере.",
+                            "Termux не закрывайте. Стоп: CTRL + C"])
+    print(url, flush=True)
+    opener = shutil.which("termux-open-url")
+    if opener:
+        subprocess.run([opener, url], check=False)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print(yellow("\nОстанавливаю панель…"))
+    finally:
+        server.server_close()
+        if panel.busy():
+            print(yellow("Жду конца фоновой задачи (CTRL+C ещё раз: не ждать)"))
+            panel.worker.wait()
+        elif panel.dirty:
+            train(app.store)
+
+
+# ───────────────────────────── 8. CLI и меню ────────────────────────────
+def build_parser():
+    p = argparse.ArgumentParser(description="Отбор фото по вашему вкусу")
+    p.add_argument("command", nargs="?", default="menu", choices=[
+        "menu", "scan", "rate", "pick", "train", "stats", "import",
+        "reset-offered", "report", "panel", "self", "job", "vision-index"])
+    p.add_argument("--act", help=argparse.SUPPRESS)
+    p.add_argument("--folder", help=argparse.SUPPRESS)
+    p.add_argument("--label", help=argparse.SUPPRESS)
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--liked", dest="liked_from",
+                   help="папка с вашими лайкнутыми (для import)")
+    p.add_argument("--source", help="папка с фото (запоминается)")
+    p.add_argument("--home", help="где лежат review/liked/disliked")
+    p.add_argument("--db", default="~/.curator/curator.db")
+    p.add_argument("--vision-model", help="путь к ONNX image encoder MobileCLIP")
+    p.add_argument("--threshold", type=float, default=7.0)
+    p.add_argument("--min", type=int, default=10, dest="minimum")
+    p.add_argument("--max", type=int, default=40, dest="maximum")
+    p.add_argument("--auto-relax", action="store_true")
+    p.add_argument("--review", action="store_true",
+                   help="оценивать последний отбор")
+    p.add_argument("--move", action="store_true",
+                   help="переносить оригиналы, а не копировать")
+    p.add_argument("--workers", type=int, default=2,
+                   help="число параллельных обработчиков (для Android обычно 2)")
+    return p
+
+
+def run(app, command, args):
+    if command == "job":
+        run_job(app, args)
+    elif command == "vision-index":
+        vision_index(app)
+    elif command == "scan":
+        scan(app)
+    elif command == "rate":
+        rate(app, args.review)
+    elif command == "pick":
+        maximum = max(1, args.maximum)
+        pick(app, args.threshold, max(0, min(args.minimum, maximum)),
+             maximum, args.auto_relax)
+    elif command == "train":
+        if train(app.store):
+            dashboard(app)
+    elif command == "panel":
+        serve(app, args)
+    elif command == "self":
+        print(self_train(app))
+    elif command == "report":
+        report(app)
+    elif command == "stats":
+        dashboard(app)
+    elif command == "import":
+        import_folders(app)
+    elif command == "reset-offered":
+        with app.store.db:
+            app.store.db.execute("DELETE FROM offered")
+        print(green("Список предложенных и пропущенных очищен."))
+
+
+def menu(app, args):
+    actions = {"1": "scan", "2": "rate", "3": "pick", "4": "review",
+               "5": "stats", "6": "import", "7": "train", "8": "report", "9": "panel"}
+    while True:
+        box("CURATOR AI PRO v4 VISION", ["1 сканировать    2 оценивать",
+                        "3 отобрать       4 оценить отбор",
+                        "5 панель         6 импорт папок",
+                        "7 обучить        8 графики",
+                        "9 ПАНЕЛЬ в браузере      q выход"])
+        choice = ask("> ")
+        if choice in ("q", "й"):
+            return
+        command = actions.get(choice)
+        if not command:
+            continue
+        args.review = command == "review"
+        if command == "pick":
+            text = ask(f"Порог [{args.threshold}]: ")
+            value = parse_score(text) if text else None
+            if value is not None:
+                args.threshold = value
+        try:
+            run(app, "rate" if command == "review" else command, args)
+        except KeyboardInterrupt:
+            print(yellow("\nПрервано, прогресс сохранён."))
+
+
+def main():
+    args = build_parser().parse_args()
+
+    def stop(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        app = App(args)
+        if args.command == "menu":
+            menu(app, args)
+        else:
+            run(app, args.command, args)
+    except KeyboardInterrupt:
+        print(yellow("\nПрервано. Сохранённое не потеряно."))
+        sys.exit(130)
+    except sqlite3.Error as exc:
+        sys.exit(f"Ошибка базы: {exc}")
+    except OSError as exc:
+        sys.exit(f"Ошибка файлов: {exc}")
+
+
+if __name__ == "__main__":
+    main()
