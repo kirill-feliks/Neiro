@@ -323,15 +323,17 @@ class VisionProfileTests(unittest.TestCase):
         self.assertIn('mode == "liked"', source)
         self.assertIn('Старые дизлайки и оценки не использовались', search)
 
-    def test_liked_only_feedback_never_adds_negative_labels(self):
+    def test_liked_search_feedback_creates_real_supervised_labels(self):
         source = APP_FILE.read_text(encoding="utf-8")
         start = source.index('        if data["mode"] == "liked":')
-        end = source.index('            self.history.append((("liked_only"', start)
+        end = source.index('        if data["score"] == "skip":', start)
         handler = source[start:end]
-        self.assertIn('was_like = score >= LIKE_LINE', handler)
-        self.assertIn('if was_like:', handler)
-        self.assertNotIn("add_rating(", handler)
-        self.assertNotIn("train(", handler)
+        self.assertIn('record = apply_rating(self.app, item, score, self.session, self.model)', handler)
+        self.assertIn('self.history.append((record, 1))', handler)
+        self.assertIn('self.app.store.put("liked_search_scores", {})', handler)
+        self.assertIn('getattr(app, "public_liked", app.liked)', source)
+        self.assertIn('getattr(app, "public_disliked", app.disliked)', source)
+        self.assertIn('Liked: {liked_count} · Disliked: {disliked_count}', source)
 
     def test_liked_only_folder_builds_positive_reference_profile(self):
         for i in range(24):
