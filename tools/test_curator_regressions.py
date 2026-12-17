@@ -222,7 +222,7 @@ class CoreRegressionTests(unittest.TestCase):
         source = APP_FILE.read_text(encoding="utf-8")
         self.assertIn('panel.start("scan")', source)
         self.assertIn('if act == "scan":', source)
-        self.assertIn("Cached photos", source)
+        self.assertIn("Cached photos are skipped", source)
 
 
     def test_panel_folder_picker_numbers_and_photo_counts(self):
