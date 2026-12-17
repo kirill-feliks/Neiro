@@ -233,9 +233,12 @@ def main() -> int:
                     "positive": profile.get("positive"),
                     "negative": profile.get("negative"),
                     "metrics": profile.get("metrics")}
-                check("vision_profile_dry_run", "OK",
-                      f"mode={profile.get('mode')}; positives={profile.get('positive')}; "
-                      f"negatives={profile.get('negative')}; metrics={profile.get('metrics')}")
+                enabled = profile.get("enabled", True)
+                check("vision_profile_dry_run", "OK" if enabled else "WARN",
+                      f"mode={profile.get('mode')}; enabled={enabled}; "
+                      f"positives={profile.get('positive')}; "
+                      f"negatives={profile.get('negative')}; metrics={profile.get('metrics')}; "
+                      "weak visual profiles are excluded from photo ranking")
             else:
                 result["summary"]["vision_profile_dry_run"] = {"status": "NOT_READY"}
                 check("vision_profile_dry_run", "WARN",
