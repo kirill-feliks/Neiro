@@ -1535,8 +1535,10 @@ def add_rating(store, item, path, score, session, pred, origin):
 def apply_rating(app, item, score, session, model):
     """Сначала файл, потом база. Возвращает данные для отмены."""
     path = Path(item["path"])
-    folder = (app.liked if score >= STRONG_PLUS
-              else app.disliked if score <= STRONG_MINUS else None)
+    folder = (getattr(app, "public_liked", app.liked)
+              if score >= STRONG_PLUS else
+              getattr(app, "public_disliked", app.disliked)
+              if score <= STRONG_MINUS else None)
     target = None
     if folder and path.parent != folder:
         # Always create a copy. Original gallery files are never moved or deleted.
@@ -2280,11 +2282,11 @@ function show(d){
  $('teach').className=mode=='teach'?'on':'';$('fix').className=mode=='fix'?'on':'';
  $('best_mode').className=mode=='best'?'on':'';
  $('liked_search').className=mode=='liked'?'on':'';
- $('dislike_btn').childNodes[0].nodeValue=mode=='liked'?'Не похоже (не учить)':'👎 Дизлайк (1)';
+ $('dislike_btn').childNodes[0].nodeValue=mode=='liked'?'👎 Дизлайк (учить)':'👎 Дизлайк (1)';
  $('like_btn').childNodes[0].nodeValue=mode=='liked'?'❤️ Добавить в лайки':'❤️ Лайк (9)';
  $('hint').textContent=mode=='liked'
-  ? 'В этом режиме только оценки 6–10 добавляют фото в профиль лайков. Оценки 0–5 и пропуск лишь скрывают фото и не становятся дизлайками.'
-  : 'В режиме «Лучшие фото» можно поставить свою оценку — она станет главным обучающим сигналом.';
+  ? 'Лайк и дизлайк сохраняются в SQLite и копируются в папки Liked/Disliked. Пропуск не влияет на обучение.'
+  : 'Оценки 1–10 сохраняются как обучающие сигналы; крайние оценки копируются в Liked/Disliked.';
  if(cur){
   $('pic').style.display='block';$('info').textContent=cur.text;
   $('pic').onload=()=>{$('pic').style.display='block'};
@@ -2490,7 +2492,11 @@ class Panel:
             self.queue.pop(0)
         total = self.app.store.db.execute(
             "SELECT COUNT(*) FROM ratings").fetchone()[0]
-        stats = f"Оценок: {total} · за сегодня: {self.rated}"
+        folder_counts = {name.casefold(): count for name, count in self.folder_rows}
+        liked_count = folder_counts.get(self.app.public_liked.name.casefold(), 0)
+        disliked_count = folder_counts.get(self.app.public_disliked.name.casefold(), 0)
+        stats = (f"Оценок в базе: {total} · сегодня: {self.rated} · "
+                 f"Liked: {liked_count} · Disliked: {disliked_count}")
         if mode == "liked":
             stats += " · отдельный профиль: только лайки"
         elif self.model:
@@ -2583,24 +2589,32 @@ class Panel:
             return self.reply(data["mode"], "Фото уже обработано.")
         if data["mode"] == "liked":
             path = item["path"]
-            seen = set(self.app.store.get("liked_search_seen", []))
-            extra = set(self.app.store.get("liked_only_extra_likes", []))
             if data["score"] == "skip":
-                was_like = False
-            else:
-                score = parse_score(str(data["score"]))
-                if score is None:
-                    return self.reply(data["mode"], "Неверная оценка.")
-                was_like = score >= LIKE_LINE
-                if was_like:
-                    extra.add(path)
-            seen.add(path)
-            self.app.store.put("liked_search_seen", sorted(seen))
-            self.app.store.put("liked_only_extra_likes", sorted(extra))
-            self.history.append((("liked_only", item, was_like), 1 if data["score"] != "skip" else 0))
+                seen = set(self.app.store.get("liked_search_seen", []))
+                seen.add(path)
+                self.app.store.put("liked_search_seen", sorted(seen))
+                self.history.append((("liked_only", item, False), 0))
+                self.queue.pop(0)
+                return self.reply(data["mode"])
+            score = parse_score(str(data["score"]))
+            if score is None:
+                return self.reply(data["mode"], "Неверная оценка.")
+            # In liked-search mode, Like and Dislike are real supervised labels.
+            # Both labels are copied to the public folders and saved to SQLite.
+            record = apply_rating(self.app, item, score, self.session, self.model)
+            self.history.append((record, 1))
             self.queue.pop(0)
-            if was_like:
-                self.app.store.put("liked_search_scores", {})
+            self.rated += 1
+            self.dirty = True
+            target = record[1]
+            if target:
+                label_name = Path(target).parent.name.casefold()
+                self.folder_rows = [
+                    (name, count + (1 if name.casefold() == label_name else 0))
+                    for name, count in self.folder_rows]
+            self.app.store.put("liked_search_scores", {})
+            if self.rated % RETRAIN_EVERY == 0 and not self.busy():
+                self.start("train")
             return self.reply(data["mode"])
         if data["score"] == "skip":
             with self.app.store.db:
@@ -2613,8 +2627,13 @@ class Panel:
         score = parse_score(str(data["score"]))
         if score is None:
             return self.reply(data["mode"], "Неверная оценка.")
-        self.history.append((apply_rating(self.app, item, score, self.session,
-                                          self.model), 1))
+        record = apply_rating(self.app, item, score, self.session, self.model)
+        self.history.append((record, 1))
+        if record[1]:
+            label_name = Path(record[1]).parent.name.casefold()
+            self.folder_rows = [
+                (name, count + (1 if name.casefold() == label_name else 0))
+                for name, count in self.folder_rows]
         self.queue.pop(0)
         if data["mode"] == "best":
             self.seen_best.add(item["path"])
@@ -2645,6 +2664,12 @@ class Panel:
             self.rated -= was_rating
             self.queue.insert(0, item)
         else:
+            target = record[1] if isinstance(record, tuple) and len(record) > 1 else None
+            if target:
+                label_name = Path(target).parent.name.casefold()
+                self.folder_rows = [
+                    (name, max(0, count - (1 if name.casefold() == label_name else 0)))
+                    for name, count in self.folder_rows]
             undo(self.app, record)
             self.rated -= was_rating
             self.queue.insert(0, record[0])
