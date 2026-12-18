@@ -905,6 +905,54 @@ class CoachTests(unittest.TestCase):
         self.assertIn("title", reply["coach"])
 
 
+class ImportBatchTests(unittest.TestCase):
+    """Папка «топ-фото» добавляется порциями и не заглушает остальные оценки."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.top = self.root / "Мои топы"
+        for i in range(12):
+            make_photo(self.top / f"top{i:02d}.jpg", 0.9 if i % 2 else 0.1, 700 + i)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+
+    def count(self):
+        return self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+
+    def test_import_takes_a_limited_batch_then_the_next_one(self):
+        before = self.count()
+        with silence():
+            first = APP.import_folders(self.app, ((self.top, 9.0),), limit=5)
+        self.assertEqual(first, {"added": 5, "left": 7})
+        self.assertEqual(self.count(), before + 5)
+        with silence():
+            second = APP.import_folders(self.app, ((self.top, 9.0),), limit=5)
+        self.assertEqual(second["added"], 5)
+        self.assertEqual(second["left"], 2)
+        with silence():
+            third = APP.import_folders(self.app, ((self.top, 9.0),), limit=5)
+        self.assertEqual(third, {"added": 2, "left": 0})
+        self.assertEqual(self.count(), before + 12)
+
+    def test_import_without_limit_keeps_the_old_behaviour(self):
+        with silence():
+            result = APP.import_folders(self.app, ((self.top, 9.0),))
+        self.assertEqual(result["added"], 12)
+
+    def test_originals_untouched_by_import(self):
+        shas = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.top.iterdir()}
+        with silence():
+            APP.import_folders(self.app, ((self.top, 9.0),), limit=4)
+        self.assertEqual(shas, {p: hashlib.sha256(p.read_bytes()).hexdigest()
+                                for p in self.top.iterdir()})
+
+
 class NoRepeatTests(unittest.TestCase):
     """Фото не возвращаются само по себе; вернуть показанные можно только кнопкой."""
 

@@ -81,6 +81,7 @@ BEST_DIR_NAME = "NEIRO_Best"     # сюда КОПИРУЮТСЯ лучшие ф
 SCORE_VERSION = 2              # версия смысла кэша прогнозов (2: вкус без штрафа за качество)
 MIN_BEST_QUALITY = 4.0         # ниже — технический брак, в «Лучшие» не попадает
 BROWSE_MODES = ("v_all", "v_liked", "v_disliked")   # режимы просмотра с кнопками «Назад/Дальше»
+IMPORT_BATCH = 300             # сколько фото из выбранной папки добавлять за один раз
 BACKUP_KEEP = 5                # сколько резервных копий базы хранить
 
 Image.MAX_IMAGE_PIXELS = 120_000_000         # ограничиваем риск переполнения памяти на телефоне
@@ -1966,14 +1967,19 @@ def pick(app, threshold, minimum, maximum, auto):
     ])
 
 
-def import_folders(app, plan=None):
-    """Старые папки liked/ и disliked/ становятся обучающими примерами."""
+def import_folders(app, plan=None, limit=None):
+    """Старые папки liked/ и disliked/ становятся обучающими примерами.
+
+    limit — не больше стольких новых фото из каждой папки за раз (случайных): большая
+    папка «топ-фото» не должна заглушить остальные оценки. Повторный запуск берёт
+    следующую порцию (уже учтённые файлы пропускаются). Возвращает {"added", "left"}.
+    """
     db = app.store.db
     known_by_path = {r[0]: r[1] for r in
                      db.execute("SELECT path,fkey FROM ratings WHERE path IS NOT NULL")}
     hashes = rated_hashes(app.store)
     session = app.store.next_session()
-    added = 0
+    added, left = 0, 0
     liked = app.liked_from or getattr(app, "public_liked", app.liked)
     disliked = getattr(app, "public_disliked", app.disliked)
     # Preserve compatibility with older private folders when public label
@@ -1997,6 +2003,9 @@ def import_folders(app, plan=None):
         files = [f for f in walk(str(folder), set())
                  if known_by_path.get(f[0]) not in (
                      legacy_file_key(f[1], f[2]), file_key(f[1], f[2], f[0]))]
+        if limit and len(files) > limit:
+            left += len(files) - limit
+            files = random.Random(session).sample(files, limit)
         started = time.time()
         def quick_extract(item):          # уже сканированное не читаем снова
             if item[0] in cache:
@@ -2021,6 +2030,7 @@ def import_folders(app, plan=None):
     print(green(f"Импортировано оценок: {added}"))
     if added:
         train(app.store)
+    return {"added": added, "left": left}
 
 
 def dashboard(app):
@@ -2579,11 +2589,14 @@ def _run_job_locked(app, args, act, store, count, before, message):
             except ValueError:
                 raise ValueError("Выбранная папка находится вне источника фото.")
             plan = ((selected, 1.0 if args.label == "dislike" else 9.0),)
-        import_folders(app, plan)
+        result = import_folders(app, plan, IMPORT_BATCH if selected else None)
         added = store.db.execute(count).fetchone()[0] - before
         if selected and args.label != "dislike":
             vision_index(app, folder=selected)
         message = f"Из выбранной папки добавлено оценок: {added}."
+        if result and result["left"]:
+            message += (f" В папке ещё {result['left']} не учтённых фото: нажмите ту же кнопку "
+                        "ещё раз, чтобы добавить следующую порцию (по {} штук).".format(IMPORT_BATCH))
     elif act == "vision":
         vision_index(app)
         message = "Визуальный индекс MobileCLIP-S2 готов."
@@ -2948,7 +2961,7 @@ function show(d){
  if(d.source){let x='📍 '+d.source.label+' — найдено фото: '+d.source.count+(d.reviewed?' · просмотрено: '+d.reviewed:'');
   if(d.source.broken)x+='\\n⚠ не открылось (битые/слишком большие): '+d.source.broken+' — список в ~/.curator/broken_files.txt';
   const sv=Object.entries(d.source.service||{});
-  if(sv.length)x+='\\nℹ служебные папки не показываются: '+sv.map(([k,v])=>k+' ('+v+')').join(', ');
+  if(sv.length&&!d.source.special)x+='\\nℹ служебные папки не показываются: '+sv.map(([k,v])=>k+' ('+v+')').join(', ');
   $('source_label').textContent=x;$('source_label').style.whiteSpace='pre-line'}
  if(d.mode)mode=d.mode;
  if(d.coach){const c=d.coach,p=Math.round(100*Math.min(c.done,c.of)/Math.max(c.of,1));
@@ -3015,7 +3028,7 @@ $('select_number').onclick=()=>{
 for(const [id,label,word] of [['as_like','like','лайки'],['as_dislike','dislike','дизлайки']])
  $(id).onclick=()=>{const name=$('train_from').value;
   if(!name){$('msg').textContent='Сначала выберите папку.';return}
-  if(confirm('Учить на ВСЕХ фото из '+name+' как на '+word+'?'))
+  if(confirm('Добавить до 300 случайных фото из '+name+' как '+word+'? Кнопку можно нажимать снова: каждый раз добавится следующая порция.'))
    call('/act',{mode,act:'folder',name,label}).then(()=>working=true)};
 document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
  if(b.id.startsWith('as_'))return;
@@ -3379,7 +3392,8 @@ class Panel:
                 "source": {"label": self.app.focus or "Вся галерея",
                            "count": browse_total(self.app, "v_all"),
                            "broken": self.broken_count(),
-                           "service": dict(getattr(self, "service_files", {}) or {})},
+                           "service": dict(getattr(self, "service_files", {}) or {}),
+                           "special": focus_is_special(self.app)},
                 "reviewed": self.reviewed,
                 "folders": self.folders(), "focus_folders": self.focus_folders(),
                 "special_folders": [(n, c) for n, c in self.folder_rows if is_special_folder(n)],
