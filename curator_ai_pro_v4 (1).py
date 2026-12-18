@@ -1179,6 +1179,101 @@ def data_diagnosis(app):
     return report
 
 
+def _auc(rows):
+    """Вероятность, что у случайного лайка прогноз выше, чем у случайного дизлайка (0,5 = случайно)."""
+    good = [p for k, p, _ts in rows if k == 1]
+    bad = [p for k, p, _ts in rows if k == 0]
+    if len(good) < 12 or len(bad) < 12:
+        return None
+    if max(p for _k, p, _t in rows) - min(p for _k, p, _t in rows) < 0.05:
+        return None                      # одинаковый прогноз у всех: оценка не имеет смысла
+    return sum((g > b) + 0.5 * (g == b) for g in good for b in bad) / (len(good) * len(bad))
+
+
+def model_health(app, window=150):
+    """Честная картина: учится ли модель на самом деле, как ошибается и чего ей не хватает.
+
+    Главное число считается по прогнозу, который модель сделала ДО вашей оценки (он хранится
+    в базе вместе с оценкой), поэтому это проверка на фото, которых она не видела.
+    """
+    store, db = app.store, app.store.db
+    raw = db.execute("SELECT score,pred,ts FROM ratings WHERE origin='manual' AND pred IS NOT NULL "
+                     "ORDER BY ts").fetchall()
+    rows = [((1 if s >= LIKE_LINE else 0 if s <= STRONG_MINUS else None), p, ts) for s, p, ts in raw]
+    rows = [r for r in rows if r[0] is not None]
+    lines, advice = [], []
+    manual_likes = db.execute("SELECT COUNT(*) FROM ratings WHERE origin='manual' AND score>=?", (LIKE_LINE,)).fetchone()[0]
+    manual_total = db.execute("SELECT COUNT(*) FROM ratings WHERE origin='manual'").fetchone()[0]
+    base = manual_likes / manual_total if manual_total else 0.0
+
+    recent, before = rows[-window:], rows[-2 * window:-window]
+    now, prev = _auc(recent), _auc(before)
+    trend = None
+    if now is not None:
+        text = f"Честная проверка (прогноз до вашей оценки), последние {len(recent)} оценок: {now:.0%}"
+        if prev is not None:
+            diff = now - prev
+            trend = "up" if diff >= 0.05 else "down" if diff <= -0.05 else "flat"
+            word = {"up": "растёт ↑", "down": "падает ↓", "flat": "без заметных изменений"}[trend]
+            text += f"; предыдущие {len(before)}: {prev:.0%} → {word}"
+        lines.append(text + ".")
+    else:
+        lines.append("Честная проверка пока невозможна: нужно хотя бы по 12 ваших лайков и дизлайков, "
+                     "оценённых при уже обученной модели.")
+    # выигрыш от верхней части прогноза
+    if now is not None and len(recent) >= 60:
+        ordered = sorted(recent, key=lambda r: -r[1])
+        top = ordered[:max(10, len(ordered) // 5)]
+        low = ordered[-max(10, len(ordered) // 5):]
+        top_share = sum(r[0] for r in top) / len(top)
+        all_share = sum(r[0] for r in recent) / len(recent)
+        lines.append(f"Когда модель считала фото лучшим (верхние 20%), вам нравилось {top_share:.0%}, "
+                     f"в целом {all_share:.0%}: выигрыш ×{top_share / all_share:.1f}." if all_share else "")
+        wrong_high = sum(1 for r in top if r[0] == 0)
+        missed = sum(1 for r in low if r[0] == 1)
+        lines.append(f"Ошибки: завысила {wrong_high} из {len(top)} «лучших» (вы поставили дизлайк); "
+                     f"занизила {missed} из {len(low)} «худших» (вам они нравились).")
+    # попадания в «лучших»
+    hits = list(store.get("best_hits", []) or [])
+    if len(hits) >= 10:
+        last = hits[-30:]
+        text = f"Лучшие попадают: {sum(last) / len(last):.0%} (последние {len(last)})"
+        older = hits[-60:-30]
+        if len(older) >= 10:
+            text += f", раньше {sum(older) / len(older):.0%}"
+        lines.append(text + f"; случайно было бы около {base:.0%}.")
+    # обучения
+    full = [p for p in (store.get("train_history", []) or []) if not p.get("quick")]
+    if len(full) >= 6:
+        a = sum(p["pairs"] for p in full[-3:]) / 3
+        b = sum(p["pairs"] for p in full[-6:-3]) / 3
+        lines.append(f"Ранжирование по полным обучениям: последние 3 в среднем {a:.0%}, три до них {b:.0%}.")
+    elif full:
+        lines.append(f"Полных обучений: {len(full)}. Для вывода о тренде нужно хотя бы 6.")
+    # чего не хватает и что делать
+    if manual_likes < 300:
+        advice.append(f"Мало ваших лайков вручную ({manual_likes}): цель ≥300. Ищите и лайкайте хорошее.")
+    if len(rows) < 2 * window:
+        advice.append(f"Рано судить: честных оценок с прогнозом {len(rows)}, для сравнения нужно {2 * window}.")
+    if now is not None and now < 0.6:
+        advice.append("Модель отличает ваши лайки от дизлайков слабо: оценивайте больше разнообразных фото, "
+                      "ставьте крайние оценки (0–3 и 8–10).")
+    if trend == "flat" and len(rows) >= 2 * window:
+        advice.append("Рост остановился: это потолок нынешних признаков. Больше циклов на тех же фото не поможет, "
+                      "нужны новые фото из других источников.")
+    if trend == "down":
+        advice.append("Точность упала: возможно, в оценки попали противоречия. Запустите «🩺 Проверить данные».")
+    ranker = store.get("vision_ranker")
+    if ranker and not ranker.get("enabled"):
+        advice.append("Визуальная модель выключена (не лучше случайного): ею заниматься не нужно.")
+    if not advice and now is not None:
+        advice.append("Продолжайте циклы и следите за этими числами.")
+    out = "\n".join(line for line in lines if line)
+    if advice:
+        out += "\nЧто делать: " + " ".join(f"({i}) {a}" for i, a in enumerate(advice[:3], 1))
+    return {"text": out, "auc": now, "prev": prev, "trend": trend, "n": len(rows)}
+
+
 def get_vision(app):
     if app.vision is not None:
         return app.vision
@@ -3104,6 +3199,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 </div>
 <div id="stats">загрузка…</div>
 <div id="train_box" style="color:#93a0bb;font-size:13px;margin:4px 2px;white-space:pre-line"></div>
+<div id="health_box" style="color:#c9d3ea;font-size:13px;margin:6px 2px;white-space:pre-line"></div>
 <div id="vision_box" style="color:#93a0bb;font-size:12px;margin:4px 2px;white-space:pre-line"></div>
 <div id="warn" style="color:#ffc857;font-size:13px;margin:4px 2px"></div>
 <div class="row one"><button data-act="autopilot" class="yes">🚀 Автопилот: скан → учёба → прогнозы</button></div>
@@ -3280,6 +3376,7 @@ function show(d){
   if(t.new_since>0)x+='\\n⚠ Новых оценок после обучения: '+t.new_since+' — нажмите «Обучить»';
   $('train_box').textContent=x;drawProgress(t)}
  $('warn').textContent=d.warn||'';
+ if(d.health&&d.health.text){$('health_box').textContent='🧭 Что с моделью\\n'+d.health.text}
  if(d.vision){const v=d.vision;$('vision_box').textContent='👁 '+v.verdict+(v.next?'\\n→ '+v.next:'')+(v.diag?'\\n\\n🩺 '+v.diag:'')}
  for(const id of ['v_all','v_liked','v_disliked'])$(id).className=mode==id?'on':'';
  if(d.folders){fill($('focus'),'🔎 Искать во всех папках',d.focus_folders||d.folders,
@@ -3894,7 +3991,7 @@ class Panel:
             warn = (f"Модель пока слабая (ранжирование {info['pairs']:.0%}, 50% = случайно): "
                     "прогнозы ориентировочные, это не «объективная красота».")
         return {"mode": mode, "stats": stats, "msg": msg, "item": item, "train": info, "warn": warn,
-                "vision": self.vision_info(),
+                "vision": self.vision_info(), "health": self.health_info(),
                 "coach": self.coach(info),
                 "auto": self.auto_info(mode) if auto else None,
                 "state": self.state_label(), "best_scope": self.best_scope,
@@ -3918,6 +4015,16 @@ class Panel:
         return self.app.store.db.execute(
             "SELECT COUNT(*) FROM photos WHERE feats IS NULL AND path>=? AND path<?",
             (lo, hi)).fetchone()[0]
+
+    def health_info(self):
+        cache = getattr(self, "_health_cache", None)
+        if cache is None or time.time() - cache[0] > 30:
+            try:
+                cache = (time.time(), model_health(self.app))
+            except Exception:                      # статистика не должна ломать показ фото
+                cache = (time.time(), None)
+            self._health_cache = cache
+        return cache[1]
 
     def vision_info(self):
         cache = getattr(self, "_vision_cache", None)

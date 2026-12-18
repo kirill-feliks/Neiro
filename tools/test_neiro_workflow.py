@@ -1055,6 +1055,70 @@ class ReportBestPhotosTests(unittest.TestCase):
         self.assertIn('replace(b"__TOKEN__", token.encode())', source)
 
 
+class ModelHealthTests(unittest.TestCase):
+    """«Что с моделью»: честная проверка по прогнозам, сделанным до оценки."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = APP.Store(Path(self.tmp.name) / "h.db")
+        self.app = SimpleNamespace(store=self.store)
+
+    def tearDown(self):
+        self.store.db.close()
+        self.tmp.cleanup()
+
+    def fill(self, count, quality, start=0, likes_every=4):
+        """quality 0 = прогноз случайный, 1 = прогноз точный."""
+        import random
+        rnd = random.Random(start + 5)
+        with self.store.db:
+            for i in range(start, start + count):
+                like = i % likes_every == 0
+                pred = (quality * (8.0 if like else 2.0) + (1 - quality) * rnd.uniform(0, 10)
+                        + rnd.uniform(-0.5, 0.5))
+                self.store.db.execute(
+                    "INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (f"k{i}", f"{rnd.getrandbits(64):016x}", f"/x/{i}.jpg", 9.0 if like else 1.0,
+                     APP.pack([0.0] * len(APP.NAMES)), 1, 1000.0 + i, pred, "manual", APP.FEATURE_VERSION))
+
+    def test_no_predictions_means_no_honest_check_yet(self):
+        report = APP.model_health(self.app)
+        self.assertIsNone(report["auc"])
+        self.assertIn("пока невозможна", report["text"])
+
+    def test_growth_is_detected_and_errors_are_counted(self):
+        self.fill(150, 0.0)                    # раньше: модель угадывала случайно
+        self.fill(150, 0.8, start=150)         # теперь: заметно лучше
+        report = APP.model_health(self.app)
+        self.assertGreater(report["auc"], report["prev"] + 0.2)
+        self.assertEqual(report["trend"], "up")
+        self.assertIn("растёт ↑", report["text"])
+        self.assertIn("Ошибки: завысила", report["text"])
+        self.assertIn("выигрыш ×", report["text"])
+
+    def test_flat_model_gets_the_ceiling_advice_and_few_likes_warning(self):
+        self.fill(150, 0.0)
+        self.fill(150, 0.0, start=150)
+        report = APP.model_health(self.app)
+        self.assertEqual(report["trend"], "flat")
+        self.assertIn("потолок", report["text"])
+        self.assertIn("Мало ваших лайков", report["text"])      # лайков вручную меньше 300
+
+    def test_constant_predictions_are_not_scored(self):
+        with self.store.db:
+            for i in range(60):
+                self.store.db.execute(
+                    "INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (f"c{i}", f"{i + 1:016x}", f"/c/{i}.jpg", 9.0 if i % 2 else 1.0,
+                     APP.pack([0.0] * len(APP.NAMES)), 1, float(i), 5.0, "manual", APP.FEATURE_VERSION))
+        self.assertIsNone(APP.model_health(self.app)["auc"])    # старая ошибка «все 5.0» не даёт ложных цифр
+
+    def test_panel_reply_carries_the_health_box_and_js_is_valid(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertIn('"health": self.health_info()', source)
+        self.assertIn('id="health_box"', source)
+
+
 class AutoTrainSchedulerTests(unittest.TestCase):
     """Автодообучение: по числу новых оценок, по одному, с догоном очереди."""
 
