@@ -21,7 +21,7 @@ cd "$ROOT" || { echo "Нет папки $ROOT"; exit 1; }
 
 say() { echo "[$(date '+%H:%M:%S')] $*" | tee -a "$LOG" 2>/dev/null || echo "[$(date '+%H:%M:%S')] $*" >>"$LOG"; }
 
-if pgrep -f "python.*curator_ai_pro_v4.*[[:space:]]panel[[:space:]]" >/dev/null 2>&1; then
+if pgrep -f "python .* panel .*--db" >/dev/null 2>&1; then
   say "Сначала закройте панель (Ctrl+C в её окне Termux): ночной прогон и панель вместе не работают."
   exit 1
 fi
