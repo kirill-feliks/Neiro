@@ -579,15 +579,17 @@ class UsabilityFixTests(unittest.TestCase):
         restarted.reply("teach")
         self.assertFalse({i["path"] for i in restarted.queue} & set(seen))
 
-    def test_when_everything_was_shown_a_new_round_starts_with_a_message(self):
+    def test_when_everything_was_shown_nothing_repeats_without_a_request(self):
+        """Раньше тут молча начинался «новый круг» и фото возвращались."""
         total = self.app.store.db.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
-        reply = self.panel.reply("teach")
+        reply, shown = self.panel.reply("teach"), []
         for _ in range(total + 5):
-            if "новый круг" in reply["msg"] or not reply["item"]:
+            if not reply["item"]:
                 break
-            reply = self.panel.nav({"mode": "teach", "dir": 1})   # ответ уже содержит сообщение
-        self.assertIn("новый круг", reply["msg"])
-        self.assertIsNotNone(reply["item"])
+            shown.append(self.panel.items[reply["item"]["id"]]["path"])
+            reply = self.panel.nav({"mode": "teach", "dir": 1})
+        self.assertEqual(len(shown), len(set(shown)))
+        self.assertIn("повторов не будет", reply["msg"])
 
     def test_choosing_a_folder_after_liked_search_leaves_liked_mode(self):
         self.panel.reply("liked")
@@ -638,6 +640,62 @@ class UsabilityFixTests(unittest.TestCase):
             self.panel.act({"mode": "teach", "act": "autopilot"})
         self.assertEqual(started, ["scan"])
         self.assertEqual([w[0] for w in self.panel.waiting], ["import", "train"])
+
+
+class NoRepeatTests(unittest.TestCase):
+    """Фото не возвращаются само по себе; вернуть показанные можно только кнопкой."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+        train_on_gallery(self.app)
+        args = SimpleNamespace(db=str(self.app.db_path), threshold=7.0, workers=2,
+                               liked_from=None, port=0)
+        self.panel = APP.Panel(self.app, args)
+        self.panel.scores = {}
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+
+    def walk(self, limit=60):
+        shown, last = [], None
+        for index in range(limit):
+            with silence():
+                reply = self.panel.reply("teach") if index == 0 else self.panel.rate(
+                    {"mode": "teach", "id": max(self.panel.items), "score": "skip"})
+            if not reply.get("item"):
+                return shown, reply
+            shown.append(self.panel.items[reply["item"]["id"]]["path"])
+        return shown, reply
+
+    def test_skipping_never_shows_a_photo_twice(self):
+        shown, reply = self.walk()
+        self.assertGreater(len(shown), 0)
+        self.assertEqual(len(shown), len(set(shown)), "фото повторилось")
+        self.assertIn("повторов не будет", reply["msg"])
+
+    def test_new_round_button_brings_them_back_on_request(self):
+        shown, _ = self.walk()
+        with silence():
+            reply = self.panel.act({"mode": "teach", "act": "new-round"})
+        self.assertIn("Новый круг", reply["msg"])
+        again, _ = self.walk(3)
+        self.assertTrue(set(again) & set(shown))
+
+    def test_shown_photos_survive_restart(self):
+        shown, _ = self.walk(3)
+        args = SimpleNamespace(db=str(self.app.db_path), threshold=7.0, workers=2,
+                               liked_from=None, port=0)
+        again = APP.Panel(self.app, args)
+        again.scores = {}
+        with silence():
+            reply = again.reply("teach")
+        if reply.get("item"):
+            self.assertNotIn(again.items[reply["item"]["id"]]["path"], shown)
 
 
 class SafetyInfrastructureTests(unittest.TestCase):

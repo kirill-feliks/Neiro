@@ -2684,6 +2684,7 @@ img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:1
 <button id="next_btn">Дальше ➡</button></div>
 <div class="row"><button data-s="skip">Пропустить</button>
 <button id="undo">↩ Отменить</button></div>
+<div class="row one"><button data-act="new-round">🔁 Новый круг (вернуть показанные)</button></div>
 <div class="row one"><button data-act="autopilot" class="yes">🚀 Автопилот: скан → учёба → прогнозы</button></div>
 <div class="row"><button data-act="scan">🔄 Найти новые фото и папки</button>
 <button data-act="import">❤️ Учить на папках</button>
@@ -2784,10 +2785,11 @@ async function poll(){
  }
  setTimeout(poll,1500)
 }
-let badInRow=0;
+let badInRow=0,d_focus_last;
 function show(d){
  if(d.source)$('source_label').textContent='📍 '+d.source.label+' — найдено фото: '+d.source.count+(d.reviewed?' · просмотрено: '+d.reviewed:'');
  if(d.best_scope)$('best_scope').value=d.best_scope;
+ if(d.focus!==undefined)d_focus_last=d.focus;
  if(d.train){const t=d.train;let x='Оценок: '+t.total+' (👍 '+t.pos+' · 👎 '+t.neg+')';
   if(t.ts)x+='\\nПоследнее обучение: '+t.ts+(t.quick?' (быстрое)':'')+' · на '+t.n+' оценках · угадывает да/нет '+Math.round(t.acc*100)+'% · ранжирование '+Math.round(t.pairs*100)+'%';
   else x+='\\nМодель ещё не обучена';
@@ -2795,7 +2797,8 @@ function show(d){
   $('train_box').textContent=x}
  $('warn').textContent=d.warn||'';
  for(const id of ['v_all','v_liked','v_disliked'])$(id).className=mode==id?'on':'';
- if(d.folders){fill($('focus'),'🔎 Искать во всех папках',d.focus_folders||d.folders,d.focus);
+ if(d.folders){fill($('focus'),'🔎 Искать во всех папках',d.focus_folders||d.folders,
+   pendingRequests>1?$('focus').value:d.focus);
   fill($('train_from'),'Выберите папку для обучения',d.folders,$('train_from').value,d.folder_counts,d.liked_folder_name);
   $('liked_path').textContent='Папка лайков: '+(d.liked_folder_path||'')}
  if(Number.isFinite(Number(d.min_score))){minScore=Number(d.min_score);$('min_score').value=String(minScore);$('min_score_value').textContent=minScore.toFixed(1)}
@@ -2817,7 +2820,9 @@ function show(d){
    else $('info').textContent='Несколько фото подряд не открылись. Проверьте доступ Termux к хранилищу (termux-setup-storage) и нажмите «Дальше».'};
   $('pic').src='/img?t='+T+'&id='+cur.id+'&v='+Date.now();
  } else{$('pic').removeAttribute('src');$('pic').style.display='none';$('info').textContent='Фото для оценки нет.'}}
-$('focus').onchange=()=>{if(mode==='liked')mode='teach';call('/folder',{mode,name:$('focus').value})};
+$('focus').onchange=()=>{if(mode==='liked')mode='teach';
+ // Список перерисовывается ответами сервера; без этого поздний ответ мог вернуть старую папку.
+ call('/folder',{mode,name:$('focus').value}).then(()=>{if(d_focus_last!==undefined)$('focus').value=d_focus_last})};
 $('best_scope').onchange=()=>call('/next',{mode:'best',best_scope:$('best_scope').value});
 $('liked_search').onclick=()=>{
  const name=$('train_from').value||'Liked';
@@ -2844,6 +2849,7 @@ document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)r
  else if(b.id=='prev_btn')call('/nav',{mode,dir:-1});
  else if(b.id=='next_btn')call('/nav',{mode,dir:1});
  else if(b.id=='undo')call('/undo',{mode});
+ else if(b.dataset.act==='new-round')call('/act',{mode,act:'new-round'});
  else if(b.dataset.act){$('job').textContent='⏳ Запускаю…';
   call('/act',{mode,act:b.dataset.act,scope:$('best_scope').value,count:Number($('best_count').value)}).then(()=>working=true)}
  else if(b.dataset.s!==undefined&&cur)call('/rate',{mode,id:cur.id,score:b.dataset.s})});
@@ -3086,11 +3092,14 @@ class Panel:
                 self.queue = []
         if not self.queue:
             self.refill()
-            if (not self.queue and mode in ("teach", "fix", "best")
-                    and forget_shown(self.app.store)):
-                self.refill()
-                if self.queue:
-                    msg = msg or "Все подходящие фото уже были показаны — начинаю новый круг."
+            if (not self.queue and mode in ("teach", "fix") and self.model
+                    and self.app.store.db.execute(
+                        "SELECT 1 FROM offered WHERE kind IN ('seen','skip') LIMIT 1").fetchone()):
+                # Раньше здесь молча начинался «новый круг», и уже показанные фото
+                # возвращались. Теперь фото не повторяются, пока вы сами не попросите.
+                msg = msg or ("Все подходящие фото уже показаны, повторов не будет. "
+                              "Нажмите «🔁 Новый круг», чтобы вернуть пропущенные, "
+                              "или смените папку/порог.")
         while self.queue and not Path(self.queue[0]["path"]).is_file():
             self.queue.pop(0)                 # файл пропал: показываем следующий
             if mode in BROWSE_MODES:
@@ -3469,6 +3478,11 @@ class Panel:
             except (TypeError, ValueError):
                 number = 50
             extra = ("--scope", scope, "--count", str(number))
+        if data["act"] == "new-round":
+            n = forget_shown(self.app.store)
+            self.queue = []
+            return self.reply(data["mode"], f"Новый круг: вернул {n} показанных/пропущенных фото. "
+                                            "Оценённые остаются оценёнными.")
         if data["act"] == "autopilot":
             # Один клик: новые фото → учёба на лайках/дизлайках → обучение и прогнозы.
             first = self.start("scan")
