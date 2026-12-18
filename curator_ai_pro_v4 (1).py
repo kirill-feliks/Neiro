@@ -5305,7 +5305,31 @@ def menu(app, args):
             print(yellow("\nПрервано, прогресс сохранён."))
 
 
+class SafeStream:
+    """Вывод в терминал не должен убивать панель: если трубка к журналу оборвалась (tee закрыл Android),
+    запись молча пропускается вместо BrokenPipeError и тихого завершения с кодом 1."""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, text):
+        try:
+            return self._stream.write(text)
+        except (OSError, ValueError):
+            return len(text)
+
+    def flush(self):
+        try:
+            self._stream.flush()
+        except (OSError, ValueError):
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
 def main():
+    sys.stdout, sys.stderr = SafeStream(sys.stdout), SafeStream(sys.stderr)
     args = build_parser().parse_args()
 
     def stop(*_):

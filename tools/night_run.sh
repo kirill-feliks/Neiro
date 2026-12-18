@@ -19,7 +19,7 @@ mkdir -p "$LOG_DIR" || exit 1
 LOG="$LOG_DIR/night-$(date '+%Y%m%d-%H%M%S').log"
 cd "$ROOT" || { echo "Нет папки $ROOT"; exit 1; }
 
-say() { echo "[$(date '+%H:%M:%S')] $*" | tee -a "$LOG"; }
+say() { echo "[$(date '+%H:%M:%S')] $*" | tee -a "$LOG" 2>/dev/null || echo "[$(date '+%H:%M:%S')] $*" >>"$LOG"; }
 
 if pgrep -f "python.*curator_ai_pro_v4.*[[:space:]]panel[[:space:]]" >/dev/null 2>&1; then
   say "Сначала закройте панель (Ctrl+C в её окне Termux): ночной прогон и панель вместе не работают."
@@ -31,8 +31,8 @@ say "Ночной прогон начат. Телефон лучше поста�
 run_step() {  # run_step "название" команда...
   local name="$1"; shift
   say "▶ $name"
-  "$@" 2>&1 | tee -a "$LOG"
-  local code=${PIPESTATUS[0]}
+  "$@" >>"$LOG" 2>&1          # прямо в файл (без трубки): обрыв вывода не остановит работу
+  local code=$?
   say "■ $name: код $code"
   return 0
 }
