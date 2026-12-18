@@ -436,6 +436,46 @@ class PanelLogicTests(unittest.TestCase):
             self.assertEqual(self.app.focus, "")
             self.assertIn("нет", reply["msg"].lower())
 
+    def test_folder_lists_show_label_and_service_folders_only_for_training(self):
+        make_photo(self.root / "Liked" / "a.jpg", 0.9, 901)
+        make_photo(self.root / "Disliked" / "b.jpg", 0.1, 902)
+        make_photo(self.root / "_CURATED_BEST" / "c.jpg", 0.8, 903)
+        make_photo(self.root / "Travel" / "_old" / "d.jpg", 0.7, 904)
+        panel = APP.Panel(self.app, self.args)
+        reply = panel.reply("v_all")
+        for name in ("Liked", "Disliked", "_CURATED_BEST", "Travel/_old"):
+            self.assertIn(name, reply["folders"])                # для обучения видны
+            self.assertNotIn(name, reply["focus_folders"])       # для просмотра — нет
+        self.assertIn("Travel/Море", reply["focus_folders"])
+        self.assertEqual(reply["folder_counts"]["_CURATED_BEST"], 1)
+        # служебные фото не попадают в счётчик родителя
+        self.assertEqual(dict(panel.folder_rows)["Travel"], 14)
+        # а выбор такой папки как «где искать» понятно отклоняется, фокус не ломается
+        panel.folder({"mode": "v_all", "name": "Travel/Море"})
+        rejected = panel.folder({"mode": "v_all", "name": "Liked"})
+        self.assertIn("обучения", rejected["msg"])
+        self.assertEqual(self.app.focus, "Travel/Море")
+
+    def test_best_mode_never_repeats_rated_or_skipped_photos_even_after_restart(self):
+        seen = []
+        for round_number in range(6):
+            reply = self.panel.reply("best", min_score=0)
+            if not reply["item"]:
+                break
+            top = self.panel.queue[0]
+            seen.append(top["path"])
+            # чередуем: оценка, пропуск
+            score = "9" if round_number % 2 == 0 else "skip"
+            self.panel.rate({"mode": "best", "id": reply["item"]["id"], "score": score})
+        self.assertGreaterEqual(len(seen), 4)
+        self.assertEqual(len(seen), len(set(seen)))
+        restarted = APP.Panel(self.app, self.args)              # перезапуск панели
+        restarted.model = self.model
+        restarted.scores = APP.load_scores(self.app.store)
+        restarted.reply("best", min_score=0)
+        shown = {item["path"] for item in restarted.queue}
+        self.assertFalse(shown & set(seen))
+
     def test_stale_or_double_click_saves_one_rating(self):
         reply = self.panel.reply("v_all")
         item_id = reply["item"]["id"]

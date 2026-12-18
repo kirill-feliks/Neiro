@@ -2518,6 +2518,15 @@ def path_bounds(prefix):
     return prefix, prefix[:-1] + "0"
 
 
+SPECIAL_FOLDER_NAMES = {"liked", "disliked", "unpleasure", "review", BEST_DIR_NAME.casefold()}
+
+
+def is_special_folder(relative):
+    """Папка меток/результатов или служебная «_…» (в любой точке пути)."""
+    return any(part.casefold() in SPECIAL_FOLDER_NAMES or part.startswith("_")
+               for part in Path(relative).parts)
+
+
 def excluded_prefixes(app):
     """Папки, которые не являются «галереей»: результаты, отборы, метки."""
     out = []
@@ -2731,6 +2740,7 @@ async function poll(){
  }
  setTimeout(poll,1500)
 }
+let badInRow=0;
 function show(d){
  if(d.source)$('source_label').textContent='📍 '+d.source.label+' — найдено фото: '+d.source.count+(d.reviewed?' · просмотрено: '+d.reviewed:'');
  if(d.best_scope)$('best_scope').value=d.best_scope;
@@ -2741,7 +2751,7 @@ function show(d){
   $('train_box').textContent=x}
  $('warn').textContent=d.warn||'';
  for(const id of ['v_all','v_liked','v_disliked'])$(id).className=mode==id?'on':'';
- if(d.folders){fill($('focus'),'🔎 Искать во всех папках',d.folders,d.focus);
+ if(d.folders){fill($('focus'),'🔎 Искать во всех папках',d.focus_folders||d.folders,d.focus);
   fill($('train_from'),'Выберите папку для обучения',d.folders,$('train_from').value,d.folder_counts,d.liked_folder_name);
   $('liked_path').textContent='Папка лайков: '+(d.liked_folder_path||'')}
  if(Number.isFinite(Number(d.min_score))){minScore=Number(d.min_score);$('min_score').value=String(minScore);$('min_score_value').textContent=minScore.toFixed(1)}
@@ -2756,8 +2766,11 @@ function show(d){
   : 'Оценки 1–10 сохраняются как обучающие сигналы; крайние оценки копируются в Liked/Disliked.';
  if(cur){
   $('pic').style.display='block';$('info').textContent=cur.text;
-  $('pic').onload=()=>{$('pic').style.display='block'};
-  $('pic').onerror=()=>{$('pic').style.display='none';$('info').textContent='Не удалось показать фото ('+(cur?cur.text:'')+'). Файл повреждён или недоступен — нажмите «Дальше».'};
+  $('pic').onload=()=>{$('pic').style.display='block';badInRow=0};
+  $('pic').onerror=()=>{$('pic').style.display='none';badInRow++;
+   // Нечитаемое фото пропускаем само (не больше 5 подряд), чтобы показ не вставал.
+   if(badInRow<=5){$('info').textContent='Не удалось показать фото ('+(cur?cur.text:'')+') — показываю следующее…';const gone=cur;setTimeout(()=>{if(cur===gone)call('/nav',{mode,dir:1})},500)}
+   else $('info').textContent='Несколько фото подряд не открылись. Проверьте доступ Termux к хранилищу (termux-setup-storage) и нажмите «Дальше».'};
   $('pic').src='/img?t='+T+'&id='+cur.id+'&v='+Date.now();
  } else{$('pic').removeAttribute('src');$('pic').style.display='none';$('info').textContent='Фото для оценки нет.'}}
 $('focus').onchange=()=>call('/folder',{mode,name:$('focus').value});
@@ -2973,7 +2986,14 @@ class Panel:
             for item in items:
                 item["score"], item["doubt"] = 5.0, random.random()
         if self.mode in ("fix", "best") and self.model:
-            taken, self.queue = ([], []) if self.mode == "best" else (rated_hashes(self.app.store), [])
+            db = self.app.store.db
+            # Оценённые и пропущенные фото не возвращаются ни в этой сессии,
+            # ни после перезапуска: память лежит в SQLite, а не в оперативной памяти.
+            taken, self.queue = HashIndex(rated_hashes(self.app.store)), []
+            rated_paths = {r[0] for r in db.execute(
+                "SELECT path FROM ratings WHERE path IS NOT NULL")}
+            skipped_keys = {r[0] for r in db.execute(
+                "SELECT fkey FROM offered WHERE kind='skip'")}
             ranked = sorted(items, key=lambda i: i["score"], reverse=True)
             # Режим «Лучшие» показывает только верх рейтинга; «спорные»
             # оставляет прежний порядок уверенных/неуверенных прогнозов.
@@ -2983,11 +3003,13 @@ class Panel:
                           and technical_quality(unpack(i["blob"]), i["w"], i["h"])[0]
                           >= MIN_BEST_QUALITY]
             for item in ranked:
-                if self.mode == "best" and item["path"] in self.seen_best:
+                if self.mode == "best" and (item["path"] in self.seen_best
+                                            or item["path"] in rated_paths
+                                            or item["key"] in skipped_keys):
                     continue
-                if not is_dup(item["dhash"], taken) and Path(item["path"]).is_file():
+                if not taken.near(item["dhash"]) and Path(item["path"]).is_file():
                     self.queue.append(item)
-                    taken.append(item["dhash"])
+                    taken.add(item["dhash"])
                     if len(self.queue) == 60:
                         break
         elif self.mode == "best":
@@ -3081,7 +3103,7 @@ class Panel:
                 "source": {"label": self.app.focus or "Вся галерея",
                            "count": browse_total(self.app, "v_all")},
                 "reviewed": self.reviewed,
-                "folders": self.folders(),
+                "folders": self.folders(), "focus_folders": self.focus_folders(),
                 "folder_counts": {name: count for name, count in self.folder_rows},
                 "liked_folder_name": self.app.public_liked.name,
                 "liked_folder_path": str(self.app.public_liked),
@@ -3187,16 +3209,17 @@ class Panel:
             try:
                 with os.scandir(parent) as entries:
                     for entry in entries:
-                        if entry.name.startswith(".") or entry.name.startswith("_"):
+                        if entry.name.startswith("."):
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             if entry.name.casefold() in excluded:
                                 continue
                             relative = (relative_parent + "/" + entry.name).strip("/")
                             counts.setdefault(relative, 0)
-                            if entry.name.casefold() in label_folders:
-                                # Keep label folders visible for the likes-search selector,
-                                # but do not expose their contents as rating candidates.
+                            if entry.name.casefold() in label_folders or entry.name.startswith("_"):
+                                # Папки меток и служебные «_…» видны в списке обучения
+                                # (их можно назначить как лайки/дизлайки), но не становятся
+                                # кандидатами для оценки и не входят в счётчики родителей.
                                 pending = [Path(entry.path)]
                                 while pending:
                                     current = pending.pop()
@@ -3226,16 +3249,21 @@ class Panel:
                                         row[0] != row[0].lower(), row[0]))
 
     def folders(self):
+        """Все папки: для обучения (включая Liked/Disliked и служебные «_…»)."""
         return [name for name, _count in self.folder_rows]
+
+    def focus_folders(self):
+        """Папки галереи, где можно искать и оценивать фото."""
+        return [name for name, _count in self.folder_rows if not is_special_folder(name)]
 
     def folder(self, data):
         name = data.get("name", "")
         if name and not self.valid_folder(name):
             return self.reply(data["mode"], "Такой папки нет.")
-        if name.casefold() in ("liked", "disliked", "unpleasure", "review",
-                               BEST_DIR_NAME.casefold()):
+        if name and is_special_folder(name):
             return self.reply(data["mode"],
-                              "Эта папка — источник меток, а не галерея для оценки.")
+                              "Это папка меток или служебная папка, а не галерея для оценки. "
+                              "Её можно выбрать в списке «Выберите папку для обучения».")
         self.app.focus = name
         self.app.store.put("focus", name)
         self.reset_browse()
