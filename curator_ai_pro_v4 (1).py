@@ -53,7 +53,7 @@ except ImportError:            # pragma: no cover
     fcntl = None
 
 try:
-    from PIL import (Image, ImageChops, ImageFilter, ImageOps, ImageStat,
+    from PIL import (Image, ImageChops, ImageFile, ImageFilter, ImageOps, ImageStat,
                      UnidentifiedImageError)
 except ImportError:
     sys.exit("Нет Pillow. В Termux выполните:  pkg install python-pillow")
@@ -1588,6 +1588,7 @@ def build_queue(app, model, limit=60, items=None):
     else:
         pools, plan = [items], [0]
     taken = rated_hashes(app.store)
+    blocked = blocked_keys(app.store)
     queue, chosen, pos = [], set(), [0] * len(pools)
     step = 0
     while len(queue) < limit and any(pos[i] < len(pools[i])
@@ -1597,13 +1598,39 @@ def build_queue(app, model, limit=60, items=None):
         while pos[which] < len(pools[which]):
             item = pools[which][pos[which]]
             pos[which] += 1
-            if (item["path"] not in chosen and not is_dup(item["dhash"], taken)
+            if (item["path"] not in chosen and item["key"] not in blocked
+                    and not is_dup(item["dhash"], taken)
                     and Path(item["path"]).is_file()):
                 chosen.add(item["path"])
                 taken.append(item["dhash"])
                 queue.append(item)
                 break
     return queue
+
+
+def remember_shown(store, item):
+    """Показанное фото запоминаем в SQLite: оно не вернётся ни в этой сессии, ни после
+    перезапуска. OR IGNORE: не затираем более важные метки (skip, pick)."""
+    try:
+        with store.db:
+            store.db.execute("INSERT OR IGNORE INTO offered VALUES(?,?,?)",
+                             (item["key"], "seen", time.time()))
+    except sqlite3.Error:
+        pass
+
+
+def blocked_keys(store):
+    """Ключи фото, которые уже показывали или пропускали."""
+    return {r[0] for r in store.db.execute(
+        "SELECT fkey FROM offered WHERE kind IN ('skip','seen')")}
+
+
+def forget_shown(store):
+    """Новый круг (когда показать больше нечего): забываем «показано» и пропуски.
+    Оценки не трогаем — оценённые фото в очередь не возвращаются."""
+    with store.db:
+        return store.db.execute(
+            "DELETE FROM offered WHERE kind IN ('seen','skip')").rowcount
 
 
 def transfer(source, folder):
@@ -2099,13 +2126,26 @@ def svg_network(data):
 
 def jpeg(path, size):
     """Уменьшенная копия фото в памяти."""
-    with Image.open(path) as img:
-        img.draft("RGB", (size, size))
-        img = ImageOps.exif_transpose(img).convert("RGB")
-        img.thumbnail((size, size))
-        buffer = io.BytesIO()
-        img.save(buffer, "JPEG", quality=80)
-    return buffer.getvalue()
+    # Показ не должен падать на недокачанных файлах (после парсера/копирования).
+    truncated_before = ImageFile.LOAD_TRUNCATED_IMAGES
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
+    try:
+        with Image.open(path) as img:
+            img.draft("RGB", (size, size))
+            img = ImageOps.exif_transpose(img)
+            if img.mode in ("RGBA", "LA", "P"):
+                img = img.convert("RGBA")
+                flat = Image.new("RGB", img.size, (255, 255, 255))
+                flat.paste(img, mask=img.getchannel("A"))
+                img = flat
+            else:
+                img = img.convert("RGB")
+            img.thumbnail((size, size))
+            buffer = io.BytesIO()
+            img.save(buffer, "JPEG", quality=80)
+        return buffer.getvalue()
+    finally:
+        ImageFile.LOAD_TRUNCATED_IMAGES = truncated_before
 
 
 _THUMB_WRITES = [0]
@@ -2644,7 +2684,9 @@ img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:1
 <button id="next_btn">Дальше ➡</button></div>
 <div class="row"><button data-s="skip">Пропустить</button>
 <button id="undo">↩ Отменить</button></div>
-<div class="row"><button data-act="import">❤️ Учить на папках</button>
+<div class="row one"><button data-act="autopilot" class="yes">🚀 Автопилот: скан → учёба → прогнозы</button></div>
+<div class="row"><button data-act="scan">🔄 Найти новые фото и папки</button>
+<button data-act="import">❤️ Учить на папках</button>
 <button data-act="vision">👁 Построить визуальный индекс</button>
 <button data-act="self">🤖 Самообучение</button>
 <button data-act="train">🧠 Обучить</button>
@@ -2684,6 +2726,8 @@ const helpText=b=>{
  if(b.id==='select_number')return 'Выбрать номер: выбирает папку из списка по её номеру.';
  if(b.id==='as_like')return 'Эталон лайков: импортирует выбранную папку как понравившиеся фото и строит по ней визуальный профиль вкуса.';
  if(b.id==='as_dislike')return 'Дизлайки: импортирует выбранную папку как нежелательные примеры. Они помогают отличать подходящие фото от неподходящих.';
+ if(b.dataset.act==='autopilot')return 'Автопилот: по очереди сканирует новые фото, учится на ваших Liked/Disliked, обучает модель и считает прогноз для всей галереи. Потом откройте «Лучшие фото». Оценки и оригиналы не удаляются.';
+ if(b.dataset.act==='scan')return 'Найти новые фото и папки: быстро досканирует галерею (например, после парсера) и обновит список папок.';
  if(b.dataset.act==='import')return 'Учить на папках: импортирует настроенные папки лайков и дизлайков. Для старта используй выбранную папку Liked.';
  if(b.dataset.act==='vision')return 'Визуальный индекс: строит MobileCLIP-признаки для оценённых фото. Уже готовые векторы берутся из кэша.';
  if(b.dataset.act==='self')return 'Самообучение: осторожно улучшает модель по её уверенным прогнозам. Не заменяет твои оценки.';
@@ -2773,7 +2817,7 @@ function show(d){
    else $('info').textContent='Несколько фото подряд не открылись. Проверьте доступ Termux к хранилищу (termux-setup-storage) и нажмите «Дальше».'};
   $('pic').src='/img?t='+T+'&id='+cur.id+'&v='+Date.now();
  } else{$('pic').removeAttribute('src');$('pic').style.display='none';$('info').textContent='Фото для оценки нет.'}}
-$('focus').onchange=()=>call('/folder',{mode,name:$('focus').value});
+$('focus').onchange=()=>{if(mode==='liked')mode='teach';call('/folder',{mode,name:$('focus').value})};
 $('best_scope').onchange=()=>call('/next',{mode:'best',best_scope:$('best_scope').value});
 $('liked_search').onclick=()=>{
  const name=$('train_from').value||'Liked';
@@ -2880,6 +2924,8 @@ class Panel:
         """Фоновый процесс закончил: забираем новую модель и прогнозы."""
         if self.pending and not self.busy():
             self.pending = False
+            if self.job_act in ("scan", "import", "folder"):
+                threading.Thread(target=self._refresh_folders, daemon=True).start()
             self.done = self.app.store.get("job_done", "")
             self.model = load_model(self.app.store)
             self.scores = load_scores(self.app.store)
@@ -2992,8 +3038,7 @@ class Panel:
             taken, self.queue = HashIndex(rated_hashes(self.app.store)), []
             rated_paths = {r[0] for r in db.execute(
                 "SELECT path FROM ratings WHERE path IS NOT NULL")}
-            skipped_keys = {r[0] for r in db.execute(
-                "SELECT fkey FROM offered WHERE kind='skip'")}
+            skipped_keys = blocked_keys(self.app.store)
             ranked = sorted(items, key=lambda i: i["score"], reverse=True)
             # Режим «Лучшие» показывает только верх рейтинга; «спорные»
             # оставляет прежний порядок уверенных/неуверенных прогнозов.
@@ -3003,9 +3048,10 @@ class Panel:
                           and technical_quality(unpack(i["blob"]), i["w"], i["h"])[0]
                           >= MIN_BEST_QUALITY]
             for item in ranked:
+                if item["key"] in skipped_keys:
+                    continue
                 if self.mode == "best" and (item["path"] in self.seen_best
-                                            or item["path"] in rated_paths
-                                            or item["key"] in skipped_keys):
+                                            or item["path"] in rated_paths):
                     continue
                 if not taken.near(item["dhash"]) and Path(item["path"]).is_file():
                     self.queue.append(item)
@@ -3040,6 +3086,11 @@ class Panel:
                 self.queue = []
         if not self.queue:
             self.refill()
+            if (not self.queue and mode in ("teach", "fix", "best")
+                    and forget_shown(self.app.store)):
+                self.refill()
+                if self.queue:
+                    msg = msg or "Все подходящие фото уже были показаны — начинаю новый круг."
         while self.queue and not Path(self.queue[0]["path"]).is_file():
             self.queue.pop(0)                 # файл пропал: показываем следующий
             if mode in BROWSE_MODES:
@@ -3067,7 +3118,12 @@ class Panel:
         if self.queue:
             top = self.queue[0]
             self.counter += 1
-            self.items = {self.counter: top}
+            # Несколько последних id: запоздавший запрос картинки не получит 404.
+            self.items[self.counter] = top
+            for stale in [k for k in self.items if k <= self.counter - 16]:
+                del self.items[stale]
+            if mode not in BROWSE_MODES and mode != "liked":
+                remember_shown(self.app.store, top)
             item = {"id": self.counter, "text": self.describe(top, mode)}
         if mode == "liked" and not item:
             total = int(self.app.store.get("liked_search_total", 0) or 0)
@@ -3220,18 +3276,24 @@ class Panel:
                                 # Папки меток и служебные «_…» видны в списке обучения
                                 # (их можно назначить как лайки/дизлайки), но не становятся
                                 # кандидатами для оценки и не входят в счётчики родителей.
-                                pending = [Path(entry.path)]
+                                pending = [(Path(entry.path), relative)]
+                                base_depth = len(relative.split("/"))
                                 while pending:
-                                    current = pending.pop()
+                                    current, current_rel = pending.pop()
                                     try:
                                         with os.scandir(current) as children:
                                             for child in children:
                                                 if child.name.startswith(".") or child.name.startswith("_"):
                                                     continue
                                                 if child.is_dir(follow_symlinks=False):
-                                                    pending.append(Path(child.path))
+                                                    child_rel = current_rel + "/" + child.name
+                                                    counts.setdefault(child_rel, 0)
+                                                    pending.append((Path(child.path), child_rel))
                                                 elif os.path.splitext(child.name)[1].lower() in EXTENSIONS:
-                                                    counts[relative] += 1
+                                                    parts = current_rel.split("/")
+                                                    for depth in range(base_depth, len(parts) + 1):
+                                                        key = "/".join(parts[:depth])
+                                                        counts[key] = counts.get(key, 0) + 1
                                     except OSError:
                                         continue
                             else:
@@ -3258,6 +3320,10 @@ class Panel:
 
     def folder(self, data):
         name = data.get("name", "")
+        # «Поиск по лайкам» работает по своему профилю и игнорирует папку:
+        # выбор папки возвращает в обычный режим, а не оставляет «Liked».
+        if data["mode"] == "liked":
+            data = dict(data, mode="teach")
         if name and not self.valid_folder(name):
             return self.reply(data["mode"], "Такой папки нет.")
         if name and is_special_folder(name):
@@ -3403,6 +3469,12 @@ class Panel:
             except (TypeError, ValueError):
                 number = 50
             extra = ("--scope", scope, "--count", str(number))
+        if data["act"] == "autopilot":
+            # Один клик: новые фото → учёба на лайках/дизлайках → обучение и прогнозы.
+            first = self.start("scan")
+            self.waiting.extend([("import", ()), ("train", ())])
+            return self.reply(data["mode"], first or
+                              "Автопилот запущен: скан → учёба на папках → обучение → прогнозы.")
         if data["act"] == "folder":       # учиться на выбранной папке
             if data.get("name") not in self.folders():
                 return self.reply(data["mode"], "Сначала выберите папку.")

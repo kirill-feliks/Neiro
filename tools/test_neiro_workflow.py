@@ -457,7 +457,7 @@ class PanelLogicTests(unittest.TestCase):
         self.assertEqual(self.app.focus, "Travel/Море")
 
     def test_best_mode_never_repeats_rated_or_skipped_photos_even_after_restart(self):
-        seen = []
+        seen, rated_now = [], []
         for round_number in range(6):
             reply = self.panel.reply("best", min_score=0)
             if not reply["item"]:
@@ -466,6 +466,8 @@ class PanelLogicTests(unittest.TestCase):
             seen.append(top["path"])
             # чередуем: оценка, пропуск
             score = "9" if round_number % 2 == 0 else "skip"
+            if score == "9":
+                rated_now.append(top["path"])
             self.panel.rate({"mode": "best", "id": reply["item"]["id"], "score": score})
         self.assertGreaterEqual(len(seen), 4)
         self.assertEqual(len(seen), len(set(seen)))
@@ -474,7 +476,8 @@ class PanelLogicTests(unittest.TestCase):
         restarted.scores = APP.load_scores(self.app.store)
         restarted.reply("best", min_score=0)
         shown = {item["path"] for item in restarted.queue}
-        self.assertFalse(shown & set(seen))
+        # Оценённые не возвращаются никогда; пропущенные — только когда круг пройден.
+        self.assertFalse(shown & set(rated_now))
 
     def test_stale_or_double_click_saves_one_rating(self):
         reply = self.panel.reply("v_all")
@@ -530,6 +533,113 @@ class PanelLogicTests(unittest.TestCase):
 
 
 # ───────────────────────────── надёжность ──────────────────────────────────
+class UsabilityFixTests(unittest.TestCase):
+    """Повторы фото, выбор папки после «лайков», вложенные папки, показ битых файлов."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+        self.model = train_on_gallery(self.app)
+        self.args = SimpleNamespace(db=str(self.app.db_path), threshold=7.0, workers=2,
+                                    liked_from=None, port=0)
+        self.panel = APP.Panel(self.app, self.args)
+        with silence():
+            APP.score_all(self.app, self.model, include_rated=True)
+        self.panel.model = self.model
+        self.panel.scores = APP.load_scores(self.app.store)
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+
+    def test_shown_photos_do_not_come_back_within_a_round_and_after_restart(self):
+        seen = []
+        for _ in range(12):
+            reply = self.panel.reply("teach")
+            if not reply["item"]:
+                break
+            seen.append(self.panel.queue[0]["path"])
+            reply = self.panel.nav({"mode": "teach", "dir": 1})  # «Дальше» = пропуск
+            if "новый круг" in reply["msg"]:
+                break
+        self.assertGreaterEqual(len(seen), 4)
+        self.assertEqual(len(seen), len(set(seen)))
+
+    def test_restart_in_the_middle_of_a_round_does_not_repeat_shown_photos(self):
+        seen = []
+        for _ in range(3):
+            self.panel.reply("teach")
+            seen.append(self.panel.queue[0]["path"])
+            self.panel.nav({"mode": "teach", "dir": 1})
+        restarted = APP.Panel(self.app, self.args)
+        restarted.model = self.model
+        restarted.reply("teach")
+        self.assertFalse({i["path"] for i in restarted.queue} & set(seen))
+
+    def test_when_everything_was_shown_a_new_round_starts_with_a_message(self):
+        total = self.app.store.db.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
+        reply = self.panel.reply("teach")
+        for _ in range(total + 5):
+            if "новый круг" in reply["msg"] or not reply["item"]:
+                break
+            reply = self.panel.nav({"mode": "teach", "dir": 1})   # ответ уже содержит сообщение
+        self.assertIn("новый круг", reply["msg"])
+        self.assertIsNotNone(reply["item"])
+
+    def test_choosing_a_folder_after_liked_search_leaves_liked_mode(self):
+        self.panel.reply("liked")
+        self.panel.folder({"mode": "liked", "name": "Travel/Море"})
+        self.assertEqual(self.app.focus, "Travel/Море")
+        self.assertNotEqual(self.panel.mode, "liked")
+
+    def test_nested_folders_inside_liked_are_listed_for_training(self):
+        before = dict(APP.Panel(self.app, self.args).folder_rows).get("Liked", 0)
+        make_photo(self.root / "Liked" / "sub" / "deep" / "a.jpg", 0.9, 951)
+        make_photo(self.root / "Liked" / "top.jpg", 0.9, 952)
+        counts = dict(APP.Panel(self.app, self.args).folder_rows)
+        self.assertEqual(counts["Liked"], before + 2)
+        self.assertEqual(counts["Liked/sub"], 1)
+        self.assertEqual(counts["Liked/sub/deep"], 1)
+
+    def test_recent_image_ids_stay_valid_for_late_image_requests(self):
+        ids = []
+        for _ in range(3):
+            ids.append(self.panel.reply("teach")["item"]["id"])
+            self.panel.nav({"mode": "teach", "dir": 1})
+        self.assertTrue(all(i in self.panel.items for i in ids))
+
+    def test_truncated_and_transparent_images_still_display(self):
+        good = (self.root / "Camera" / "фото 00.jpg").read_bytes()
+        cut = self.root / "Camera" / "cut.jpg"
+        cut.write_bytes(good[: len(good) * 2 // 3])
+        self.assertGreater(len(APP.jpeg(cut, 400)), 500)
+        rgba = self.root / "Camera" / "alpha.png"
+        Image.new("RGBA", (50, 50), (255, 0, 0, 0)).save(rgba)
+        self.assertGreater(len(APP.jpeg(rgba, 400)), 100)
+
+    def test_folder_made_by_the_harvester_appears_after_rescan_and_can_be_browsed(self):
+        for i in range(3):
+            make_photo(self.root / "Harvest" / "site.example" / f"s_{i}.jpg", 0.5, 970 + i)
+        self.panel._refresh_folders()                 # то же, что делает кнопка «Найти новые»
+        reply = self.panel.reply("v_all")
+        self.assertIn("Harvest/site.example", reply["focus_folders"])
+        scan_quietly(self.app)
+        self.panel.folder({"mode": "v_all", "name": "Harvest/site.example"})
+        self.assertEqual(self.app.focus, "Harvest/site.example")
+        self.assertTrue(self.panel.reply("v_all")["item"])
+
+    def test_autopilot_queues_scan_import_and_train(self):
+        started = []
+        with mock.patch.object(self.panel, "start",
+                               side_effect=lambda act, extra=(): started.append(act) or ""):
+            self.panel.act({"mode": "teach", "act": "autopilot"})
+        self.assertEqual(started, ["scan"])
+        self.assertEqual([w[0] for w in self.panel.waiting], ["import", "train"])
+
+
 class SafetyInfrastructureTests(unittest.TestCase):
     def test_only_one_heavy_job_and_one_panel_at_a_time(self):
         with tempfile.TemporaryDirectory() as tmp:

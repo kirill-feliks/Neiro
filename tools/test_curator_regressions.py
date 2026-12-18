@@ -245,8 +245,8 @@ class CoreRegressionTests(unittest.TestCase):
             app = SimpleNamespace(store=store, source=source, focus="")
             panel = APP.Panel(app, SimpleNamespace())
             self.assertEqual(panel.folder_rows, [
-                ("Disliked", 1), ("liked", 1), ("Liked", 2), ("Unpleasure", 1)])
-            self.assertEqual(panel.folders(), ["Disliked", "liked", "Liked", "Unpleasure"])
+                ("Disliked", 1), ("liked", 1), ("Liked", 2), ("Liked/nested", 1), ("Unpleasure", 1)])
+            self.assertEqual(panel.folders(), ["Disliked", "liked", "Liked", "Liked/nested", "Unpleasure"])
             store.db.close()
 
 
