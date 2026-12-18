@@ -78,7 +78,7 @@ COACH_TEACH, COACH_BEST = 100, 30   # шаги цикла «Тренера»: о
 RETRAIN_EVERY = 40             # Android: реже запускаем тяжёлое обучение
 RELAX_STEP, RELAX_FLOOR = 0.25, 5.5
 BEST_DIR_NAME = "NEIRO_Best"     # сюда КОПИРУЮТСЯ лучшие фото; оригиналы не трогаются
-SCORE_VERSION = 2              # версия смысла кэша прогнозов (2: вкус без штрафа за качество)
+SCORE_VERSION = 3              # версия смысла кэша прогнозов (2: вкус без штрафа за качество)
 MIN_BEST_QUALITY = 4.0         # ниже — технический брак, в «Лучшие» не попадает
 BROWSE_MODES = ("v_all", "v_liked", "v_disliked")   # режимы просмотра с кнопками «Назад/Дальше»
 IMPORT_BATCH = 300             # сколько фото из выбранной папки добавлять за один раз
@@ -1374,10 +1374,13 @@ def candidates(app):
     prefix = str(app.source / app.focus).rstrip("/") + "/"
     best_prefix = (str(app.best_dir).rstrip("/") + "/"
                    if getattr(app, "best_dir", None) else None)
+    service = tuple(excluded_prefixes(app))        # NEIRO_Best, review, Liked/Disliked: копии
     for path, size, mtime, blob, hsh, w, h in db.execute(
             "SELECT path,size,mtime,feats,dhash,w,h FROM photos "
             "WHERE feats IS NOT NULL AND ver=?", (FEATURE_VERSION,)):
         if best_prefix and path.startswith(best_prefix):
+            continue
+        if service and path.startswith(service):
             continue
         key = file_key(size, mtime, path)
         legacy_key = legacy_file_key(size, mtime)
@@ -1442,6 +1445,7 @@ def apply_model(model, item):
     feats = unpack(item["blob"])
     score, item["doubt"] = model.predict(feats)
     item["score"] = clamp(score)
+    item["_scored"] = True
 
 
 def disliked_hashes(store):
@@ -1499,6 +1503,7 @@ def all_photo_items(app):
     disliked_paths = {r[0] for r in app.store.db.execute(
         "SELECT path FROM ratings WHERE score<=?", (STRONG_MINUS,))}
     blocked_hashes = HashIndex(disliked_hashes(app.store))
+    service = tuple(excluded_prefixes(app))
     rows = app.store.db.execute(
         "SELECT path,size,mtime,feats,dhash,w,h FROM photos "
         "WHERE feats IS NOT NULL AND ver=?", (FEATURE_VERSION,))
@@ -1508,6 +1513,8 @@ def all_photo_items(app):
         if not path.startswith(prefix) or path in disliked_paths:
             continue
         if best_prefix and path.startswith(best_prefix):
+            continue
+        if service and path.startswith(service):
             continue
         dh = int(hsh, 16)
         # Не показываем повторно даже слегка изменённые копии дизлайкнутого фото.
@@ -1577,17 +1584,19 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
             except (ImportError, RuntimeError) as exc:
                 print(yellow(f"Визуальный поиск недоступен: {str(exc)[:120]}"))
     for n, item in enumerate(items, 1):
-        item["score"], item["doubt"] = 5.0, random.random()
         from_cache = item["path"] in known
         if from_cache:
             # В кэше уже лежит итоговый score (включая visual ranker):
             # повторное смешивание на каждом открытии панели искажало рейтинг.
             item["score"], item["doubt"] = known[item["path"]]
         elif model and not cached_only:
-            # Already scored above when building the visual shortlist.
-            if "score" not in item:
+            # Раньше здесь перед проверкой всем ставилось 5.0, из-за чего модель
+            # не применялась вообще и в кэш попадали одни «5.0».
+            if not item.get("_scored"):
                 apply_model(model, item)
             fresh += 1
+        else:
+            item["score"], item["doubt"] = 5.0, random.random()
         if not from_cache:
             affinity = vision_affinity(vision_rows.get(item["path"]), profile) if profile else None
             if affinity is not None:

@@ -983,6 +983,62 @@ class AutoRetrainTests(unittest.TestCase):
             app.store.db.close()
 
 
+class RealPredictionsTests(unittest.TestCase):
+    """score_all обязан применять модель: раньше все прогнозы были ровно 5.0."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+        self.model = APP.load_model(self.app.store) or train_on_gallery(self.app, 24)
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+
+    def warm(self, item):
+        return APP.unpack(item["blob"])[APP.NAMES.index("теплота")]
+
+    def test_predictions_are_not_constant_and_follow_the_ratings(self):
+        with silence():
+            items = APP.score_all(self.app, self.model)
+        scores = {round(i["score"], 2) for i in items}
+        self.assertGreater(len(scores), 2, f"прогнозы одинаковы: {scores}")
+        ranked = sorted(items, key=lambda i: -i["score"])
+        top, bottom = ranked[:2], ranked[-2:]
+        # обучали: тёплые кадры = 9, холодные = 1
+        self.assertGreater(sum(map(self.warm, top)), sum(map(self.warm, bottom)))
+
+    def test_cache_does_not_store_constant_scores(self):
+        with silence():
+            APP.score_all(self.app, self.model)
+        cached = {v[0] for v in (self.app.store.get("scores") or {}).get("s", {}).values()}
+        self.assertGreater(len(cached), 2)
+
+    def test_old_constant_cache_is_not_trusted(self):
+        self.assertGreaterEqual(APP.SCORE_VERSION, 3)
+        self.app.store.put("scores", {"stamp": self.model.d.get("stamp"), "sv": 2,
+                                      "vision_stamp": 0, "s": {"x": (5.0, 1.0)}})
+        self.assertEqual(APP.load_scores(self.app.store), {})
+
+    def test_copies_in_review_and_label_folders_are_not_candidates(self):
+        review = self.app.review
+        review.mkdir(parents=True, exist_ok=True)
+        copy = make_photo(review / "2026-12-17" / "copy.jpg", 0.5, 4242)
+        with silence():
+            APP.scan(self.app)
+        db = self.app.store.db
+        row = list(db.execute("SELECT * FROM photos WHERE feats IS NOT NULL LIMIT 1").fetchone())
+        row[0] = str(copy)                          # как будто старый скан успел её проиндексировать
+        db.execute("INSERT OR REPLACE INTO photos VALUES(" + ",".join("?" * len(row)) + ")", row)
+        db.commit()
+        paths = {i["path"] for i in APP.candidates(self.app)}
+        self.assertNotIn(str(copy), paths)
+        self.assertNotIn(str(copy), {i["path"] for i in APP.all_photo_items(self.app)})
+
+
 class NoRepeatTests(unittest.TestCase):
     """Фото не возвращаются само по себе; вернуть показанные можно только кнопкой."""
 
