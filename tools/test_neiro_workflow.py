@@ -666,6 +666,58 @@ class UsabilityFixTests(unittest.TestCase):
         self.assertEqual([w[0] for w in self.panel.waiting], ["import", "train"])
 
 
+class MissingFilesTests(unittest.TestCase):
+    """«Не все файлы видно»: форматы, битые файлы, служебные папки объясняются."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        make_photo(self.root / "Formats" / "a.jfif", 0.2, 901, ".jfif") if False else None
+        for name, fmt in (("a.jfif", "JPEG"), ("b.tif", "TIFF"), ("c.tiff", "TIFF"), ("d.jpe", "JPEG")):
+            folder = self.root / "Formats"
+            folder.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (120, 90), (200, 80, 40)).save(folder / name, fmt)
+        (self.root / "Formats" / "broken.jpg").write_bytes(b"not a jpeg at all")
+        service = self.root / "_CURATED_BEST"
+        service.mkdir()
+        Image.new("RGB", (100, 80), (10, 120, 10)).save(service / "x.jpg")
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+        self.args = SimpleNamespace(db=str(self.app.db_path), threshold=7.0, workers=2,
+                                    liked_from=None, port=0)
+        self.panel = APP.Panel(self.app, self.args)
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+
+    def test_more_photo_formats_are_indexed(self):
+        names = {Path(r[0]).name for r in self.app.store.db.execute(
+            "SELECT path FROM photos WHERE feats IS NOT NULL")}
+        self.assertTrue({"a.jfif", "b.tif", "c.tiff", "d.jpe"} <= names, names)
+
+    def test_broken_files_are_counted_listed_and_shown(self):
+        self.panel.folder({"mode": "v_all", "name": "Formats"})
+        source = self.panel.reply("v_all")["source"]
+        self.assertEqual(source["broken"], 1)
+        self.assertEqual(source["count"], 4)
+        listing = (self.app.db_path.parent / "broken_files.txt").read_text(encoding="utf-8")
+        self.assertIn("broken.jpg", listing)
+
+    def test_service_folders_are_reported_not_silently_hidden(self):
+        source = self.panel.reply("v_all")["source"]
+        self.assertEqual(source["service"].get("_CURATED_BEST"), 1)
+
+    def test_fold_assignment_does_not_depend_on_rating_order(self):
+        hashes = [(i * 0x9E3779B97F4A7C15) & (2 ** 64 - 1) for i in range(1, 60)]
+        samples = [([0.0], 5.0, 1.0, h) for h in hashes]
+        a = dict(zip(hashes, APP.make_folds(samples, 5)))
+        b = dict(zip(hashes[::-1], APP.make_folds(samples[::-1], 5)))
+        same = sum(a[h] == b[h] for h in hashes)
+        self.assertGreater(same, len(hashes) * 0.9)     # дубли-серии могут чуть сдвинуть
+
+
 class NoRepeatTests(unittest.TestCase):
     """Фото не возвращаются само по себе; вернуть показанные можно только кнопкой."""
 

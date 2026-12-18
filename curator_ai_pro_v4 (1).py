@@ -35,6 +35,7 @@ import re
 import shutil
 import signal
 import sqlite3
+import zlib
 import subprocess
 import sys
 import threading
@@ -60,7 +61,12 @@ except ImportError:
 
 # ───────────────────────────── 1. Настройки ─────────────────────────────
 FEATURE_VERSION = 1            # увеличьте, если меняете признаки
-EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+EXTENSIONS = {".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+try:                                    # форматы, которые Pillow на этом телефоне умеет открывать
+    Image.init()
+    EXTENSIONS |= {e for e in (".avif", ".heic", ".heif") if e in Image.registered_extensions()}
+except Exception:                       # без них просто остаёмся на базовом списке
+    pass
 STRONG_PLUS, STRONG_MINUS = 7.5, 3.5
 LIKE_LINE = 5.5                # граница «нравится» для метрики точности
 DUP_DISTANCE = 6               # сколько бит dhash могут отличаться у дубля
@@ -470,6 +476,12 @@ def scan(app):
     prefix = str(source).rstrip("/") + "/"
     missing = sum(1 for p in known if p.startswith(prefix) and p not in seen)
     spent = time.time() - started
+    try:
+        bad = [r[0] for r in db.execute("SELECT path FROM photos WHERE feats IS NULL ORDER BY path")]
+        listing = Path(app.db_path).parent / "broken_files.txt"
+        listing.write_text("\n".join(bad) + ("\n" if bad else ""), encoding="utf-8")
+    except (OSError, sqlite3.Error):
+        pass
     box("Скан завершён", [
         f"Найдено фото:   {len(seen)}",
         f"Из кэша:        {green(cached)}  перемещённых: {moved}",
@@ -672,7 +684,9 @@ def make_folds(samples, k):
                 folds.append(fold)
                 break
         else:
-            fold = len(leaders) % k
+            # Фолд зависит от содержимого фото, а не от порядка оценок: новые оценки
+            # не перетасовывают старые, поэтому метрики разных обучений сопоставимы.
+            fold = zlib.crc32(str(hsh).encode()) % k
             leaders.append((hsh, fold))
             folds.append(fold)
     return folds
@@ -824,7 +838,7 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
     store.put("train_history",
               (store.get("train_history", []) +
                [{"ts": int(time.time()), "n": len(y), "acc": round(accuracy, 3),
-                 "pairs": round(pairs, 3)}])[-60:])
+                 "pairs": round(pairs, 3), "quick": bool(quick)}])[-60:])
     if not quick:
         store.put("pairwise_history",
                   (store.get("pairwise_history", []) + [round(pairs * 100)])[-30:])
@@ -2807,21 +2821,23 @@ let badInRow=0,d_focus_last;
 function drawProgress(t){
  const ns='http://www.w3.org/2000/svg';
  const mk=(tag,at)=>{const e=document.createElementNS(ns,tag);for(const k in at)e.setAttribute(k,at[k]);return e};
- const last=t.history&&t.history.length?t.history[t.history.length-1]:null;
+ const full=(t.history||[]).filter(p=>!p.quick);
+ const last=full.length?full[full.length-1]:(t.history&&t.history.length?t.history[t.history.length-1]:null);
  const today=(t.daily||[]).length?t.daily[t.daily.length-1][1]:0;
  $('kpi').innerHTML='';
  for(const [k,v] of [['Оценок',t.total],['За последний день',today],['👍',t.pos],['👎',t.neg],
-   ['Ранжирование',last?Math.round(last.pairs*100)+'%':'—']]){
+   ['Ранжирование (полное обучение)',last?Math.round(last.pairs*100)+'%':'—']]){
   const e=document.createElement('span');e.className='kpi';e.innerHTML=k+': <b>'+v+'</b>';$('kpi').appendChild(e)}
  const a=$('ch_acc');a.textContent='';
- a.appendChild(mk('text',{x:2,y:11,fill:'#93a0bb','font-size':10})).textContent='Качество ранжирования по обучениям, % (пунктир = 70%)';
- const h=t.history||[];
+ a.appendChild(mk('text',{x:2,y:11,fill:'#93a0bb','font-size':10})).textContent='Ранжирование, % — только полные обучения (пунктир = 70%)';
+ const h=full,all=t.history||[];
  const y=v=>80-(Math.min(Math.max(v,40),100)-40)/60*62;
  a.appendChild(mk('line',{x1:0,x2:300,y1:y(70),y2:y(70),stroke:'#5b8cff','stroke-dasharray':'4 3','stroke-width':1}));
  if(h.length>=2){const step=290/(h.length-1);
   a.appendChild(mk('polyline',{fill:'none',stroke:'#14c38e','stroke-width':2,
-   points:h.map((p,i)=>(5+i*step)+','+y(p.pairs*100)).join(' ')}))}
- else a.appendChild(mk('text',{x:60,y:50,fill:'#93a0bb','font-size':11})).textContent='График появится после 2 обучений';
+   points:h.map((p,i)=>(5+i*step)+','+y(p.pairs*100)).join(' ')}));
+  h.forEach((p,i)=>a.appendChild(mk('circle',{cx:5+i*step,cy:y(p.pairs*100),r:2.5,fill:'#14c38e'})))}
+ else a.appendChild(mk('text',{x:60,y:50,fill:'#93a0bb','font-size':11})).textContent='График появится после 2 полных обучений («🧠 Обучить» в ⚙)';
  const dd=$('ch_day');dd.textContent='';
  dd.appendChild(mk('text',{x:2,y:10,fill:'#93a0bb','font-size':10})).textContent='Оценок по дням';
  const days=t.daily||[],mx=Math.max(1,...days.map(x=>x[1])),w=290/Math.max(days.length,1);
@@ -2830,7 +2846,11 @@ function drawProgress(t){
   dd.appendChild(mk('text',{x:5+i*w+1,y:69,fill:'#93a0bb','font-size':7})).textContent=x[0]})}
 
 function show(d){
- if(d.source)$('source_label').textContent='📍 '+d.source.label+' — найдено фото: '+d.source.count+(d.reviewed?' · просмотрено: '+d.reviewed:'');
+ if(d.source){let x='📍 '+d.source.label+' — найдено фото: '+d.source.count+(d.reviewed?' · просмотрено: '+d.reviewed:'');
+  if(d.source.broken)x+='\\n⚠ не открылось (битые/слишком большие): '+d.source.broken+' — список в ~/.curator/broken_files.txt';
+  const sv=Object.entries(d.source.service||{});
+  if(sv.length)x+='\\nℹ служебные папки не показываются: '+sv.map(([k,v])=>k+' ('+v+')').join(', ');
+  $('source_label').textContent=x;$('source_label').style.whiteSpace='pre-line'}
  if(d.best_scope)$('best_scope').value=d.best_scope;
  if(typeof d.best_auto==='boolean'){$('best_auto').checked=d.best_auto}
  if(d.focus!==undefined)d_focus_last=d.focus;
@@ -3241,13 +3261,22 @@ class Panel:
                 "state": self.state_label(), "best_scope": self.best_scope,
                 "best_auto": self.best_auto,
                 "source": {"label": self.app.focus or "Вся галерея",
-                           "count": browse_total(self.app, "v_all")},
+                           "count": browse_total(self.app, "v_all"),
+                           "broken": self.broken_count(),
+                           "service": dict(getattr(self, "service_files", {}) or {})},
                 "reviewed": self.reviewed,
                 "folders": self.folders(), "focus_folders": self.focus_folders(),
                 "folder_counts": {name: count for name, count in self.folder_rows},
                 "liked_folder_name": self.app.public_liked.name,
                 "liked_folder_path": str(self.app.public_liked),
                 "focus": self.app.focus, "min_score": self.min_score}
+
+    def broken_count(self):
+        """Файлы выбранной папки, которые Pillow не смог открыть (в списки не попадают)."""
+        lo, hi = path_bounds(str(self.app.source / self.app.focus).rstrip("/") + "/")
+        return self.app.store.db.execute(
+            "SELECT COUNT(*) FROM photos WHERE feats IS NULL AND path>=? AND path<?",
+            (lo, hi)).fetchone()[0]
 
     def describe(self, top, mode):
         """Подпись под фото: вкус и техническое качество показываются раздельно."""
@@ -3354,6 +3383,7 @@ class Panel:
         excluded = {"review", BEST_DIR_NAME.casefold()}
         label_folders = {"liked", "disliked", "unpleasure"}
         counts = {}
+        service = {}                      # служебные «_…» папки: фото в них не показываются
         stack = [(root, "")]
         while stack:
             parent, relative_parent = stack.pop()
@@ -3385,6 +3415,8 @@ class Panel:
                                                     counts.setdefault(child_rel, 0)
                                                     pending.append((Path(child.path), child_rel))
                                                 elif os.path.splitext(child.name)[1].lower() in EXTENSIONS:
+                                                    if entry.name.startswith("_"):
+                                                        service[entry.name] = service.get(entry.name, 0) + 1
                                                     parts = current_rel.split("/")
                                                     for depth in range(base_depth, len(parts) + 1):
                                                         key = "/".join(parts[:depth])
@@ -3401,6 +3433,7 @@ class Panel:
                                     counts[ancestor] = counts.get(ancestor, 0) + 1
             except OSError:
                 continue
+        self.service_files = service
         return sorted(counts.items(),
                        key=lambda row: (row[0].casefold(),
                                         row[0] != row[0].lower(), row[0]))
