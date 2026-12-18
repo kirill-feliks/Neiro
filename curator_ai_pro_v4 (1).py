@@ -3252,6 +3252,8 @@ class Panel:
         задания проверяем накопленное. Задания идут строго по одному."""
         if self.busy() or self.pending or self.waiting or not self.model:
             return False                      # первую модель создаёт auto_stage/«Обучить»
+        if self.mode in ("best", "fix"):
+            return False                      # в «Лучших» обучение стоит; продолжится в режиме «Оценивать»
         store = self.app.store
         total = store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
         since_stamp = store.db.execute("SELECT COUNT(*) FROM ratings WHERE ts>?",
@@ -3514,6 +3516,8 @@ class Panel:
         if mode != self.mode:
             self.mode, self.queue, self.fresh = mode, [], False
             self.browse_pos = 0
+            if mode == "teach":
+                self.autotrain()              # накопленные в «Лучших» оценки учтутся сейчас
         elif self.fresh:
             self.fresh = False
             if mode not in BROWSE_MODES:      # позиция в просмотре не сбрасывается

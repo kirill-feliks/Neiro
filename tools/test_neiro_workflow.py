@@ -1012,6 +1012,17 @@ class AutoTrainSchedulerTests(unittest.TestCase):
         self.app.store.put("autotrain_n", total)           # но попытка уже была
         self.assertFalse(self.panel.autotrain())
 
+    def test_training_waits_in_best_mode_and_resumes_in_teach(self):
+        total = self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        self.bump(APP.retrain_gap(total))
+        for mode in ("best", "fix"):
+            self.panel.mode = mode
+            self.assertFalse(self.panel.autotrain())
+        self.assertEqual(self.started, [])
+        self.panel.mode = "teach"
+        self.assertTrue(self.panel.autotrain())
+        self.assertEqual(self.started, ["train-quick"])
+
     def test_no_model_means_no_autotrain(self):
         self.panel.model = None
         self.assertFalse(self.panel.autotrain())
