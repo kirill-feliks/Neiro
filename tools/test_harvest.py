@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import http.server
+import json
 import importlib.util
 import io
 import random
@@ -337,6 +338,18 @@ class TagModeTests(unittest.TestCase):
         stats, _m, files = self.run_tags(max_photos=5)
         self.assertEqual(len(files), 5)
 
+    def test_exact_tag_does_not_wander_to_other_tags(self):
+        self.hits.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "Harvest" / "site"
+            H.harvest(self.base + "/tag/a", out, max_photos=200, delay=0, min_side=300,
+                      min_bytes=1000, allow_local=True, log=lambda *_: None, tags=True,
+                      per_tag=0, max_tags=0, max_pages=100, exact_tag=True)
+            manifest = (out / H.MANIFEST).read_text(encoding="utf-8")
+        self.assertIn("a1_1.jpg", manifest)
+        self.assertNotIn("/tag/b", self.hits)
+        self.assertNotIn("b1_1.jpg", manifest)
+
     def test_tag_index_is_detected_from_the_link(self):
         self.assertTrue(H.looks_like_tag_index("https://www.example.com/tag/"))
         self.assertTrue(H.looks_like_tag_index("https://example.com/categories/x"))
@@ -385,6 +398,77 @@ def build_viewer_site():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, hits
+
+
+def build_taglist_site():
+    def page(body):
+        return ("text/html", f"<html><body>{body}</body></html>".encode())
+
+    files = {
+        "/robots.txt": ("text/plain", b"User-agent: *\nAllow: /\n"),
+        "/tag/": page('<a href="/tag/blonde">Blonde (1 234)</a><a href="/tag/red">Red (56)</a>'
+                      '<a href="/tag/misc">Misc</a><a href="/tag/?page=2">2</a>'
+                      '<a href="/other/x">Other section (7)</a><a href="/gallery/g1">gallery</a>'),
+        "/tag/?page=2": page('<a href="/tag/zeta">Zeta (9k)</a><a href="/tag/red">Red (56)</a>'),
+    }
+    hits = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            hits.append(self.path)
+            item = files.get(self.path)
+            if not item:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", item[0])
+            self.send_header("Content-Length", str(len(item[1])))
+            self.end_headers()
+            self.wfile.write(item[1])
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, hits
+
+
+class TagListTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server, cls.hits = build_taglist_site()
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_lists_only_tags_of_this_section_with_counts_sorted_by_popularity(self):
+        tags = H.list_tags(self.base + "/tag/", delay=0, allow_local=True, log=lambda *_: None)
+        names = [(t["name"], t["count"]) for t in tags]
+        self.assertEqual(names, [("Zeta", 9000), ("Blonde", 1234), ("Red", 56), ("Misc", None)])
+        urls = " ".join(t["url"] for t in tags)
+        self.assertNotIn("/other/", urls)                      # чужой раздел не попадает
+        self.assertNotIn("/gallery/", urls)
+        self.assertNotIn("page=2", urls)                       # страницы списка не считаются тегами
+
+    def test_label_parsing(self):
+        self.assertEqual(H.split_tag_label("Blonde (1 234)", "http://x/tag/blonde"), ("Blonde", 1234))
+        self.assertEqual(H.split_tag_label("Red 56", "http://x/tag/red"), ("Red", 56))
+        self.assertEqual(H.split_tag_label("Zeta (9k)", "http://x/tag/zeta"), ("Zeta", 9000))
+        self.assertEqual(H.split_tag_label("2023", "http://x/tag/2023"), ("2023", None))
+        self.assertEqual(H.split_tag_label("", "http://x/tag/long-hair"), ("long hair", None))
+
+    def test_cli_writes_json_for_the_panel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "tags.json"
+            code = H.main([self.base + "/tag/", "--list-tags", "--out-json", str(target),
+                           "--delay", "0", "--allow-local"])
+            data = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(data["tags"]), 4)
 
 
 class ViewerPageTests(unittest.TestCase):

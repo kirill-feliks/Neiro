@@ -78,6 +78,8 @@ class PageParser(HTMLParser):
         self._base: str | None = None
         self.junk: set[str] = set()                  # url, помеченные как логотип/иконка/реклама
         self.thumb_links: list[str] = []             # ссылки, внутри которых картинка: «клик по фото → страница галереи»
+        self.link_items: list[tuple[str, str]] = []  # (href, текст ссылки): названия тегов
+        self._anchor_text: list[str] = []
 
     @staticmethod
     def _best_from_srcset(value: str) -> str | None:
@@ -101,6 +103,7 @@ class PageParser(HTMLParser):
             self._base = a["href"]
         elif tag == "a" and a.get("href"):
             self._anchor, self._anchor_has_img = a["href"], False
+            self._anchor_text = []
             self.links.append(a["href"])
         elif tag in ("img", "source"):
             self._anchor_has_img = True
@@ -124,8 +127,14 @@ class PageParser(HTMLParser):
         elif tag == "meta" and a.get("name") == "twitter:image" and a.get("content"):
             self.images.append((2, a["content"]))
 
+    def handle_data(self, data):
+        if self._anchor is not None:
+            self._anchor_text.append(data)
+
     def handle_endtag(self, tag):
         if tag == "a":
+            if self._anchor:
+                self.link_items.append((self._anchor, " ".join("".join(self._anchor_text).split())))
             if self._anchor and self._anchor_has_img and \
                     os.path.splitext(urllib.parse.urlsplit(self._anchor).path)[1].lower() in IMAGE_EXT:
                 self.images.append((4, self._anchor))      # ссылка на полный размер
@@ -401,11 +410,87 @@ class Manifest:
         return any(bin(value ^ other).count("1") <= limit for other in self.dhashes)
 
 
+# ───────────────────────────── список тегов ─────────────────────────────
+_COUNT_RE = re.compile(r"^(.*?)[\s(\[]*(\d[\d\s.,]*)\s*([kк])?[)\]]*$", re.I)
+_NEXT_WORDS = {"next", "prev", "previous", "»", "«", "›", "‹", "→", "←", "следующая", "назад", "вперёд"}
+
+
+def split_tag_label(text: str, link: str):
+    """«Blonde (1 234)» → («Blonde», 1234). Если числа нет, число None."""
+    text = " ".join((text or "").split())
+    name, count = text, None
+    match = _COUNT_RE.match(text)
+    if match and match.group(1).strip():
+        digits = re.sub(r"[\s.,]", "", match.group(2))
+        if digits.isdigit():
+            count = int(digits) * (1000 if match.group(3) else 1)
+            name = match.group(1).strip()
+    if not name:
+        slug = urllib.parse.unquote(urllib.parse.urlsplit(link).path.rstrip("/").rsplit("/", 1)[-1])
+        name = slug.replace("-", " ").replace("_", " ") or link
+    return name, count
+
+
+def list_tags(start_url: str, *, delay=1.0, max_pages=40, allow_local=False, log=print,
+              fetcher: Fetcher | None = None) -> list[dict]:
+    """Найти теги/категории в разделе (только внутри пути ссылки) и показать, не скачивая фото.
+
+    Листает страницы самого списка (page=2, /2). Популярность — это число рядом с названием,
+    если сайт его показывает; иначе остаётся порядок сайта. Возвращает [{url, name, count}].
+    """
+    fetcher = fetcher or Fetcher(delay, allow_local)
+    start = clean_url(start_url, start_url)
+    if not start:
+        raise ValueError("Нужна ссылка вида https://сайт/tag/")
+    fetcher._check_host(start)
+    start_path = urllib.parse.urlsplit(start).path.rstrip("/")
+    queue, seen, found, pages = [start], {start}, {}, 0
+    while queue and pages < max_pages:
+        url = queue.pop(0)
+        if not fetcher.allowed(url):
+            log(f"  robots.txt запрещает: {url}")
+            continue
+        try:
+            html = fetcher.page(url)
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            log(f"  страница не открылась ({exc}): {url}")
+            continue
+        pages += 1
+        parser = PageParser()
+        try:
+            parser.feed(html)
+        except Exception:
+            pass
+        base = clean_url(url, parser.base) if parser.base else url
+        for raw, text in parser.link_items:
+            link = clean_url(base or url, raw)
+            if not link or link in seen or not same_scope(link, start, True):
+                continue
+            parts = urllib.parse.urlsplit(link)
+            if os.path.splitext(parts.path)[1].lower() in IMAGE_EXT or (parts.path.rstrip("/") == start_path and not parts.query):
+                continue
+            seen.add(link)
+            paged = ("page" in parts.query.lower()
+                     or re.search(r"/(page/)?\d{1,3}/?$", parts.path) is not None
+                     or text.strip().lower() in _NEXT_WORDS)
+            if paged:
+                queue.append(link)
+                continue
+            name, count = split_tag_label(text, link)
+            found[link] = {"url": link, "name": name, "count": count, "order": len(found)}
+        log(f"Страница списка {pages}: найдено тегов {len(found)}")
+    tags = list(found.values())
+    if any(t["count"] for t in tags):
+        tags.sort(key=lambda t: (-(t["count"] or 0), t["order"]))
+    return [{"url": t["url"], "name": t["name"], "count": t["count"]} for t in tags]
+
+
 # ───────────────────────────── основной сбор ─────────────────────────────
 def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages=60,
             min_side=500, min_bytes=30_000, delay=1.0, stay_in_path=True,
             allow_local=False, log=print, fetcher: Fetcher | None = None,
-            smart=False, deep=False, best=False, tags=False, per_tag=6, max_tags=30) -> dict:
+            smart=False, deep=False, best=False, tags=False, per_tag=6, max_tags=30,
+            exact_tag=False) -> dict:
     """Скачать до max_photos картинок. Возвращает счётчики.
 
     tags=True — режим «теги → галереи»: стартовая страница это список тегов/категорий.
@@ -429,6 +514,15 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     viewer_urls: set[str] = set()             # страницы одного фото внутри галереи («клик по фото»)
     gallery_root: dict[str, str] = {}         # url галереи -> её путь (чтобы не уйти в «похожие»)
     tag_pages = 0
+    start_dir = urllib.parse.urlsplit(start).path.rstrip("/")
+
+    def own_pagination(link: str) -> bool:
+        """exact_tag: ссылка принадлежит тому же тегу (его страницы 2, 3… или ?page=2), другие теги — нет."""
+        parts = urllib.parse.urlsplit(link)
+        paged = ("page" in parts.query.lower()
+                 or re.search(r"/(page/)?\d{1,3}/?$", parts.path) is not None)
+        return paged and (parts.path.rstrip("/") == start_dir or parts.path.startswith(start_dir + "/"))
+
     if tags:
         depth = max(depth, 6)                  # границы задают max_pages / max_tags / per_tag
         deep = False                           # sitemap и «весь сайт» ломают разделение «тег/галерея»
@@ -578,6 +672,8 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                         ext = os.path.splitext(urllib.parse.urlsplit(link).path)[1].lower()
                         if ext in IMAGE_EXT or not same_scope(link, start, True):
                             continue
+                        if exact_tag and not own_pagination(link):
+                            continue                   # выбран конкретный тег: чужие теги не трогаем
                         if max_tags and len(seen_pages) >= max_tags + 1 + len(post_urls):   # 0 = все теги
                             break
                         seen_pages.add(link)
@@ -790,13 +886,14 @@ def looks_like_tag_index(url: str) -> bool:
 
 
 def run_one(url, folder, number, depth, pages, side, delay, stay, allow_local,
-            smart=True, deep=False, best=False, tags=False, per_tag=6, max_tags=30):
+            smart=True, deep=False, best=False, tags=False, per_tag=6, max_tags=30, exact_tag=False):
     try:
         return harvest(url, folder, max_photos=number, depth=max(0, min(depth, 6)),
                        max_pages=max(1, min(pages, 2000)), min_side=max(0, side),
                        delay=max(0.5, delay), stay_in_path=stay, allow_local=allow_local,
                        smart=smart, deep=deep, best=best, tags=tags,
-                       per_tag=max(0, min(per_tag, 1000)), max_tags=max(0, min(max_tags, 5000)))
+                       per_tag=max(0, min(per_tag, 1000)), max_tags=max(0, min(max_tags, 5000)),
+                       exact_tag=exact_tag)
     except ValueError as exc:
         print(f"Ошибка: {exc}")
         return {"saved": 0, "folder": str(folder), "pages": 0, "small": 0, "duplicates": 0,
@@ -834,6 +931,25 @@ def print_summary(stats):
           "→ «⭐ Лучшие фото».\n")
 
 
+def run_list_tags(links, args) -> int:
+    """--list-tags: найти теги и записать их в JSON (панель показывает галочки)."""
+    if not links:
+        print("Ошибка: нужна ссылка на раздел с тегами, например https://сайт/tag/")
+        return 1
+    try:
+        tags = list_tags(links[0], delay=max(0.5, args.delay), allow_local=args.allow_local)
+    except ValueError as exc:
+        print(f"Ошибка: {exc}")
+        return 1
+    if args.out_json:
+        Path(args.out_json).expanduser().write_text(
+            json.dumps({"source": links[0], "tags": tags}, ensure_ascii=False), encoding="utf-8")
+    for tag in tags[:50]:
+        print(f"  {tag['name']}" + (f"  ({tag['count']})" if tag["count"] else ""))
+    print(f"Найдено тегов: {len(tags)}" if tags else "Теги не найдены: страница не отдала ссылки на теги.")
+    return 0 if tags else 1
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Сборщик фото с сайта для NEIRO")
     parser.add_argument("url", nargs="*", help="одна или несколько ссылок (сайт или категория)")
@@ -861,11 +977,18 @@ def main(argv=None) -> int:
     parser.add_argument("--no-tags", action="store_true", help="не включать режим тегов автоматически")
     parser.add_argument("--per-tag", type=int, default=0, help="сколько галерей брать с каждого тега (0 = все, по умолчанию)")
     parser.add_argument("--max-tags", type=int, default=0, help="сколько тегов обойти (0 = все, по умолчанию)")
+    parser.add_argument("--exact-tags", action="store_true",
+                        help="ссылки — конкретные теги (из списка): ходить только по ним и их страницам")
+    parser.add_argument("--list-tags", action="store_true",
+                        help="только найти теги/категории по ссылке и вывести список, фото не скачивать")
+    parser.add_argument("--out-json", help="куда записать список тегов (для --list-tags)")
     parser.add_argument("--known", help="файл с отпечатками фото вашей галереи (по одному в строке): "
                                          "такие фото не скачиваются повторно")
     parser.add_argument("--allow-local", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     links = read_links(args)
+    if args.list_tags:
+        return run_list_tags(links, args)
     known = load_known(args.known)
     if known:
         print(f"Учтено фото вашей галереи (не буду скачивать копии): {known}")
@@ -876,7 +999,7 @@ def main(argv=None) -> int:
         depth, pages, whole = max(depth, 4), max(pages, 500), True
     if args.out:
         folder = Path(args.out).expanduser()
-    elif len(links) > 1:
+    elif len({urllib.parse.urlsplit(u).netloc.lower() for u in links}) > 1:
         folder = Path(args.root).expanduser() / "Harvest" / "Collection"   # одна папка на все сайты
     else:
         folder = Path(args.root).expanduser() / "Harvest" / safe_name(urllib.parse.urlsplit(links[0]).netloc)
@@ -894,7 +1017,8 @@ def main(argv=None) -> int:
         stats = run_one(url, folder, args.max, depth, max(pages, 2000) if tags else pages,
                         side, args.delay, True if tags else not whole, args.allow_local,
                         smart=not args.no_filter, deep=args.deep and not tags, best=args.best,
-                        tags=tags, per_tag=args.per_tag, max_tags=args.max_tags)
+                        tags=tags, per_tag=args.per_tag, max_tags=args.max_tags,
+                        exact_tag=args.exact_tags)
         print_summary(stats)
         total["saved"] += stats["saved"]
         total["errors"] += stats["errors"]

@@ -1263,6 +1263,45 @@ class HarvestPanelTests(unittest.TestCase):
         self.assertEqual(command[command.index("--max-tags") + 1], "0")
         self.assertEqual(command[command.index("--per-tag") + 1], "0")
 
+    def test_find_tags_runs_the_list_command_and_loads_the_result(self):
+        with mock.patch.object(APP.subprocess, "Popen") as popen:
+            fake = mock.Mock()
+            fake.poll.return_value = None
+            popen.return_value = fake
+            msg = self.panel.tags_find({"links": "https://a.example/tag/"})
+        command = popen.call_args[0][0]
+        self.assertIn("--list-tags", command)
+        self.assertIn("https://a.example/tag/", command)
+        self.assertNotIn("--best", command)                  # фото при поиске тегов не качаются
+        self.assertIn("Ищу теги", msg)
+        target = Path(command[command.index("--out-json") + 1])
+        target.write_text(json.dumps({"tags": [{"url": "https://a.example/tag/x", "name": "X", "count": 5},
+                                                {"url": "https://a.example/tag/y", "name": "Y", "count": None}]}),
+                          encoding="utf-8")
+        fake.poll.return_value = 0
+        fake.returncode = 0
+        self.panel.start = lambda *a, **k: self.fail("после поиска тегов скан не нужен")
+        state = self.panel.harvest_state()
+        self.assertIn("Найдено тегов: 2", state["text"])
+        full = self.panel.status({"tags_rev": 0})
+        self.assertEqual(full["tags"], [["X", "https://a.example/tag/x", 5], ["Y", "https://a.example/tag/y", None]])
+        again = self.panel.status({"tags_rev": full["tags_rev"]})
+        self.assertIsNone(again["tags"])                     # список не гоняем по сети, пока он тот же
+
+    def test_find_tags_needs_a_link(self):
+        self.assertIn("Вставьте ссылку", self.panel.tags_find({"links": "  "}))
+
+    def test_selected_tags_start_exact_harvest_without_deep(self):
+        with mock.patch.object(APP.subprocess, "Popen") as popen:
+            popen.return_value = mock.Mock(poll=lambda: None)
+            self.panel.harvest_start({"links": "https://a.example/tag/x https://a.example/tag/y",
+                                      "count": 300, "exact": True, "per_tag": 20})
+        command = popen.call_args[0][0]
+        self.assertIn("--exact-tags", command)
+        self.assertNotIn("--deep", command)
+        self.assertEqual(command[command.index("--per-tag") + 1], "20")
+        self.assertIn("https://a.example/tag/y", command)
+
     def test_second_start_while_running_is_refused_and_stop_works(self):
         fake = mock.Mock()
         fake.poll.return_value = None

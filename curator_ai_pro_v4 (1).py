@@ -2884,6 +2884,12 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="row"><input id="h_tags" type="number" min="0" max="5000" value="0" title="Сколько тегов обойти (0 = все)">
 <input id="h_per" type="number" min="0" max="1000" value="0" title="Сколько галерей брать с каждого тега (0 = все)"></div>
 <small>Слева: сколько тегов обойти, справа: сколько галерей с каждого тега. 0 = все (для ссылок со списком тегов, например /tag/).</small>
+<div class="row"><button id="h_find">🔎 Найти теги</button></div>
+<div id="h_tagbox" style="display:none;margin:6px 0">
+<div class="row"><button id="h_tag_all">Все</button><button id="h_tag_none">Снять</button><button id="h_tag_top">Топ-20</button></div>
+<div id="h_taglist" style="max-height:240px;overflow:auto;border:1px solid #2b3652;border-radius:10px;padding:6px;font-size:14px"></div>
+<div class="row"><button id="h_go_tags" class="yes">🌐 Собрать выбранные</button></div>
+<small id="h_tag_n"></small></div>
 <div id="h_state" style="font-size:12px;color:#ffc857;min-height:16px"></div>
 <div class="row"><button id="h_stop">⏹ Остановить сбор</button></div>
 <small>Берёт самые крупные и качественные кадры, без логотипов и дублей (и без фото, которые уже есть в вашей галерее). Потом откройте папку Harvest/… вверху и нажмите «⭐ Лучшие фото».</small></div>
@@ -3001,7 +3007,7 @@ function call(path,body){
 }
 async function poll(){
  if(!statusBusy){statusBusy=true;
-  try{const d=await api('/status',{});
+  try{const d=await api('/status',{tags_rev:tagsRev});if(d.tags){renderTags(d.tags)}if(typeof d.tags_rev==='number')tagsRev=d.tags_rev;
    $('h_state').textContent=d.harvest&&d.harvest.text?(d.harvest.running?'🌐 ':'')+d.harvest.text:'';
    $('procs').textContent=d.running?('⏳ Сейчас: '+d.running+(d.waiting&&d.waiting.length?' · дальше по очереди: '+d.waiting.join(', '):'')):'Процессов нет — всё свободно';
    if(d.job)$('job').textContent='⏳ '+(d.state||'Работаю')+': '+d.job+' — можно продолжать оценивать фото; новые задачи встанут в очередь';
@@ -3104,6 +3110,22 @@ function show(d){
 $('focus').onchange=()=>{if(mode==='liked')mode='teach';
  // Список перерисовывается ответами сервера; без этого поздний ответ мог вернуть старую папку.
  call('/folder',{mode,name:$('focus').value}).then(()=>{if(d_focus_last!==undefined)$('focus').value=d_focus_last})};
+let tagsRev=0,tagsData=[];
+function tagChecks(){return Array.from(document.querySelectorAll('#h_taglist input[type=checkbox]'))}
+function tagCount(){const n=tagChecks().filter(c=>c.checked).length;$('h_tag_n').textContent='Выбрано тегов: '+n+' из '+tagsData.length}
+function renderTags(list){
+ tagsData=list;const box=$('h_taglist');box.textContent='';
+ list.forEach((t,i)=>{const row=document.createElement('label');row.style.display='block';row.style.padding='3px 0';
+  const cb=document.createElement('input');cb.type='checkbox';cb.dataset.url=t[1];cb.onchange=tagCount;
+  row.appendChild(cb);row.appendChild(document.createTextNode(' '+(i+1)+'. '+t[0]+(t[2]?' ('+t[2]+')':'')));box.appendChild(row)});
+ $('h_tagbox').style.display=list.length?'block':'none';tagCount()}
+$('h_find').onclick=()=>call('/act',{mode,act:'tags-find',links:$('h_links').value});
+$('h_tag_all').onclick=()=>{tagChecks().forEach(c=>c.checked=true);tagCount()};
+$('h_tag_none').onclick=()=>{tagChecks().forEach(c=>c.checked=false);tagCount()};
+$('h_tag_top').onclick=()=>{tagChecks().forEach((c,i)=>c.checked=i<20);tagCount()};
+$('h_go_tags').onclick=()=>{const urls=tagChecks().filter(c=>c.checked).map(c=>c.dataset.url);
+ if(!urls.length){$('h_tag_n').textContent='Отметьте хотя бы один тег.';return}
+ call('/act',{mode,act:'harvest',links:urls.join(' '),exact:true,count:Number($('h_count').value),per_tag:Number($('h_per').value)})};
 $('h_start').onclick=()=>call('/act',{mode,act:'harvest',links:$('h_links').value,count:Number($('h_count').value),tags:Number($('h_tags').value),per_tag:Number($('h_per').value)});
 $('h_stop').onclick=()=>call('/act',{mode,act:'harvest-stop'});
 $('best_auto').onchange=()=>call('/next',{mode:'best',best_auto:$('best_auto').checked});
@@ -3183,6 +3205,12 @@ class Panel:
         self.browse_pos, self.browse_total, self.reviewed = 0, 0, 0
         self.job_act, self.scores_attempt, self.scores_incomplete = "", None, False
         self.worker, self.pending, self.waiting = None, False, []
+        self.tag_list, self.tags_rev = [], 0
+        try:
+            saved = json.loads((Path(app.db_path).parent / "tags.json").read_text(encoding="utf-8"))
+            self.tag_list, self.tags_rev = list(saved.get("tags", []))[:800], 1
+        except (OSError, ValueError, AttributeError):
+            pass
         self.done, self.fresh = "", False
         # Cache folder counts once; /next is called after every photo.
         # В реальном сервере (lazy) обход диска идёт в фоне: панель открывается сразу.
@@ -3269,7 +3297,7 @@ class Panel:
         return True
 
     # ── сбор фото с сайтов (отдельный процесс, базу не трогает: можно параллельно с обучением) ──
-    HARVEST_LINKS = 20
+    HARVEST_LINKS = 200
 
     def harvest_running(self):
         proc = (self.harvest or {}).get("proc")
@@ -3308,7 +3336,9 @@ class Panel:
             except (TypeError, ValueError):
                 value = 0
             command += [flag, str(value)]           # 0 = без ограничения
-        if data.get("deep", True):
+        if data.get("exact"):
+            command.append("--exact-tags")          # ссылки — выбранные теги: чужие теги не обходить
+        if data.get("deep", True) and not data.get("exact"):
             command.append("--deep")
         log = open(log_path, "w", encoding="utf-8")
         try:
@@ -3334,6 +3364,29 @@ class Panel:
         lines = [x.strip() for x in text.splitlines() if x.strip()]
         return lines[-1][:160] if lines else ""
 
+    def tags_find(self, data):
+        """Найти теги раздела (без скачивания фото): список появится с галочками в карточке."""
+        if self.harvest_running():
+            return "Сейчас идёт другой сбор. Дождитесь окончания или нажмите «Остановить»."
+        link = str(data.get("links", "")).split()[:1]
+        if not link or not link[0].startswith(("http://", "https://")):
+            return "Вставьте ссылку на раздел с тегами, например https://сайт/tag/ (в поле выше)."
+        script = Path(__file__).resolve().parent / "neiro_harvest.py"
+        if not script.is_file():
+            return "Не найден neiro_harvest.py рядом с панелью. Выполните git pull."
+        folder = Path(self.app.db_path).parent
+        (folder / "logs").mkdir(parents=True, exist_ok=True)
+        log_path, target = folder / "logs" / "harvest.log", folder / "tags.json"
+        command = [sys.executable, "-u", str(script), link[0], "--list-tags", "--out-json", str(target)]
+        log = open(log_path, "w", encoding="utf-8")
+        try:
+            proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        finally:
+            log.close()
+        self.harvest = {"proc": proc, "log": log_path, "count": 0, "links": 1,
+                        "kind": "tags", "tags_file": target}
+        return "Ищу теги в этом разделе… это быстро, фото не скачиваются."
+
     def harvest_state(self):
         """Статус сбора; по окончании сам запускает скан, чтобы новая папка появилась в списке."""
         if not self.harvest:
@@ -3342,6 +3395,17 @@ class Panel:
             return {"running": True, "text": self.harvest_tail() or "запускаю…"}
         code = self.harvest["proc"].returncode
         tail = self.harvest_tail()
+        if self.harvest.get("kind") == "tags":
+            target = self.harvest.get("tags_file")
+            self.harvest = None
+            try:
+                saved = json.loads(Path(target).read_text(encoding="utf-8"))
+                self.tag_list, self.tags_rev = list(saved.get("tags", []))[:800], self.tags_rev + 1
+            except (OSError, ValueError, TypeError):
+                self.tag_list = []
+            text = (f"Найдено тегов: {len(self.tag_list)}. Отметьте нужные и нажмите «Собрать выбранные»."
+                    if self.tag_list else "Теги не найдены: " + (tail or "страница не отдала ссылки на теги."))
+            return {"running": False, "text": text}
         self.harvest = None
         self.done = ("✅ Сбор фото завершён. " if code == 0 else "⚠ Сбор фото завершился с ошибкой. ") + \
                     tail + " Папка Harvest появится в списке после сканирования."
@@ -3358,7 +3422,7 @@ class Panel:
                     }.get(self.job_act, "Работаю")
         return "Ошибка" if self.done.startswith("Ошибка") else "Готово"
 
-    def status(self, _=None):
+    def status(self, data=None):
         self.collect()
         text = ""
         if self.busy():
@@ -3373,7 +3437,10 @@ class Panel:
         waiting = [names.get(a, a) for a, _extra in self.waiting]
         return {"job": text, "done": self.done, "state": self.state_label(),
                 "running": names.get(self.job_act, self.job_act) if self.busy() else "",
-                "waiting": waiting, "harvest": self.harvest_state()}
+                "waiting": waiting, "harvest": self.harvest_state(),
+                "tags_rev": self.tags_rev,
+                "tags": ([[t.get("name", ""), t.get("url", ""), t.get("count")] for t in self.tag_list]
+                         if (data or {}).get("tags_rev") != self.tags_rev else None)}
 
     # ── очередь фото ──
     def refill(self):
@@ -4104,6 +4171,8 @@ class Panel:
                 extra += ("--threshold", "0")
         if data["act"] == "harvest":
             return self.reply(data["mode"], self.harvest_start(data))
+        if data["act"] == "tags-find":
+            return self.reply(data["mode"], self.tags_find(data))
         if data["act"] == "harvest-stop":
             return self.reply(data["mode"], self.harvest_stop())
         if data["act"] == "new-round":
