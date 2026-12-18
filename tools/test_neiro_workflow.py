@@ -1238,11 +1238,30 @@ class HarvestPanelTests(unittest.TestCase):
         self.assertEqual(command.count("https://a.example/x"), 1)           # без повторов ссылок
         self.assertIn("https://b.example/y", command)
         self.assertEqual(command[command.index("--max") + 1], "5000")        # потолок количества
+        self.assertEqual(command[command.index("--max-tags") + 1], "0")      # по умолчанию все теги
+        self.assertEqual(command[command.index("--per-tag") + 1], "0")       # и все галереи
         self.assertIn("--best", command)
         self.assertEqual(command[command.index("--root") + 1], str(self.root))
         known = Path(command[command.index("--known") + 1]).read_text().split()
         self.assertGreater(len(known), 0)                                    # отпечатки галереи переданы
         self.assertNotIn("shell", popen.call_args[1])
+
+    def test_tag_and_gallery_limits_are_passed_and_sanitized(self):
+        with mock.patch.object(APP.subprocess, "Popen") as popen:
+            popen.return_value = mock.Mock(poll=lambda: None)
+            self.panel.harvest_start({"links": "https://a.example/tag/", "count": 50,
+                                      "tags": 25, "per_tag": 30})
+        command = popen.call_args[0][0]
+        self.assertEqual(command[command.index("--max-tags") + 1], "25")
+        self.assertEqual(command[command.index("--per-tag") + 1], "30")
+        self.panel.harvest = None
+        with mock.patch.object(APP.subprocess, "Popen") as popen:
+            popen.return_value = mock.Mock(poll=lambda: None)
+            self.panel.harvest_start({"links": "https://a.example/tag/", "count": 50,
+                                      "tags": "мусор", "per_tag": -5})
+        command = popen.call_args[0][0]
+        self.assertEqual(command[command.index("--max-tags") + 1], "0")
+        self.assertEqual(command[command.index("--per-tag") + 1], "0")
 
     def test_second_start_while_running_is_refused_and_stop_works(self):
         fake = mock.Mock()

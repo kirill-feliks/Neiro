@@ -2881,6 +2881,9 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
  style="width:100%;margin:6px 0;background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:10px;padding:8px;font-size:14px"></textarea>
 <div class="row"><input id="h_count" type="number" min="1" max="5000" value="100" title="Сколько фото оставить с каждой ссылки">
 <button id="h_start" class="yes">🌐 Собрать</button></div>
+<div class="row"><input id="h_tags" type="number" min="0" max="5000" value="0" title="Сколько тегов обойти (0 = все)">
+<input id="h_per" type="number" min="0" max="1000" value="0" title="Сколько галерей брать с каждого тега (0 = все)"></div>
+<small>Слева: сколько тегов обойти, справа: сколько галерей с каждого тега. 0 = все (для ссылок со списком тегов, например /tag/).</small>
 <div id="h_state" style="font-size:12px;color:#ffc857;min-height:16px"></div>
 <div class="row"><button id="h_stop">⏹ Остановить сбор</button></div>
 <small>Берёт самые крупные и качественные кадры, без логотипов и дублей (и без фото, которые уже есть в вашей галерее). Потом откройте папку Harvest/… вверху и нажмите «⭐ Лучшие фото».</small></div>
@@ -3101,7 +3104,7 @@ function show(d){
 $('focus').onchange=()=>{if(mode==='liked')mode='teach';
  // Список перерисовывается ответами сервера; без этого поздний ответ мог вернуть старую папку.
  call('/folder',{mode,name:$('focus').value}).then(()=>{if(d_focus_last!==undefined)$('focus').value=d_focus_last})};
-$('h_start').onclick=()=>call('/act',{mode,act:'harvest',links:$('h_links').value,count:Number($('h_count').value)});
+$('h_start').onclick=()=>call('/act',{mode,act:'harvest',links:$('h_links').value,count:Number($('h_count').value),tags:Number($('h_tags').value),per_tag:Number($('h_per').value)});
 $('h_stop').onclick=()=>call('/act',{mode,act:'harvest-stop'});
 $('best_auto').onchange=()=>call('/next',{mode:'best',best_auto:$('best_auto').checked});
 $('best_scope').onchange=()=>call('/next',{mode:'best',best_scope:$('best_scope').value});
@@ -3299,6 +3302,12 @@ class Panel:
         log_path = folder / "logs" / "harvest.log"
         command = [sys.executable, "-u", str(script), *links, "--max", str(number), "--best",
                    "--root", str(self.app.source), "--known", str(known_file)]
+        for key, flag in (("tags", "--max-tags"), ("per_tag", "--per-tag")):
+            try:
+                value = max(0, min(int(data.get(key, 0)), 5000))
+            except (TypeError, ValueError):
+                value = 0
+            command += [flag, str(value)]           # 0 = без ограничения
         if data.get("deep", True):
             command.append("--deep")
         log = open(log_path, "w", encoding="utf-8")
