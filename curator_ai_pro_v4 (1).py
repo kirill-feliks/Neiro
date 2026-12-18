@@ -2800,6 +2800,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="row one"><b>ИСТОЧНИК</b>
 <div id="source_label" style="color:#93a0bb">загрузка…</div></div>
 <div class="row one"><select id="focus"></select></div>
+<div class="row one"><button id="auto_mode" class="yes">🔁 Авто-цикл: вы оцениваете, остальное сама</button></div>
 <div class="row"><button id="teach">🎓 Оценивать</button>
 <button id="best_mode">⭐ Лучшие фото</button></div>
 <div class="row one threshold">
@@ -2821,6 +2822,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="row"><button data-s="skip">Пропустить</button>
 <button id="undo">↩ Отменить</button></div>
 <div class="card" id="progress">
+<div id="auto_card" style="margin-bottom:8px;display:none"></div>
 <div id="coach" style="margin-bottom:8px"></div>
 <div id="procs" style="font-size:13px;color:#ffc857;margin-bottom:6px">Процессов нет</div>
 <div id="kpi" style="display:flex;gap:8px;flex-wrap:wrap;font-size:13px"></div>
@@ -2978,7 +2980,16 @@ function show(d){
   const sv=Object.entries(d.source.service||{});
   if(sv.length&&!d.source.special)x+='\\nℹ служебные папки не показываются: '+sv.map(([k,v])=>k+' ('+v+')').join(', ');
   $('source_label').textContent=x;$('source_label').style.whiteSpace='pre-line'}
- if(d.mode)mode=d.mode;
+ if(d.auto)mode='auto';else if(d.mode)mode=d.mode;
+ $('auto_mode').className=d.auto?'yes on':'yes';
+ if(d.auto){const a=d.auto,p=Math.round(100*Math.min(a.done,a.of)/Math.max(a.of,1));
+  $('auto_card').style.display='block';
+  $('auto_card').innerHTML='<b>🔁 Авто-цикл №'+a.cycle+'</b> · '+(a.training?'⏳ идёт обучение… продолжайте оценивать':'этап: '+(a.stage==='teach'?'оценка':'проверка лучших'))+
+   '<div style="background:#1b2336;border-radius:6px;height:8px;margin:4px 0"><div style="width:'+p+'%;height:8px;border-radius:6px;background:#5b8cff"></div></div>'+
+   '<small>'+a.done+' / '+a.of+'</small>'+
+   '<div style="font-size:13px;margin-top:4px">Уровень: <b>'+a.level+'</b>'+(a.smart!==null?' · ранжирование (среднее 3): <b>'+a.smart+'%</b>':'')+
+   (a.hit!==null?' · лучшие попадают: <b>'+a.hit+'%</b> (из последних '+a.hit_n+')':'')+'</div>'}
+ else $('auto_card').style.display='none';
  if(d.coach){const c=d.coach,p=Math.round(100*Math.min(c.done,c.of)/Math.max(c.of,1));
   $('coach').innerHTML='<b>'+c.title+'</b><div style="font-size:13px;color:#aebbd4;margin:3px 0">'+c.text+
    '</div><div style="background:#1b2336;border-radius:6px;height:8px"><div style="width:'+p+'%;height:8px;border-radius:6px;background:#14c38e"></div></div>'+
@@ -3047,7 +3058,8 @@ for(const [id,label,word] of [['as_like','like','лайки'],['as_dislike','dis
    call('/act',{mode,act:'folder',name,label}).then(()=>working=true)};
 document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
  if(b.id.startsWith('as_'))return;
- if(b.id=='teach'||b.id=='fix'||b.id=='best_mode'||b.id.startsWith('v_')||b.id=='show_photos'){
+ if(b.id=='auto_mode'){mode='auto';call('/next',{mode})}
+ else if(b.id=='teach'||b.id=='fix'||b.id=='best_mode'||b.id.startsWith('v_')||b.id=='show_photos'){
   mode=b.id=='best_mode'?'best':(b.id=='show_photos'?'v_all':b.id);call('/next',{mode})}
  else if(b.id=='prev_btn')call('/nav',{mode,dir:-1});
  else if(b.id=='next_btn')call('/nav',{mode,dir:1});
@@ -3062,6 +3074,22 @@ $('min_score').oninput=()=>{$('min_score_value').textContent=Number($('min_score
 $('min_score').onchange=()=>{minScore=Number($('min_score').value);call('/next',{mode,min_score:minScore})};
 call('/next',{mode,min_score:minScore});poll();
 </script></html>"""
+
+
+def auto_aware(method):
+    """Запрос с mode="auto": внутри работает обычный режим очереди (teach/best), а ответ
+    выбирает этап авто-цикла заново."""
+    def wrapper(self, data):
+        if data.get("mode") != "auto":
+            return method(self, data)
+        inner = self.mode if self.mode in ("teach", "best", "fix") else "teach"
+        self._auto_req = True
+        try:
+            return method(self, dict(data, mode=inner))
+        finally:
+            self._auto_req = False
+    wrapper.__name__ = method.__name__
+    return wrapper
 
 
 class Panel:
@@ -3295,6 +3323,12 @@ class Panel:
     def reply(self, mode, msg="", min_score=None):
         self.collect()
         self.adopt_folders()
+        auto = mode == "auto" or bool(getattr(self, "_auto_req", False))
+        if auto:
+            mode = self.auto_stage()
+            if getattr(self, "_auto_last", None) != mode:
+                self._auto_last = mode
+                msg = msg or self.AUTO_TEXT[mode]
         if min_score is not None:
             try:
                 next_min = max(0.0, min(10.0, float(min_score)))
@@ -3410,6 +3444,7 @@ class Panel:
                     "прогнозы ориентировочные, это не «объективная красота».")
         return {"mode": mode, "stats": stats, "msg": msg, "item": item, "train": info, "warn": warn,
                 "coach": self.coach(info),
+                "auto": self.auto_info(mode) if auto else None,
                 "state": self.state_label(), "best_scope": self.best_scope,
                 "best_auto": self.best_auto,
                 "source": {"label": self.app.focus or "Вся галерея",
@@ -3461,6 +3496,59 @@ class Panel:
     def _last_full_ts(self):
         full = [p for p in (self.app.store.get("train_history", []) or []) if not p.get("quick")]
         return full[-1]["ts"] if full else 0
+
+    # ── Авто-цикл: оценивайте, остальное панель делает сама ──
+    AUTO_TEXT = {"teach": "Этап 1: оценивайте фото (спорные для модели — самые полезные).",
+                 "best": "Этап 2: проверьте лучшие. Ошибки модели — 0–3, удачные — 8–10."}
+
+    def start_full(self):
+        """Полное обучение (в отличие от автодообучения train-quick): конец цикла."""
+        return self.start("train", ())
+
+    def auto_stage(self):
+        c = self.coach_counts()
+        store = self.app.store
+        info = self.train_info()
+        if not self.model:
+            ready = info["total"] >= 30 and info["pos"] >= 5 and info["neg"] >= 5
+            if ready and not self.busy() and getattr(self, "_auto_try", None) != info["total"]:
+                self._auto_try = info["total"]
+                self.start_full()             # первая модель: обучаем сами
+            return "teach"
+        if c["teach"] < COACH_TEACH:
+            return "teach"
+        if c["best"] < COACH_BEST:
+            return "best"
+        if store.get("auto_trigger_ts") != c["ts"] and not self.busy():
+            store.put("auto_trigger_ts", c["ts"])
+            store.put("auto_cycles", int(store.get("auto_cycles", 0) or 0) + 1)
+            self.start_full()                 # полное обучение в конце цикла
+            self.waiting.append(("self", ()))  # затем самообучение (принимается только если помогло)
+        return "teach"
+
+    def record_hit(self, mode, score):
+        """В режиме «Лучшие»: понравилась ли находка (≥ STRONG_PLUS). Это и есть точность топа."""
+        if mode not in ("best", "fix"):
+            return
+        hits = list(self.app.store.get("best_hits", []) or [])
+        hits.append(1 if score >= STRONG_PLUS else 0)
+        self.app.store.put("best_hits", hits[-300:])
+
+    def auto_info(self, stage):
+        store = self.app.store
+        hits = (store.get("best_hits", []) or [])[-30:]
+        full = [p for p in (store.get("train_history", []) or []) if not p.get("quick")]
+        smart = (sum(p["pairs"] for p in full[-3:]) / len(full[-3:])) if full else None
+        level = ("ещё не обучена" if smart is None else "новичок" if smart < 0.65 else
+                 "учится" if smart < 0.70 else "хорошо" if smart < 0.75 else "сильная")
+        c = self.coach_counts()
+        training = self.busy() and self.job_act in ("train", "self")
+        return {"cycle": int(store.get("auto_cycles", 0) or 0) + 1, "stage": stage,
+                "training": training, "text": self.AUTO_TEXT.get(stage, ""),
+                "done": c["teach"] if stage == "teach" else c["best"],
+                "of": COACH_TEACH if stage == "teach" else COACH_BEST,
+                "hit": round(100 * sum(hits) / len(hits)) if hits else None, "hit_n": len(hits),
+                "smart": round(smart * 100) if smart is not None else None, "level": level}
 
     def coach_bump(self, mode):
         """Считаем оценки текущего цикла (сбрасываются полным обучением)."""
@@ -3561,6 +3649,7 @@ class Panel:
             self.app.store.put("best_scope", scope)
             self.queue = []
 
+    @auto_aware
     def nav(self, data):
         """Кнопки «Назад»/«Дальше». Назад работает в режимах просмотра."""
         mode, step = data["mode"], int(data.get("dir", 1))
@@ -3652,6 +3741,7 @@ class Panel:
         """Папки галереи, где можно искать и оценивать фото."""
         return [name for name, _count in self.folder_rows if not is_special_folder(name)]
 
+    @auto_aware
     def folder(self, data):
         name = data.get("name", "")
         # «Поиск по лайкам» работает по своему профилю и игнорирует папку:
@@ -3668,6 +3758,7 @@ class Panel:
         msg = f"Ищу только в папке {name}." if name else "Ищу во всех папках."
         return self.reply(data["mode"], msg, data.get("min_score"))
 
+    @auto_aware
     def rate(self, data):
         item = self.items.get(int(data["id"]))
         if not item or not self.queue or item is not self.queue[0]:
@@ -3743,10 +3834,12 @@ class Panel:
         self.reviewed += 1
         self.dirty = True
         self.coach_bump(data["mode"])
+        self.record_hit(data["mode"], score)
         if self.rated % RETRAIN_EVERY == 0 and not self.busy():
             self.start("train-quick")         # Android: быстрое дообучение в фоне
         return self.reply(data["mode"])
 
+    @auto_aware
     def undo(self, data):
         if not self.history:
             return self.reply(data["mode"], "Отменять нечего.")
@@ -3788,6 +3881,7 @@ class Panel:
                 record[0]["_advanced"] = False
         return self.reply(data["mode"], "Отменено.")
 
+    @auto_aware
     def act(self, data):
         extra = ()
         if data["act"] == "liked-search":

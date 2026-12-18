@@ -1039,6 +1039,75 @@ class RealPredictionsTests(unittest.TestCase):
         self.assertNotIn(str(copy), {i["path"] for i in APP.all_photo_items(self.app)})
 
 
+class AutoCycleTests(unittest.TestCase):
+    """Авто-цикл: этапы меняются сами, в конце цикла запускается обучение, ведётся статистика."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+        train_on_gallery(self.app)
+        self.args = SimpleNamespace(db=str(self.app.db_path), threshold=7.0, workers=2,
+                                    liked_from=None, port=0)
+        self.panel = APP.Panel(self.app, self.args)
+        self.panel.scores = {}
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+
+    def set_counts(self, teach, best):
+        self.app.store.put("coach", {"ts": self.panel._last_full_ts(), "teach": teach, "best": best})
+
+    def test_stage_follows_the_counters(self):
+        self.assertEqual(self.panel.auto_stage(), "teach")
+        self.set_counts(APP.COACH_TEACH, 0)
+        self.assertEqual(self.panel.auto_stage(), "best")
+
+    def test_finishing_a_cycle_starts_full_training_once_and_counts_it(self):
+        self.set_counts(APP.COACH_TEACH, APP.COACH_BEST)
+        with mock.patch.object(APP.subprocess, "Popen") as popen:
+            self.assertEqual(self.panel.auto_stage(), "teach")
+        self.assertEqual(popen.call_count, 1)
+        command = popen.call_args[0][0]
+        self.assertEqual(command[command.index("--act") + 1], "train")
+        self.assertEqual(self.app.store.get("auto_cycles"), 1)
+        self.assertIn(("self", ()), self.panel.waiting)        # затем самообучение
+        with mock.patch.object(APP.subprocess, "Popen") as popen:
+            self.panel.auto_stage()                            # повторно не запускается
+        self.assertEqual(popen.call_count, 0)
+        self.assertEqual(self.app.store.get("auto_cycles"), 1)
+
+    def test_auto_reply_carries_info_and_survives_rating(self):
+        with silence():
+            first = self.panel.reply("auto")
+        self.assertTrue(first["auto"])
+        self.assertEqual(first["auto"]["stage"], "teach")
+        self.assertIsNotNone(first["item"])
+        with silence():
+            second = self.panel.rate({"mode": "auto", "id": first["item"]["id"], "score": "9"})
+        self.assertTrue(second["auto"])                        # ответ остаётся «авто»
+        self.assertEqual(self.panel.coach_counts()["teach"], 1)
+
+    def test_hit_rate_counts_only_best_mode_ratings(self):
+        self.panel.record_hit("teach", 9)
+        self.assertEqual(self.app.store.get("best_hits", []), [])
+        for score in (9, 2, 8, 1):
+            self.panel.record_hit("best", score)
+        self.assertEqual(self.app.store.get("best_hits"), [1, 0, 1, 0])
+        info = self.panel.auto_info("best")
+        self.assertEqual(info["hit"], 50)
+        self.assertEqual(info["hit_n"], 4)
+
+    def test_level_labels(self):
+        self.app.store.put("train_history", [{"ts": 1, "n": 9, "acc": .8, "pairs": .72, "quick": False}])
+        self.assertEqual(self.panel.auto_info("teach")["level"], "хорошо")
+        self.app.store.put("train_history", [{"ts": 1, "n": 9, "acc": .8, "pairs": .60, "quick": False}])
+        self.assertEqual(self.panel.auto_info("teach")["level"], "новичок")
+
+
 class NoRepeatTests(unittest.TestCase):
     """Фото не возвращаются само по себе; вернуть показанные можно только кнопкой."""
 
