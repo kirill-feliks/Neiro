@@ -121,6 +121,36 @@ class HarvestTests(unittest.TestCase):
         options.update(kw)
         return H.harvest(self.base + "/gallery/", out, **options)
 
+    def test_photos_already_in_the_gallery_are_not_downloaded_again(self):
+        """--known: отпечатки вашей галереи; копии этих фото пропускаются."""
+        known_img = Image.open(io.BytesIO(noise_image(2)))          # это full2.jpg на «сайте»
+        with tempfile.TemporaryDirectory() as tmp:
+            known = Path(tmp) / "known.txt"
+            known.write_text(f"{H.gallery_hash(known_img):016x}\n", encoding="utf-8")
+            self.assertEqual(H.load_known(str(known)), 1)
+            try:
+                out = Path(tmp) / "Harvest" / "site"
+                stats = self.run_harvest(out)
+            finally:
+                H.load_known(None)
+            manifest = (out / H.MANIFEST).read_text(encoding="utf-8")
+            self.assertNotIn("full2.jpg", manifest)
+            self.assertIn("full1.jpg", manifest)
+            self.assertGreaterEqual(stats.get("in_gallery", 0), 1)
+
+    def test_gallery_hash_matches_the_hash_neiro_computes(self):
+        """Хэш сборщика должен совпадать (±2 бита) с тем, что NEIRO кладёт в базу."""
+        spec = importlib.util.spec_from_file_location("neiro_app_for_hash", ROOT / "curator_ai_pro_v4 (1).py")
+        app = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(app)
+        with tempfile.TemporaryDirectory() as tmp:
+            for seed in (1, 5, 9):
+                path = Path(tmp) / f"p{seed}.jpg"
+                path.write_bytes(smooth_image(seed))
+                mine = H.gallery_hash(Image.open(path))
+                theirs = int(app.extract(str(path))[1], 16)
+                self.assertLessEqual(bin(mine ^ theirs).count("1"), 2)
+
     def test_collects_full_size_images_and_skips_junk(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "Harvest" / "site"

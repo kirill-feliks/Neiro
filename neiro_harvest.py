@@ -252,6 +252,42 @@ def dhash(img) -> int:
     return value
 
 
+KNOWN_HASHES: list[int] = []          # отпечатки фото, которые уже есть в вашей галерее
+KNOWN_LIMIT = 6                       # как в NEIRO: ≤ 6 бит различия = то же фото
+
+
+def gallery_hash(img) -> int:
+    """Тот же отпечаток, что считает NEIRO (миниатюра 256 → 64×64 → 9×8), чтобы
+    сравнивать с вашей галереей без пересчёта 20 тысяч файлов."""
+    rgb = img.convert("RGB")
+    rgb.thumbnail((256, 256))
+    gray = rgb.resize((64, 64), Image.Resampling.BILINEAR).convert("L")
+    px = gray.resize((9, 8), Image.Resampling.BILINEAR).tobytes()
+    value = 0
+    for row in range(8):
+        for col in range(8):
+            value = (value << 1) | (px[row * 9 + col] > px[row * 9 + col + 1])
+    return value
+
+
+def load_known(path: str | None) -> int:
+    KNOWN_HASHES.clear()
+    if path and Path(path).is_file():
+        for line in Path(path).read_text(encoding="utf-8", errors="replace").split():
+            try:
+                KNOWN_HASHES.append(int(line, 16))
+            except ValueError:
+                continue
+    return len(KNOWN_HASHES)
+
+
+def in_gallery(img) -> bool:
+    if not KNOWN_HASHES:
+        return False
+    value = gallery_hash(img)
+    return any(bin(value ^ other).count("1") <= KNOWN_LIMIT for other in KNOWN_HASHES)
+
+
 def same_scope(url: str, start: str, stay_in_path: bool) -> bool:
     a, b = urllib.parse.urlsplit(url), urllib.parse.urlsplit(start)
     if a.netloc.lower() != b.netloc.lower():
@@ -555,6 +591,7 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
                 width, height = img.size
                 fmt = (img.format or "").upper()
                 value = dhash(img)
+                already = in_gallery(img)
                 if smart:
                     metrics = image_metrics(img)
             ext = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}.get(fmt)
@@ -572,6 +609,10 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
             return None
         if manifest.near_duplicate(value):
             stats["duplicates"] += 1
+            return None
+        if already:                                    # это фото уже есть в вашей галерее
+            stats["duplicates"] += 1
+            stats["in_gallery"] = stats.get("in_gallery", 0) + 1
             return None
     else:
         guessed = os.path.splitext(urllib.parse.urlsplit(url).path)[1].lower()
@@ -710,9 +751,14 @@ def main(argv=None) -> int:
     parser.add_argument("--root", default=os.environ.get("NEIRO_PHOTO_ROOT", DEFAULT_ROOT),
                         help="корень галереи; результат: <root>/Harvest/<сайт> или Harvest/Collection")
     parser.add_argument("--out", help="своя папка вывода (одна на все ссылки)")
+    parser.add_argument("--known", help="файл с отпечатками фото вашей галереи (по одному в строке): "
+                                         "такие фото не скачиваются повторно")
     parser.add_argument("--allow-local", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     links = read_links(args)
+    known = load_known(args.known)
+    if known:
+        print(f"Учтено фото вашей галереи (не буду скачивать копии): {known}")
     if not links:
         return interactive(args)
     depth, pages, whole = args.depth, args.pages, args.whole_site

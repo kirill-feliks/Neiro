@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import bisect
 import contextlib
 import hashlib
 import heapq
@@ -2822,6 +2823,14 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="row"><button data-s="skip">Пропустить</button>
 <button id="undo">↩ Отменить</button></div>
 <div class="card" id="progress">
+<div class="card" id="harvest_card"><b>🌐 Сбор фото с сайтов</b>
+<textarea id="h_links" rows="3" placeholder="Ссылки на сайты или категории (по одной в строке)"
+ style="width:100%;margin:6px 0;background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:10px;padding:8px;font-size:14px"></textarea>
+<div class="row"><input id="h_count" type="number" min="1" max="2000" value="100" title="Сколько фото оставить с каждой ссылки">
+<button id="h_start" class="yes">🌐 Собрать</button></div>
+<div id="h_state" style="font-size:12px;color:#ffc857;min-height:16px"></div>
+<div class="row"><button id="h_stop">⏹ Остановить сбор</button></div>
+<small>Берёт самые крупные и качественные кадры, без логотипов и дублей (и без фото, которые уже есть в вашей галерее). Потом откройте папку Harvest/… вверху и нажмите «⭐ Лучшие фото».</small></div>
 <div id="auto_card" style="margin-bottom:8px;display:none"></div>
 <div id="coach" style="margin-bottom:8px"></div>
 <div id="procs" style="font-size:13px;color:#ffc857;margin-bottom:6px">Процессов нет</div>
@@ -2936,6 +2945,7 @@ function call(path,body){
 async function poll(){
  if(!statusBusy){statusBusy=true;
   try{const d=await api('/status',{});
+   $('h_state').textContent=d.harvest&&d.harvest.text?(d.harvest.running?'🌐 ':'')+d.harvest.text:'';
    $('procs').textContent=d.running?('⏳ Сейчас: '+d.running+(d.waiting&&d.waiting.length?' · дальше по очереди: '+d.waiting.join(', '):'')):'Процессов нет — всё свободно';
    if(d.job)$('job').textContent='⏳ '+(d.state||'Работаю')+': '+d.job+' — можно продолжать оценивать фото; новые задачи встанут в очередь';
    else if(working){$('job').textContent=(d.state=='Ошибка'?'⚠️ ':'✅ ')+d.done;if(!cur)call('/next',{mode})}
@@ -3036,6 +3046,8 @@ function show(d){
 $('focus').onchange=()=>{if(mode==='liked')mode='teach';
  // Список перерисовывается ответами сервера; без этого поздний ответ мог вернуть старую папку.
  call('/folder',{mode,name:$('focus').value}).then(()=>{if(d_focus_last!==undefined)$('focus').value=d_focus_last})};
+$('h_start').onclick=()=>call('/act',{mode,act:'harvest',links:$('h_links').value,count:Number($('h_count').value)});
+$('h_stop').onclick=()=>call('/act',{mode,act:'harvest-stop'});
 $('best_auto').onchange=()=>call('/next',{mode:'best',best_auto:$('best_auto').checked});
 $('best_scope').onchange=()=>call('/next',{mode:'best',best_scope:$('best_scope').value});
 $('liked_search').onclick=()=>{
@@ -3057,7 +3069,7 @@ for(const [id,label,word] of [['as_like','like','лайки'],['as_dislike','dis
   if(confirm('Добавить до 300 случайных фото из '+name+' как '+word+'? Кнопку можно нажимать снова: каждый раз добавится следующая порция.'))
    call('/act',{mode,act:'folder',name,label}).then(()=>working=true)};
 document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
- if(b.id.startsWith('as_'))return;
+ if(b.id.startsWith('as_')||b.id==='h_start'||b.id==='h_stop')return;
  if(b.id=='auto_mode'){mode='auto';call('/next',{mode})}
  else if(b.id=='teach'||b.id=='fix'||b.id=='best_mode'||b.id.startsWith('v_')||b.id=='show_photos'){
   mode=b.id=='best_mode'?'best':(b.id=='show_photos'?'v_all':b.id);call('/next',{mode})}
@@ -3107,6 +3119,7 @@ class Panel:
         self.scores = (score_data.get("s", {}) if self.model and
                        score_data.get("stamp") == self.model.d.get("stamp")
                        and score_data.get("sv") == SCORE_VERSION else {})
+        self.harvest = None
         self.best_scope = app.store.get("best_scope", "folder")
         self.best_auto = bool(app.store.get("best_auto", True))   # топ без жёсткого порога
         self.browse_pos, self.browse_total, self.reviewed = 0, 0, 0
@@ -3171,6 +3184,80 @@ class Panel:
             if self.waiting:
                 self.start(*self.waiting.pop(0))
 
+    # ── сбор фото с сайтов (отдельный процесс, базу не трогает: можно параллельно с обучением) ──
+    HARVEST_LINKS = 20
+
+    def harvest_running(self):
+        proc = (self.harvest or {}).get("proc")
+        return proc is not None and proc.poll() is None
+
+    def harvest_start(self, data):
+        if self.harvest_running():
+            return "Сбор фото уже идёт. Дождитесь окончания или нажмите «Остановить»."
+        links = []
+        for raw in re.split(r"[\s,;]+", str(data.get("links", ""))):
+            if raw.startswith(("http://", "https://")) and raw not in links:
+                links.append(raw)
+        if not links:
+            return "Вставьте хотя бы одну ссылку, начинающуюся с http:// или https://."
+        links = links[:self.HARVEST_LINKS]
+        try:
+            number = max(1, min(int(data.get("count", 100)), 2000))
+        except (TypeError, ValueError):
+            number = 100
+        script = Path(__file__).resolve().parent / "neiro_harvest.py"
+        if not script.is_file():
+            return "Не найден neiro_harvest.py рядом с панелью. Выполните git pull."
+        folder = Path(self.app.db_path).parent
+        db = self.app.store.db
+        known = {r[0] for r in db.execute("SELECT dhash FROM photos WHERE dhash IS NOT NULL")}
+        known |= {r[0] for r in db.execute("SELECT dhash FROM ratings WHERE dhash IS NOT NULL")}
+        known_file = folder / "known_hashes.txt"
+        known_file.write_text("\n".join(sorted(h for h in known if h)) + "\n", encoding="utf-8")
+        (folder / "logs").mkdir(parents=True, exist_ok=True)
+        log_path = folder / "logs" / "harvest.log"
+        command = [sys.executable, "-u", str(script), *links, "--max", str(number), "--best",
+                   "--root", str(self.app.source), "--known", str(known_file)]
+        if data.get("deep", True):
+            command.append("--deep")
+        log = open(log_path, "w", encoding="utf-8")
+        try:
+            proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log,
+                                    stderr=subprocess.STDOUT)
+        finally:
+            log.close()
+        self.harvest = {"proc": proc, "log": log_path, "count": number, "links": len(links)}
+        return (f"Сбор запущен: {len(links)} ссыл., до {number} фото с каждой, без дублей "
+                "(в том числе уже имеющихся у вас). Идёт в фоне, можно продолжать оценивать.")
+
+    def harvest_stop(self):
+        if self.harvest_running():
+            self.harvest["proc"].terminate()
+            return "Сбор остановлен. Уже скачанное сохранено."
+        return "Сбор сейчас не идёт."
+
+    def harvest_tail(self):
+        try:
+            text = Path(self.harvest["log"]).read_text(encoding="utf-8", errors="replace")
+        except (OSError, TypeError, KeyError):
+            return ""
+        lines = [x.strip() for x in text.splitlines() if x.strip()]
+        return lines[-1][:160] if lines else ""
+
+    def harvest_state(self):
+        """Статус сбора; по окончании сам запускает скан, чтобы новая папка появилась в списке."""
+        if not self.harvest:
+            return {"running": False, "text": ""}
+        if self.harvest_running():
+            return {"running": True, "text": self.harvest_tail() or "запускаю…"}
+        code = self.harvest["proc"].returncode
+        tail = self.harvest_tail()
+        self.harvest = None
+        self.done = ("✅ Сбор фото завершён. " if code == 0 else "⚠ Сбор фото завершился с ошибкой. ") + \
+                    tail + " Папка Harvest появится в списке после сканирования."
+        self.start("scan")
+        return {"running": False, "text": self.done}
+
     def state_label(self):
         if self.busy():
             return {"scan": "Сканирование", "vision": "Индексация", "vision-index": "Индексация",
@@ -3196,7 +3283,7 @@ class Panel:
         waiting = [names.get(a, a) for a, _extra in self.waiting]
         return {"job": text, "done": self.done, "state": self.state_label(),
                 "running": names.get(self.job_act, self.job_act) if self.busy() else "",
-                "waiting": waiting}
+                "waiting": waiting, "harvest": self.harvest_state()}
 
     # ── очередь фото ──
     def refill(self):
@@ -3467,6 +3554,18 @@ class Panel:
             "SELECT COUNT(*) FROM photos WHERE feats IS NULL AND path>=? AND path<?",
             (lo, hi)).fetchone()[0]
 
+    def percentile(self, score):
+        """Какую долю фото галереи эта оценка обгоняет. Прогнозы модели сжаты к середине шкалы,
+        поэтому «лучше, чем 97% фото» читается надёжнее, чем «6.3/10»."""
+        values = self.scores
+        if len(values) < 100:
+            return None
+        cache = getattr(self, "_pct_cache", None)
+        if cache is None or cache[0] is not values or cache[1] != len(values):
+            cache = (values, len(values), sorted(v[0] for v in values.values()))
+            self._pct_cache = cache
+        return 100.0 * bisect.bisect_left(cache[2], score) / len(cache[2])
+
     def describe(self, top, mode):
         """Подпись под фото: вкус и техническое качество показываются раздельно."""
         path = Path(top["path"])
@@ -3478,6 +3577,9 @@ class Panel:
             text = f"Сходство с лайками {top['score']:.1f}/10"
         elif self.model:
             text = f"Вкус (прогноз) {top['score']:.1f}/10"
+            share = self.percentile(top["score"])
+            if share is not None:
+                text += f" · лучше, чем {share:.0f}% фото"
             if "vision_score" in top:
                 text += f" · визуальный сигнал {top['vision_score']:.1f}/10"
         else:
@@ -3898,6 +4000,10 @@ class Panel:
             extra = ("--scope", scope, "--count", str(number))
             if self.best_auto:                # топ по рейтингу, а не по сжатой шкале баллов
                 extra += ("--threshold", "0")
+        if data["act"] == "harvest":
+            return self.reply(data["mode"], self.harvest_start(data))
+        if data["act"] == "harvest-stop":
+            return self.reply(data["mode"], self.harvest_stop())
         if data["act"] == "new-round":
             n = forget_shown(self.app.store)
             self.queue = []

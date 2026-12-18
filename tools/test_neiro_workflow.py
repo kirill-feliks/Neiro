@@ -1108,6 +1108,76 @@ class AutoCycleTests(unittest.TestCase):
         self.assertEqual(self.panel.auto_info("teach")["level"], "новичок")
 
 
+class HarvestPanelTests(unittest.TestCase):
+    """Сбор фото из панели: запуск, защита от плохих ссылок, известные фото, скан после окончания."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+        self.args = SimpleNamespace(db=str(self.app.db_path), threshold=7.0, workers=2,
+                                    liked_from=None, port=0)
+        self.panel = APP.Panel(self.app, self.args)
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+
+    def test_bad_input_is_rejected_without_starting_anything(self):
+        with mock.patch.object(APP.subprocess, "Popen") as popen:
+            self.assertIn("ссылку", self.panel.harvest_start({"links": "ftp://x  file:///etc/passwd", "count": 5}))
+            self.assertIn("ссылку", self.panel.harvest_start({"links": "", "count": 5}))
+        popen.assert_not_called()
+
+    def test_start_builds_a_safe_command_with_count_links_and_known_hashes(self):
+        fake = mock.Mock()
+        fake.poll.return_value = None
+        with mock.patch.object(APP.subprocess, "Popen", return_value=fake) as popen:
+            msg = self.panel.harvest_start({"links": "https://a.example/x,\nhttps://b.example/y https://a.example/x",
+                                            "count": 99999})
+        command = popen.call_args[0][0]
+        self.assertIn("Сбор запущен", msg)
+        self.assertEqual(command.count("https://a.example/x"), 1)           # без повторов ссылок
+        self.assertIn("https://b.example/y", command)
+        self.assertEqual(command[command.index("--max") + 1], "2000")        # потолок количества
+        self.assertIn("--best", command)
+        self.assertEqual(command[command.index("--root") + 1], str(self.root))
+        known = Path(command[command.index("--known") + 1]).read_text().split()
+        self.assertGreater(len(known), 0)                                    # отпечатки галереи переданы
+        self.assertNotIn("shell", popen.call_args[1])
+
+    def test_second_start_while_running_is_refused_and_stop_works(self):
+        fake = mock.Mock()
+        fake.poll.return_value = None
+        with mock.patch.object(APP.subprocess, "Popen", return_value=fake):
+            self.panel.harvest_start({"links": "https://a.example/x", "count": 5})
+            self.assertIn("уже идёт", self.panel.harvest_start({"links": "https://a.example/x", "count": 5}))
+        self.assertIn("остановлен", self.panel.harvest_stop())
+        fake.terminate.assert_called_once()
+
+    def test_finished_harvest_triggers_a_scan_once(self):
+        fake = mock.Mock()
+        fake.poll.return_value = None
+        with mock.patch.object(APP.subprocess, "Popen", return_value=fake):
+            self.panel.harvest_start({"links": "https://a.example/x", "count": 5})
+        fake.poll.return_value = 0
+        fake.returncode = 0
+        with mock.patch.object(self.panel, "start") as start:
+            state = self.panel.harvest_state()
+            again = self.panel.harvest_state()
+        self.assertFalse(state["running"])
+        start.assert_called_once_with("scan")
+        self.assertEqual(again["text"], "")
+
+    def test_percentile_is_shown_next_to_the_score(self):
+        self.panel.scores = {f"/p{i}": (i / 20.0, 0.1) for i in range(200)}
+        share = self.panel.percentile(9.0)
+        self.assertGreater(share, 85)
+        self.assertLess(self.panel.percentile(0.5), 10)
+
+
 class NoRepeatTests(unittest.TestCase):
     """Фото не возвращаются само по себе; вернуть показанные можно только кнопкой."""
 
