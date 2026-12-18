@@ -1237,7 +1237,7 @@ class HarvestPanelTests(unittest.TestCase):
         self.assertIn("Сбор запущен", msg)
         self.assertEqual(command.count("https://a.example/x"), 1)           # без повторов ссылок
         self.assertIn("https://b.example/y", command)
-        self.assertEqual(command[command.index("--max") + 1], "2000")        # потолок количества
+        self.assertEqual(command[command.index("--max") + 1], "5000")        # потолок количества
         self.assertIn("--best", command)
         self.assertEqual(command[command.index("--root") + 1], str(self.root))
         known = Path(command[command.index("--known") + 1]).read_text().split()
