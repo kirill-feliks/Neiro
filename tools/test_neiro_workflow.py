@@ -1178,6 +1178,46 @@ class HarvestPanelTests(unittest.TestCase):
         self.assertLess(self.panel.percentile(0.5), 10)
 
 
+class VisionStatusTests(unittest.TestCase):
+    """Диагностика «зрения»: понятная причина и следующий шаг, без тяжёлых вычислений."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+
+    def status(self, **found):
+        import importlib.util as iu
+        real = iu.find_spec
+        def fake(name, *a, **k):
+            return object() if found.get(name, True) and name in ("numpy", "onnxruntime") else \
+                (None if name in ("numpy", "onnxruntime") else real(name, *a, **k))
+        with mock.patch("importlib.util.find_spec", side_effect=fake):
+            return APP.vision_status(self.app)
+
+    def test_missing_runtime_is_named_with_a_next_step(self):
+        st = self.status(onnxruntime=False)
+        self.assertIn("onnxruntime", st["verdict"])
+        self.assertTrue(st["next"])
+
+    def test_missing_model_file_shows_the_expected_path(self):
+        st = self.status()
+        self.assertFalse(st["model_file"])
+        self.assertIn(str(self.app.vision_model), st["next"])
+
+    def test_reply_carries_the_status_and_js_stays_valid(self):
+        args = SimpleNamespace(db=str(self.app.db_path), threshold=7.0, workers=2, liked_from=None, port=0)
+        with silence():
+            reply = APP.Panel(self.app, args).reply("teach")
+        self.assertIn("verdict", reply["vision"])
+
+
 class NoRepeatTests(unittest.TestCase):
     """Фото не возвращаются само по себе; вернуть показанные можно только кнопкой."""
 

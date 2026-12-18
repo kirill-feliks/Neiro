@@ -996,6 +996,51 @@ class VisionEngine:
         return array("f", vec.tolist()).tobytes()
 
 
+def vision_status(app):
+    """Почему «зрение» (MobileCLIP) работает или не работает. Ничего тяжёлого не запускает."""
+    import importlib.util
+    store, db = app.store, app.store.db
+    out = {"numpy": importlib.util.find_spec("numpy") is not None,
+           "onnxruntime": importlib.util.find_spec("onnxruntime") is not None,
+           "model_path": str(app.vision_model), "model_file": Path(app.vision_model).is_file()}
+    out["embedded"] = db.execute("SELECT COUNT(*) FROM vision_embeddings WHERE model_id=?",
+                                 (VisionEngine.MODEL_ID,)).fetchone()[0]
+    out["rated_total"] = db.execute(
+        "SELECT COUNT(DISTINCT path) FROM ratings WHERE path IS NOT NULL "
+        "AND origin IN ('import','manual')").fetchone()[0]
+    out["rated_embedded"] = db.execute(
+        "SELECT COUNT(DISTINCT r.path) FROM ratings r JOIN vision_embeddings v ON v.path=r.path "
+        "WHERE v.model_id=? AND r.origin IN ('import','manual')", (VisionEngine.MODEL_ID,)).fetchone()[0]
+    ranker = store.get("vision_ranker")
+    out["ranker"] = ({"enabled": bool(ranker.get("enabled")), "n": ranker.get("n"),
+                      "metrics": ranker.get("metrics")} if ranker else None)
+    # Человеческий вывод и следующий шаг
+    if not out["numpy"] or not out["onnxruntime"]:
+        out["verdict"] = ("Зрение выключено: не установлен " +
+                          ("numpy" if not out["numpy"] else "onnxruntime") +
+                          ". Без него работают только простые признаки (цвет, резкость).")
+        out["next"] = "Установите пакет в Termux (для onnxruntime ищите python-onnxruntime в tur-repo)."
+    elif not out["model_file"]:
+        out["verdict"] = "Нет файла визуальной модели."
+        out["next"] = f"Положите ONNX-файл MobileCLIP-S2 сюда: {out['model_path']}"
+    elif out["rated_total"] and out["rated_embedded"] < out["rated_total"] * 0.8:
+        out["verdict"] = (f"Зрение включено, но проанализировано {out['rated_embedded']} из "
+                          f"{out['rated_total']} ваших оценённых фото.")
+        out["next"] = "Откройте «⚙ Дополнительно» → «👁 Построить визуальный индекс» (долго, идёт в фоне)."
+    elif ranker is None:
+        out["verdict"] = "Фото проанализированы, визуальная модель ещё не обучалась."
+        out["next"] = "Нужно хотя бы по 12 лайков и дизлайков среди проанализированных фото."
+    else:
+        m = ranker.get("metrics") or {}
+        pair = m.get("pairwise")
+        out["verdict"] = ("Зрение работает" if ranker.get("enabled") else
+                          "Зрение пока не лучше случайного") + \
+                         (f": ранжирование {pair:.0%}" if pair is not None else "")
+        out["next"] = ("" if ranker.get("enabled") else
+                       "Модель не прошла проверку (нужно ≥56%) и поэтому не влияет на результат.")
+    return out
+
+
 def get_vision(app):
     if app.vision is not None:
         return app.vision
@@ -2840,6 +2885,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 </div>
 <div id="stats">загрузка…</div>
 <div id="train_box" style="color:#93a0bb;font-size:13px;margin:4px 2px;white-space:pre-line"></div>
+<div id="vision_box" style="color:#93a0bb;font-size:12px;margin:4px 2px;white-space:pre-line"></div>
 <div id="warn" style="color:#ffc857;font-size:13px;margin:4px 2px"></div>
 <div class="row one"><button data-act="autopilot" class="yes">🚀 Автопилот: скан → учёба → прогнозы</button></div>
 <div class="row"><input id="best_count" type="number" min="1" max="500" value="50"
@@ -3013,6 +3059,7 @@ function show(d){
   if(t.new_since>0)x+='\\n⚠ Новых оценок после обучения: '+t.new_since+' — нажмите «Обучить»';
   $('train_box').textContent=x;drawProgress(t)}
  $('warn').textContent=d.warn||'';
+ if(d.vision){const v=d.vision;$('vision_box').textContent='👁 '+v.verdict+(v.next?'\\n→ '+v.next:'')}
  for(const id of ['v_all','v_liked','v_disliked'])$(id).className=mode==id?'on':'';
  if(d.folders){fill($('focus'),'🔎 Искать во всех папках',d.focus_folders||d.folders,
    pendingRequests>1?$('focus').value:d.focus);
@@ -3530,6 +3577,7 @@ class Panel:
             warn = (f"Модель пока слабая (ранжирование {info['pairs']:.0%}, 50% = случайно): "
                     "прогнозы ориентировочные, это не «объективная красота».")
         return {"mode": mode, "stats": stats, "msg": msg, "item": item, "train": info, "warn": warn,
+                "vision": self.vision_info(),
                 "coach": self.coach(info),
                 "auto": self.auto_info(mode) if auto else None,
                 "state": self.state_label(), "best_scope": self.best_scope,
@@ -3553,6 +3601,16 @@ class Panel:
         return self.app.store.db.execute(
             "SELECT COUNT(*) FROM photos WHERE feats IS NULL AND path>=? AND path<?",
             (lo, hi)).fetchone()[0]
+
+    def vision_info(self):
+        cache = getattr(self, "_vision_cache", None)
+        if cache is None or time.time() - cache[0] > 30:
+            try:
+                cache = (time.time(), vision_status(self.app))
+            except Exception:                      # диагностика не должна ломать показ фото
+                cache = (time.time(), None)
+            self._vision_cache = cache
+        return cache[1]
 
     def percentile(self, score):
         """Какую долю фото галереи эта оценка обгоняет. Прогнозы модели сжаты к середине шкалы,
