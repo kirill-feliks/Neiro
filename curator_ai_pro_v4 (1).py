@@ -2541,7 +2541,8 @@ class Panel:
         elif mode == "best" and not self.model:
             msg = msg or "Сначала поставьте несколько своих оценок и обучите модель — тогда появится рейтинг лучших фото."
         elif mode == "best" and not item:
-            msg = msg or "Пока нет новых фото с прогнозом от 6/10. Оцените ещё фотографии или добавьте новые."
+            msg = msg or (f"Пока нет новых фото с прогнозом от {self.min_score:.1f}/10. "
+                          "Оцените ещё фотографии или уменьшите порог.")
         return {"stats": stats, "msg": msg, "item": item,
                 "folders": self.folders(),
                 "folder_counts": {name: count for name, count in self.folder_rows},
