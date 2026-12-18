@@ -327,6 +327,12 @@ class TagModeTests(unittest.TestCase):
         self.assertNotIn("c1_1.jpg", manifest)
         self.assertNotIn("/tag/c", self.hits)
 
+    def test_zero_means_no_limit_on_tags_and_galleries(self):
+        _stats, manifest, _files = self.run_tags(per_tag=0, max_tags=0)
+        for name in ("a1", "a2", "a3", "b1", "c1"):     # a3 и тег c раньше отсекались лимитами
+            self.assertIn(f"{name}_1.jpg", manifest)
+        self.assertNotIn("/gallery/related", self.hits)
+
     def test_max_photos_limit_still_applies(self):
         stats, _m, files = self.run_tags(max_photos=5)
         self.assertEqual(len(files), 5)
@@ -335,6 +341,90 @@ class TagModeTests(unittest.TestCase):
         self.assertTrue(H.looks_like_tag_index("https://www.example.com/tag/"))
         self.assertTrue(H.looks_like_tag_index("https://example.com/categories/x"))
         self.assertFalse(H.looks_like_tag_index("https://example.com/gallery/1"))
+
+
+def build_viewer_site():
+    """Галерея, где в списке только маленькие превью, а крупный кадр лежит на странице самого фото."""
+    def page(body, head=""):
+        return ("text/html", f"<html><head>{head}</head><body>{body}</body></html>".encode())
+
+    files = {"/robots.txt": ("text/plain", b"User-agent: *\nAllow: /\n"),
+             "/tag/": page('<a href="/tag/a">a</a>'),
+             "/tag/a": page('<a href="/g/x"><img src="/t/x.jpg"></a>')}
+    thumbs = "".join(f'<a href="/g/x/photo/{i}"><img src="/t/x{i}.jpg"></a>' for i in (1, 2, 3))
+    files["/g/x"] = page(thumbs + '<a href="/g/other/photo/1"><img src="/t/o.jpg"></a>')
+    seed = iter(range(2000, 3000))
+    for i in (1, 2, 3):
+        files[f"/g/x/photo/{i}"] = page(
+            f'<img src="/full/x{i}.jpg"><a href="/g/x/photo/{i % 3 + 1}"><img src="/t/x{i % 3 + 1}.jpg"></a>',
+            head=f'<meta property="og:image" content="/full/x{i}.jpg">')
+        files[f"/full/x{i}.jpg"] = ("image/jpeg", noise_image(next(seed)))
+        files[f"/t/x{i}.jpg"] = ("image/jpeg", noise_image(next(seed), size=(90, 90)))
+    files["/t/x.jpg"] = ("image/jpeg", noise_image(next(seed), size=(90, 90)))
+    files["/t/o.jpg"] = ("image/jpeg", noise_image(next(seed), size=(90, 90)))
+    files["/g/other/photo/1"] = page('<img src="/full/o1.jpg">')
+    files["/full/o1.jpg"] = ("image/jpeg", noise_image(next(seed)))
+    hits = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            hits.append(self.path)
+            item = files.get(self.path.split("?")[0])
+            if not item:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", item[0])
+            self.send_header("Content-Length", str(len(item[1])))
+            self.end_headers()
+            self.wfile.write(item[1])
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, hits
+
+
+class ViewerPageTests(unittest.TestCase):
+    """«Нажать на фото»: берём крупный кадр со страницы фото, а не превью из списка."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server, cls.hits = build_viewer_site()
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def run_it(self):
+        self.hits.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "Harvest" / "site"
+            stats = H.harvest(self.base + "/tag/", out, max_photos=200, delay=0, min_side=300,
+                              min_bytes=1000, allow_local=True, log=lambda *_: None,
+                              tags=True, per_tag=0, max_tags=0, max_pages=100)
+            manifest = (out / H.MANIFEST).read_text(encoding="utf-8")
+            sizes = []
+            for p in out.glob("*.jpg"):
+                with H.Image.open(p) as im:
+                    sizes.append(min(im.size))
+        return stats, manifest, sizes
+
+    def test_full_size_photos_come_from_the_photo_pages(self):
+        stats, manifest, sizes = self.run_it()
+        for i in (1, 2, 3):
+            self.assertIn(f"/full/x{i}.jpg", manifest)
+        self.assertEqual(stats["saved"], 3)
+        self.assertTrue(all(side >= 300 for side in sizes))       # ни одного превью
+
+    def test_similar_galleries_are_not_followed(self):
+        self.run_it()
+        self.assertNotIn("/g/other/photo/1", self.hits)
+        self.assertNotIn("/full/o1.jpg", self.hits)
 
 
 class HelperTests(unittest.TestCase):

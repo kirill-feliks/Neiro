@@ -2879,7 +2879,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="card" id="harvest_card"><b>🌐 Сбор фото с сайтов</b>
 <textarea id="h_links" rows="3" placeholder="Ссылки на сайты или категории (по одной в строке)"
  style="width:100%;margin:6px 0;background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:10px;padding:8px;font-size:14px"></textarea>
-<div class="row"><input id="h_count" type="number" min="1" max="2000" value="100" title="Сколько фото оставить с каждой ссылки">
+<div class="row"><input id="h_count" type="number" min="1" max="5000" value="100" title="Сколько фото оставить с каждой ссылки">
 <button id="h_start" class="yes">🌐 Собрать</button></div>
 <div id="h_state" style="font-size:12px;color:#ffc857;min-height:16px"></div>
 <div class="row"><button id="h_stop">⏹ Остановить сбор</button></div>
@@ -3283,7 +3283,7 @@ class Panel:
             return "Вставьте хотя бы одну ссылку, начинающуюся с http:// или https://."
         links = links[:self.HARVEST_LINKS]
         try:
-            number = max(1, min(int(data.get("count", 100)), 2000))
+            number = max(1, min(int(data.get("count", 100)), 5000))
         except (TypeError, ValueError):
             number = 100
         script = Path(__file__).resolve().parent / "neiro_harvest.py"
