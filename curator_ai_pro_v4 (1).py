@@ -1023,6 +1023,8 @@ def vision_status(app):
     out["rated_embedded"] = db.execute(
         "SELECT COUNT(DISTINCT r.path) FROM ratings r JOIN vision_embeddings v ON v.path=r.path "
         "WHERE v.model_id=? AND r.origin IN ('import','manual')", (VisionEngine.MODEL_ID,)).fetchone()[0]
+    saved = store.get("diag_report")
+    out["diag"] = saved.get("text") if isinstance(saved, dict) else None
     ranker = store.get("vision_ranker")
     out["ranker"] = ({"enabled": bool(ranker.get("enabled")), "n": ranker.get("n"),
                       "metrics": ranker.get("metrics")} if ranker else None)
@@ -1053,6 +1055,102 @@ def vision_status(app):
         out["next"] = ("" if ranker.get("enabled") else
                        "Модель не прошла проверку (нужно ≥56%) и поэтому не влияет на результат.")
     return out
+
+
+def data_diagnosis(app):
+    """Что мешает модели: шум в оценках, перекос классов, здоровье визуальных признаков.
+
+    Ничего не меняет: только читает базу и пишет отчёт (показывается в панели под «👁»).
+    """
+    store, db = app.store, app.store.db
+    lines = []
+    rows = db.execute("SELECT score,origin,dhash,path FROM ratings WHERE dhash IS NOT NULL").fetchall()
+    def klass(score):
+        return 1 if score >= LIKE_LINE else 0 if score <= STRONG_MINUS else None
+    counts = {}
+    for score, origin, _h, _p in rows:
+        key = (origin if origin in ("manual", "import") else "other", klass(score))
+        counts[key] = counts.get(key, 0) + 1
+    def n(origin, k):
+        return counts.get((origin, k), 0)
+    middle = sum(v for (o, k), v in counts.items() if k is None)
+    lines.append(f"Оценки: вручную 👍{n('manual', 1)} 👎{n('manual', 0)}, из папок 👍{n('import', 1)} 👎{n('import', 0)}, "
+                 f"средних (4–5) {middle}.")
+    # противоречия: почти одинаковые фото с противоположными оценками
+    unique = {}
+    for score, _o, h, _p in rows:
+        k = klass(score)
+        if k is not None:
+            unique.setdefault(int(h, 16), set()).add(k)
+    hashes = list(unique)
+    parts, size = DUP_DISTANCE + 1, 64 // (DUP_DISTANCE + 1)
+    mask = (1 << size) - 1
+    buckets = [{} for _ in range(parts)]
+    for i, value in enumerate(hashes):
+        for idx in range(parts):
+            chunk = (value >> (idx * size)) & mask if idx < parts - 1 else value >> (idx * size)
+            buckets[idx].setdefault(chunk, []).append(i)
+    pairs, conflicts = set(), 0
+    for bucket in buckets:
+        for members in bucket.values():
+            if len(members) < 2 or len(members) > 400:
+                continue
+            for a in range(len(members)):
+                for b in range(a + 1, len(members)):
+                    i, j = members[a], members[b]
+                    if (i, j) in pairs or hamming(hashes[i], hashes[j]) > DUP_DISTANCE:
+                        continue
+                    pairs.add((i, j))
+                    if unique[hashes[i]] != unique[hashes[j]] or len(unique[hashes[i]]) > 1:
+                        conflicts += 1
+    share = 100 * conflicts / len(pairs) if pairs else 0
+    identical = sum(len(v) > 1 for v in unique.values())
+    lines.append(f"Противоречия: одинаковых фото с разными оценками {identical}; почти одинаковых пар {len(pairs)}, "
+                 f"из них с противоположными оценками {conflicts} ({share:.0f}%). "
+                 "Чем больше противоречий, тем ниже потолок точности.")
+    # визуальные признаки
+    try:
+        import numpy as np
+        emb = db.execute(
+            "SELECT v.embedding,r.score,r.origin FROM vision_embeddings v JOIN ratings r ON r.path=v.path "
+            "WHERE v.model_id=? AND r.origin IN ('manual','import') LIMIT 6000", (VisionEngine.MODEL_ID,)).fetchall()
+    except ImportError:
+        emb = []
+        np = None
+    samples = []
+    if np is not None:
+        for blob, score, origin in emb:
+            vec = np.frombuffer(blob, dtype=np.float32)
+            k = klass(score)
+            if vec.size == 512 and np.isfinite(vec).all() and k is not None and np.linalg.norm(vec) > 1e-9:
+                samples.append((vec / np.linalg.norm(vec), k, origin))
+    if len(samples) >= 200:
+        x = np.asarray([row[0] for row in samples], dtype=np.float32)
+        y = np.asarray([row[1] for row in samples])
+        rng = np.random.default_rng(1)
+        idx = rng.choice(len(x), min(len(x), 1500), replace=False)
+        sub = x[idx]
+        sim = sub @ sub.T
+        np.fill_diagonal(sim, -1)
+        random_cos = float(np.mean(sim[sim > -1]))
+        nearest = np.argmax(sim, axis=1)
+        same = float(np.mean(y[idx][nearest] == y[idx]))
+        p = float(y[idx].mean())
+        chance = p * p + (1 - p) * (1 - p)
+        lines.append(f"Визуальные признаки: средняя схожесть случайных фото {random_cos:.2f} "
+                     "(около 1,0 было бы признаком сломанных векторов). "
+                     f"Ближайший сосед по виду имеет ту же оценку в {same:.0%} случаев (случайно было бы {chance:.0%}).")
+        for origin, label in (("manual", "только ваши оценки"), ("import", "только оценки из папок")):
+            part = [(r[0], r[1], 1.0, i) for i, r in enumerate(samples) if r[2] == origin]
+            if len(part) >= 200 and sum(r[1] for r in part) >= 20 and sum(1 - r[1] for r in part) >= 20:
+                cv = _vision_cv(part)
+                if cv:
+                    lines.append(f"  Визуальная модель, {label}: {cv['pairwise']:.0%} (по целым сериям).")
+    else:
+        lines.append("Визуальных признаков для проверки пока мало (нужно ≥200 оценённых фото).")
+    report = "\n".join(lines)
+    store.put("diag_report", {"ts": time.time(), "text": report})
+    return report
 
 
 def get_vision(app):
@@ -2726,6 +2824,9 @@ def _run_job_locked(app, args, act, store, count, before, message):
         if result and result["left"]:
             message += (f" В папке ещё {result['left']} не учтённых фото: нажмите ту же кнопку "
                         "ещё раз, чтобы добавить следующую порцию (по {} штук).".format(IMPORT_BATCH))
+    elif act == "diag":
+        set_status("Проверяю данные и визуальные признаки…")
+        message = "Проверка данных готова: отчёт под строкой «👁».\n" + data_diagnosis(app)
     elif act == "vision":
         vision_index(app)
         message = "Визуальный индекс MobileCLIP-S2 готов."
@@ -2985,6 +3086,7 @@ title="Сколько фото сохранить">
 <div class="row"><button data-act="scan">🔄 Найти новые фото и папки</button>
 <button data-act="import">❤️ Учить на папках</button>
 <button data-act="vision">👁 Построить визуальный индекс</button>
+<button data-act="diag">🩺 Проверить данные</button>
 <button data-act="self">🤖 Самообучение</button>
 <button data-act="train">🧠 Обучить</button>
 <button data-act="pick">⭐ Отобрать лучшие</button>
@@ -3024,6 +3126,7 @@ const helpText=b=>{
  if(b.dataset.act==='autopilot')return 'Автопилот: по очереди сканирует новые фото, учится на ваших Liked/Disliked, обучает модель и считает прогноз для всей галереи. Потом откройте «Лучшие фото». Оценки и оригиналы не удаляются.';
  if(b.dataset.act==='scan')return 'Найти новые фото и папки: быстро досканирует галерею (например, после парсера) и обновит список папок.';
  if(b.dataset.act==='import')return 'Учить на папках: импортирует настроенные папки лайков и дизлайков. Для старта используй выбранную папку Liked.';
+ if(b.dataset.act==='diag')return 'Проверка данных: ищет противоречия в оценках и проверяет, здоровы ли визуальные признаки. Ничего не меняет, около минуты.';
  if(b.dataset.act==='vision')return 'Визуальный индекс: строит MobileCLIP-признаки для оценённых фото. Уже готовые векторы берутся из кэша.';
  if(b.dataset.act==='self')return 'Самообучение: осторожно улучшает модель по её уверенным прогнозам. Не заменяет твои оценки.';
  if(b.dataset.act==='train')return 'Обучить: переобучает персональную модель на сохранённых оценках. Для разделения классов нужны и лайки, и дизлайки.';
@@ -3139,7 +3242,7 @@ function show(d){
   if(t.new_since>0)x+='\\n⚠ Новых оценок после обучения: '+t.new_since+' — нажмите «Обучить»';
   $('train_box').textContent=x;drawProgress(t)}
  $('warn').textContent=d.warn||'';
- if(d.vision){const v=d.vision;$('vision_box').textContent='👁 '+v.verdict+(v.next?'\\n→ '+v.next:'')}
+ if(d.vision){const v=d.vision;$('vision_box').textContent='👁 '+v.verdict+(v.next?'\\n→ '+v.next:'')+(v.diag?'\\n\\n🩺 '+v.diag:'')}
  for(const id of ['v_all','v_liked','v_disliked'])$(id).className=mode==id?'on':'';
  if(d.folders){fill($('focus'),'🔎 Искать во всех папках',d.focus_folders||d.folders,
    pendingRequests>1?$('focus').value:d.focus);
@@ -3495,7 +3598,7 @@ class Panel:
                 pass
             text = text or "Работаю"
         names = {"scan": "поиск новых фото", "import": "учёба на папках", "train": "обучение", "train-quick": "быстрое дообучение",
-                 "self": "самообучение", "vision": "визуальный индекс", "pick": "отбор лучших",
+                 "self": "самообучение", "diag": "проверка данных", "vision": "визуальный индекс", "pick": "отбор лучших",
                  "save-best": "сохранение лучших", "scores": "прогнозы", "liked-search": "поиск по лайкам"}
         waiting = [names.get(a, a) for a, _extra in self.waiting]
         return {"job": text, "done": self.done, "state": self.state_label(),

@@ -352,6 +352,33 @@ class VisionProfileTests(unittest.TestCase):
                  APP.pack([0.0] * len(APP.NAMES)), 1, float(index),
                  None, origin, APP.FEATURE_VERSION))
 
+    def test_data_diagnosis_counts_conflicting_near_duplicates(self):
+        from types import SimpleNamespace
+        shared = f"{12345:016x}"
+        with self.store.db:
+            for i, score in enumerate((9.0, 1.0)):       # одно фото, две противоположные оценки
+                self.store.db.execute(
+                    "INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (f"c{i}", shared, f"/safe-test/dup_{i}.jpg", score,
+                     APP.pack([0.0] * len(APP.NAMES)), 1, float(i), None, "manual", APP.FEATURE_VERSION))
+            self.store.db.execute(
+                "INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)",
+                ("far", f"{(1 << 63) + 99:016x}", "/safe-test/far.jpg", 9.0,
+                 APP.pack([0.0] * len(APP.NAMES)), 1, 3.0, None, "manual", APP.FEATURE_VERSION))
+        report = APP.data_diagnosis(SimpleNamespace(store=self.store))
+        self.assertIn("одинаковых фото с разными оценками 1", report)
+        self.assertEqual(self.store.get("diag_report")["text"], report)
+        self.assertIn("Визуальных признаков для проверки пока мало", report)
+
+    def test_data_diagnosis_reports_visual_health(self):
+        from types import SimpleNamespace
+        for i in range(240):
+            self.add_rating_embedding(i, 9.0 if i % 2 == 0 else 1.0)
+        report = APP.data_diagnosis(SimpleNamespace(store=self.store))
+        self.assertIn("Ближайший сосед по виду имеет ту же оценку", report)
+        self.assertIn("средняя схожесть случайных фото", report)
+        self.assertIn("только ваши оценки", report)
+
     def test_dedicated_liked_search_isolated_from_legacy_ratings(self):
         source = APP_FILE.read_text(encoding="utf-8")
         start = source.index("def liked_only_search(")
