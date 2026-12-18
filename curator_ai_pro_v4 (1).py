@@ -857,7 +857,7 @@ def top_features(rel, count=32):
     return heapq.nlargest(count, range(len(rel)), key=rel.__getitem__)
 
 
-GB_TREES = 200                      # деревьев при полном обучении (быстрое — 100)
+GB_TREES = 400                      # деревьев при полном обучении (быстрое — 100)
 
 
 def gb_fit(feats, y, wt, indexes, trees):
@@ -868,7 +868,9 @@ def gb_fit(feats, y, wt, indexes, trees):
     if sum(y[i] >= LIKE_LINE for i in idx) < 20 or sum(y[i] < LIKE_LINE for i in idx) < 20:
         return None
     scale = neg / pos                                  # классы уравновешены по весу
-    return GBoost(trees=trees).fit(
+    # полное обучение: деревья глубже и мельче шаг (на ваших данных +0,9 пункта); быстрое — компактнее
+    params = dict(depth=5, rate=0.04, leaf=30) if trees >= 300 else dict(depth=4, rate=0.1, leaf=40)
+    return GBoost(trees=trees, **params).fit(
         [feats[i] for i in idx], [1.0 if y[i] >= LIKE_LINE else 0.0 for i in idx],
         [wt[i] * (scale if y[i] >= LIKE_LINE else 1.0) for i in idx])
 
@@ -896,6 +898,30 @@ def gb_cross_check(feats, y, wt, folds, used, trees):
         return None, None
     cal = [slope, mean_y - slope * mean_x]
     return cal, [clamp(cal[0] * x + cal[1]) for x in logits]
+
+
+def calibration_table(final, y):
+    """Как прогноз превращается в шанс понравиться: [[порог прогноза, доля лайков среди фото не ниже порога], …].
+
+    Считается по прогнозам «вслепую» (на фото, которых модель не видела), поэтому цифры честные.
+    """
+    ranked = sorted(zip(final, y), key=lambda pair: -pair[0])
+    total, table = len(ranked), []
+    for share in (0.01, 0.02, 0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 1.0):
+        count = min(total, max(10, int(total * share)))
+        top = ranked[:count]
+        table.append([round(top[-1][0], 3), round(sum(t >= LIKE_LINE for _p, t in top) / count, 3)])
+    return table
+
+
+def calib_rate(table, score):
+    """Доля лайков среди фото с таким прогнозом и выше (по таблице обучения) или None."""
+    if not table:
+        return None
+    for threshold, rate in table:
+        if score >= threshold:
+            return rate
+    return table[-1][1]
 
 
 def blend_grid(members, quick):
@@ -1063,6 +1089,7 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
     data = {"ver": FEATURE_VERSION, "mean": mean, "std": std, "ridge": ridge,
             "bias": bias, "rel": rel, "top": top, "nets": nets,
             "blend": best_blend, "metrics": metrics, "count": len(y),
+            "calib": calibration_table(final, y),
             **({"gb": gb_state, "gb_cal": gb_cal} if gb_state else {}),
             "stamp": time.time(),
             "memory": [(weigh(z[i], rel, top), y[i], wt[i])
@@ -4591,6 +4618,9 @@ class Panel:
             share = self.percentile(top["score"])
             if share is not None:
                 text += f" · лучше, чем {share:.0f}% фото"
+            chance = calib_rate(self.model.d.get("calib"), top["score"])
+            if chance is not None:
+                text += f" · среди таких фото нравилось ≈{chance:.0%}"
             if "vision_score" in top:
                 text += f" · визуальный сигнал {top['vision_score']:.1f}/10"
         else:

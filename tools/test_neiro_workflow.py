@@ -2072,6 +2072,25 @@ class GradientTreesTests(unittest.TestCase):
             score, doubt = model.predict(feats)
             self.assertTrue(0.0 <= score <= 10.0 and doubt >= 0.0)
 
+    def test_calibration_turns_a_forecast_into_a_chance_of_liking(self):
+        rnd = random.Random(3)
+        final = [rnd.uniform(0, 10) for _ in range(2000)]
+        y = [9.0 if rnd.random() < p / 12 else 1.0 for p in final]       # чем выше прогноз, тем чаще лайк
+        table = APP.calibration_table(final, y)
+        self.assertEqual(len(table), 9)
+        self.assertGreater(APP.calib_rate(table, 9.8), APP.calib_rate(table, 5.0))
+        self.assertGreater(APP.calib_rate(table, 5.0), APP.calib_rate(table, 0.1) - 0.001)
+        self.assertAlmostEqual(APP.calib_rate(table, -5.0), table[-1][1])     # ниже всех порогов: общая доля
+        self.assertIsNone(APP.calib_rate([], 5.0))
+
+    def test_trained_model_stores_calibration_and_full_training_uses_bigger_trees(self):
+        samples = self.synthetic(300, lambda f: f[0] > 0.5)
+        model = APP.train(None, verbose=False, samples=samples, save=False)
+        self.assertEqual(len(model.d["calib"]), 9)
+        self.assertEqual(APP.GB_TREES, 400)
+        if model.gb is not None:
+            self.assertEqual(model.gb.depth, 5)
+
     def test_blend_grid_matches_the_old_three_way_search_and_adds_a_fourth(self):
         three = list(APP.blend_grid(3, False))
         self.assertEqual(len(three), 66)
