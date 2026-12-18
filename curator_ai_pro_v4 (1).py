@@ -2666,7 +2666,9 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="row one threshold">
 <label for="min_score">Порог для «Лучших» и поиска по лайкам: <output id="min_score_value">8.0</output>/10</label>
 <input id="min_score" type="range" min="0" max="10" step="0.5" value="8">
-<small>Ниже порог — больше совпадений; выше порог — строже отбор.</small>
+<label style="display:block;margin-top:6px"><input type="checkbox" id="best_auto" checked>
+ Авто: показывать лучшие из оставшихся (порог не нужен)</label>
+<small>Модель редко ставит высокие числа, поэтому «Авто» надёжнее. Порог работает, только если «Авто» выключено.</small>
 </div>
 <div id="job"></div><div id="msg"></div>
 <img id="pic" alt="Фото появится здесь" style="display:none"><div id="info">Загрузка фотографии…</div>
@@ -2830,6 +2832,7 @@ function drawProgress(t){
 function show(d){
  if(d.source)$('source_label').textContent='📍 '+d.source.label+' — найдено фото: '+d.source.count+(d.reviewed?' · просмотрено: '+d.reviewed:'');
  if(d.best_scope)$('best_scope').value=d.best_scope;
+ if(typeof d.best_auto==='boolean'){$('best_auto').checked=d.best_auto}
  if(d.focus!==undefined)d_focus_last=d.focus;
  if(d.train){const t=d.train;let x='Оценок: '+t.total+' (👍 '+t.pos+' · 👎 '+t.neg+')';
   if(t.ts)x+='\\nПоследнее обучение: '+t.ts+(t.quick?' (быстрое)':'')+' · на '+t.n+' оценках · угадывает да/нет '+Math.round(t.acc*100)+'% · ранжирование '+Math.round(t.pairs*100)+'%';
@@ -2864,6 +2867,7 @@ function show(d){
 $('focus').onchange=()=>{if(mode==='liked')mode='teach';
  // Список перерисовывается ответами сервера; без этого поздний ответ мог вернуть старую папку.
  call('/folder',{mode,name:$('focus').value}).then(()=>{if(d_focus_last!==undefined)$('focus').value=d_focus_last})};
+$('best_auto').onchange=()=>call('/next',{mode:'best',best_auto:$('best_auto').checked});
 $('best_scope').onchange=()=>call('/next',{mode:'best',best_scope:$('best_scope').value});
 $('liked_search').onclick=()=>{
  const name=$('train_from').value||'Liked';
@@ -2918,6 +2922,7 @@ class Panel:
                        score_data.get("stamp") == self.model.d.get("stamp")
                        and score_data.get("sv") == SCORE_VERSION else {})
         self.best_scope = app.store.get("best_scope", "folder")
+        self.best_auto = bool(app.store.get("best_auto", True))   # топ без жёсткого порога
         self.browse_pos, self.browse_total, self.reviewed = 0, 0, 0
         self.job_act, self.scores_attempt, self.scores_incomplete = "", None, False
         self.worker, self.pending, self.waiting = None, False, []
@@ -3056,6 +3061,7 @@ class Panel:
             items = (list(all_photo_items(self.app)) if self.mode == "best"
                      else list(candidates(self.app)))
         self.scores_incomplete = False
+        self.best_stats = None
         if self.mode == "best" and self.model:
             # Для глобального топа нельзя ранжировать случайные 500 кадров:
             # сначала считаем прогнозы для всего кэша в отдельном процессе.
@@ -3096,10 +3102,21 @@ class Panel:
             # Режим «Лучшие» показывает только верх рейтинга; «спорные»
             # оставляет прежний порядок уверенных/неуверенных прогнозов.
             if self.mode == "best":
-                # Вкус (прогноз) — порог; техническое качество — только фильтр брака.
-                ranked = [i for i in ranked if i["score"] >= self.min_score
-                          and technical_quality(unpack(i["blob"]), i["w"], i["h"])[0]
+                # Техническое качество — только фильтр брака.
+                ranked = [i for i in ranked
+                          if technical_quality(unpack(i["blob"]), i["w"], i["h"])[0]
                           >= MIN_BEST_QUALITY]
+                # Прогнозы модели сжаты к середине шкалы: «8/10» она почти не ставит,
+                # а лучшие из уже показанных расходуются. Значимо ПОРЯДОК, не число.
+                # Авто-режим показывает лучшие из оставшихся; порог — только если он выключен.
+                fresh = [i for i in ranked if i["path"] not in self.seen_best
+                         and i["path"] not in rated_paths and i["key"] not in skipped_keys]
+                self.best_stats = {
+                    "left": len(fresh),
+                    "max": max((i["score"] for i in fresh), default=None),
+                    "above": len([i for i in fresh if i["score"] >= self.min_score])}
+                if not self.best_auto:
+                    ranked = [i for i in ranked if i["score"] >= self.min_score]
             for item in ranked:
                 if item["key"] in skipped_keys:
                     continue
@@ -3198,8 +3215,18 @@ class Panel:
                 msg = msg or ("Рейтинг подготовлен не для всех фото. Дождитесь сканирования "
                               "или нажмите «Обучить».")
             else:
-                msg = msg or (f"Нет фото {where} с прогнозом вкуса от {self.min_score:.1f}/10. "
-                              "Уменьшите порог или оцените ещё фотографии.")
+                st = getattr(self, "best_stats", None) or {}
+                if st.get("left") == 0:
+                    msg = msg or (f"Все подходящие фото {where} уже показаны или оценены. "
+                                  "Оцените неоценённые (🎓) — модель станет точнее — или нажмите "
+                                  "«🔁 Новый круг».")
+                elif st.get("max") is not None and not self.best_auto:
+                    msg = msg or (f"Нет фото {where} с прогнозом от {self.min_score:.1f}/10. "
+                                  f"У оставшихся максимум {st['max']:.1f}/10 "
+                                  f"({st['left']} фото). Снизьте порог или включите «Авто».")
+                else:
+                    msg = msg or (f"Нет фото {where} с прогнозом вкуса от {self.min_score:.1f}/10. "
+                                  "Уменьшите порог или оцените ещё фотографии.")
         elif mode in BROWSE_MODES and not item:
             what = {"v_all": "фотографий", "v_liked": "понравившихся фото",
                     "v_disliked": "отклонённых фото"}[mode]
@@ -3212,6 +3239,7 @@ class Panel:
                     "прогнозы ориентировочные, это не «объективная красота».")
         return {"stats": stats, "msg": msg, "item": item, "train": info, "warn": warn,
                 "state": self.state_label(), "best_scope": self.best_scope,
+                "best_auto": self.best_auto,
                 "source": {"label": self.app.focus or "Вся галерея",
                            "count": browse_total(self.app, "v_all")},
                 "reviewed": self.reviewed,
@@ -3284,6 +3312,12 @@ class Panel:
 
     def reset_browse(self):
         self.browse_pos, self.queue = 0, []
+
+    def set_best_auto(self, data):
+        if isinstance(data.get("best_auto"), bool) and data["best_auto"] != self.best_auto:
+            self.best_auto = data["best_auto"]
+            self.app.store.put("best_auto", self.best_auto)
+            self.queue = []
 
     def set_best_scope(self, data):
         scope = data.get("best_scope")
@@ -3530,6 +3564,8 @@ class Panel:
             except (TypeError, ValueError):
                 number = 50
             extra = ("--scope", scope, "--count", str(number))
+            if self.best_auto:                # топ по рейтингу, а не по сжатой шкале баллов
+                extra += ("--threshold", "0")
         if data["act"] == "new-round":
             n = forget_shown(self.app.store)
             self.queue = []
@@ -3630,6 +3666,7 @@ def serve(app, args):
             route, _, ok = self.query()
             def next_photo(d):
                 panel.set_best_scope(d)
+                panel.set_best_auto(d)
                 return panel.reply(d["mode"], min_score=d.get("min_score"))
             actions = {"/next": next_photo, "/nav": panel.nav,
                        "/rate": panel.rate, "/undo": panel.undo,

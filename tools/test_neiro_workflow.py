@@ -404,6 +404,7 @@ class PanelLogicTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_threshold_changes_best_results_and_is_persisted(self):
+        self.panel.best_auto = False                         # ручной порог
         low = self.panel.reply("best", min_score=0)
         self.assertIsNotNone(low["item"])
         high = self.panel.reply("best", min_score=10)
@@ -412,6 +413,29 @@ class PanelLogicTests(unittest.TestCase):
         self.assertEqual(self.app.store.get("panel_min_score"), 10.0)
         again = APP.Panel(self.app, self.args)               # «перезапуск»
         self.assertEqual(again.min_score, 10.0)
+
+    def test_auto_best_shows_top_even_when_threshold_is_unreachable(self):
+        """Прогнозы сжаты к середине шкалы: «Авто» не должно зависеть от порога 7–10."""
+        self.assertTrue(self.panel.best_auto)
+        reply = self.panel.reply("best", min_score=10)
+        self.assertIsNotNone(reply["item"])
+        scores = [i["score"] for i in self.panel.queue]
+        self.assertEqual(scores, sorted(scores, reverse=True))   # лучшие первыми
+
+    def test_auto_switch_persists_and_manual_mode_explains_the_maximum(self):
+        self.panel.set_best_auto({"best_auto": False})
+        self.assertFalse(APP.Panel(self.app, self.args).best_auto)
+        reply = self.panel.reply("best", min_score=10)
+        self.assertIsNone(reply["item"])
+        self.assertIn("максимум", reply["msg"])
+        self.assertIn("Авто", reply["msg"])
+
+    def test_save_best_in_auto_mode_ignores_the_threshold(self):
+        self.panel.min_score = 9.5
+        with mock.patch.object(APP.subprocess, "Popen") as popen:
+            self.panel.act({"mode": "best", "act": "save-best", "count": 5})
+        command = popen.call_args[0][0]
+        self.assertEqual(command[len(command) - 1 - command[::-1].index("--threshold") + 1], "0")
 
     def test_background_jobs_use_the_slider_threshold_not_the_cli_default(self):
         self.panel.min_score = 8.5
