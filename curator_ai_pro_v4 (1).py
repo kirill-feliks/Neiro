@@ -2577,6 +2577,11 @@ def _run_job_locked(app, args, act, store, count, before, message):
     elif act == "train":
         if not train(store, verbose=False):
             message = "Нужно ≥12 разных оценок, включая плохие."
+    elif act == "train-quick":
+        # Автодообучение каждые N оценок: быстрое и НЕ считается «полным» обучением
+        # (иначе оно сбрасывало шаги «Тренера» и давало несравнимые цифры).
+        if not train(store, quick=True, verbose=False):
+            message = "Нужно ≥12 разных оценок, включая плохие."
     elif act == "self":
         message = self_train(app)
     elif act == "import":
@@ -2618,7 +2623,7 @@ def _run_job_locked(app, args, act, store, count, before, message):
         report(app, open_it=False)
         message = "Графики обновлены: нажмите «Открыть графики»."
     model = load_model(store)
-    if model and act in ("train", "self", "scores"):
+    if model and act in ("train", "train-quick", "self", "scores"):
         app.focus = ""                # прогнозы нужны для всей базы
         score_all(app, model, "Прогнозы", include_rated=True)
         if act == "scores":
@@ -2938,7 +2943,8 @@ function drawProgress(t){
  const today=(t.daily||[]).length?t.daily[t.daily.length-1][1]:0;
  $('kpi').innerHTML='';
  for(const [k,v] of [['Оценок',t.total],['За последний день',today],['👍',t.pos],['👎',t.neg],
-   ['Ранжирование (полное обучение)',last?Math.round(last.pairs*100)+'%':'—']]){
+   ['Ранжирование (полное обучение)',last?Math.round(last.pairs*100)+'%':'—'],
+   ['Среднее по последним '+Math.min(full.length,3),full.length?Math.round(100*full.slice(-3).reduce((a,p)=>a+p.pairs,0)/Math.min(full.length,3))+'%':'—']]){
   const e=document.createElement('span');e.className='kpi';e.innerHTML=k+': <b>'+v+'</b>';$('kpi').appendChild(e)}
  const a=$('ch_acc');a.textContent='';
  a.appendChild(mk('text',{x:2,y:11,fill:'#93a0bb','font-size':10})).textContent='Ранжирование, % — только полные обучения (пунктир = 70%)';
@@ -3133,7 +3139,8 @@ class Panel:
             return {"scan": "Сканирование", "vision": "Индексация", "vision-index": "Индексация",
                     "liked-search": "Индексация", "scores": "Подготовка рейтинга",
                     "pick": "Подготовка рейтинга", "save-best": "Подготовка рейтинга",
-                    "train": "Обучение", "self": "Обучение", "import": "Обучение"
+                    "train": "Обучение", "train-quick": "Быстрое обучение",
+                    "self": "Обучение", "import": "Обучение"
                     }.get(self.job_act, "Работаю")
         return "Ошибка" if self.done.startswith("Ошибка") else "Готово"
 
@@ -3146,7 +3153,7 @@ class Panel:
             except (OSError, UnicodeDecodeError):
                 pass
             text = text or "Работаю"
-        names = {"scan": "поиск новых фото", "import": "учёба на папках", "train": "обучение",
+        names = {"scan": "поиск новых фото", "import": "учёба на папках", "train": "обучение", "train-quick": "быстрое дообучение",
                  "self": "самообучение", "vision": "визуальный индекс", "pick": "отбор лучших",
                  "save-best": "сохранение лучших", "scores": "прогнозы", "liked-search": "поиск по лайкам"}
         waiting = [names.get(a, a) for a, _extra in self.waiting]
@@ -3329,7 +3336,11 @@ class Panel:
             stats += " · отдельный профиль: только лайки"
         elif self.model:
             m = self.model.d["metrics"]
-            stats += f" · класс {m['acc']:.0%} · ранжирование {m['pairs']:.0%}"
+            full = [p for p in (self.app.store.get("train_history", []) or []) if not p.get("quick")]
+            if full:                      # число из полного обучения: оно сопоставимо между собой
+                stats += f" · класс {full[-1]['acc']:.0%} · ранжирование {full[-1]['pairs']:.0%} (полное обучение)"
+            else:
+                stats += f" · класс {m['acc']:.0%} · ранжирование {m['pairs']:.0%}"
         visual = self.app.store.get("vision_ranker")
         if visual and visual.get("model_id") == VisionEngine.MODEL_ID:
             vm = visual.get("metrics", {})
@@ -3382,6 +3393,9 @@ class Panel:
             msg = msg or (f"Нет {what} {where}." + (" Сканирование ещё идёт." if self.busy() else ""))
         info = self.train_info()
         warn = ""
+        full_runs = [p for p in (self.app.store.get("train_history", []) or []) if not p.get("quick")]
+        if full_runs:                      # сравниваем только полные обучения
+            info["pairs"] = full_runs[-1]["pairs"]
         if self.model and info.get("pairs") is not None and info["pairs"] < 0.70:
             warn = (f"Модель пока слабая (ранжирование {info['pairs']:.0%}, 50% = случайно): "
                     "прогнозы ориентировочные, это не «объективная красота».")
@@ -3476,7 +3490,7 @@ class Panel:
             return {"step": 4, "title": "Шаг 4 · Проверьте лучшие (⭐)",
                     "text": "Откройте «⭐ Лучшие фото» и поправьте модель: ошибки ставьте 0–3, "
                             "удачные 8–10.", "done": counts["best"], "of": COACH_BEST}
-        text = ("Цикл готов. Откройте «⚙ Дополнительно» → «🧠 Обучить» (полное, лучше на зарядке), "
+        text = ("Цикл готов (оценки не сбрасываются, пока вы сами не нажмёте «🧠 Обучить»). Откройте «⚙ Дополнительно» → «🧠 Обучить» (полное, лучше на зарядке), "
                 "затем «🤖 Самообучение» (оно оставит изменения, только если улучшат проверку).")
         if len(full) >= 2:
             delta = round((full[-1]["pairs"] - full[-2]["pairs"]) * 100)
@@ -3679,7 +3693,7 @@ class Panel:
                     for name, count in self.folder_rows]
             self.app.store.put("liked_search_scores", {})
             if self.rated % RETRAIN_EVERY == 0 and not self.busy():
-                self.start("train")
+                self.start("train-quick")
             return self.reply(data["mode"])
         if data["score"] == "skip" and data["mode"] in BROWSE_MODES:
             return self.nav({"mode": data["mode"], "dir": 1})   # в просмотре пропуск = «Дальше»
@@ -3721,7 +3735,7 @@ class Panel:
         self.dirty = True
         self.coach_bump(data["mode"])
         if self.rated % RETRAIN_EVERY == 0 and not self.busy():
-            self.start("train")               # Android: обновляем модель реже, в фоне
+            self.start("train-quick")         # Android: быстрое дообучение в фоне
         return self.reply(data["mode"])
 
     def undo(self, data):

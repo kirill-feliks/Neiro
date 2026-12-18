@@ -953,6 +953,36 @@ class ImportBatchTests(unittest.TestCase):
                                 for p in self.top.iterdir()})
 
 
+class AutoRetrainTests(unittest.TestCase):
+    """Автодообучение быстрое и не обнуляет шаги «Тренера»."""
+
+    def test_auto_retrain_uses_the_quick_act_everywhere(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertNotIn('self.start("train")', source)
+        self.assertGreaterEqual(source.count('self.start("train-quick")'), 2)
+
+    def test_quick_training_is_flagged_and_does_not_reset_the_coach(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "JuicyVault"
+            make_gallery(root)
+            app = make_app(Path(tmp), root)
+            scan_quietly(app)
+            train_on_gallery(app)                          # быстрое обучение (quick=True)
+            args = SimpleNamespace(db=str(app.db_path), threshold=7.0, workers=2,
+                                   liked_from=None, port=0)
+            panel = APP.Panel(app, args)
+            history = app.store.get("train_history")
+            self.assertTrue(history and all(p["quick"] for p in history))
+            panel.coach_bump("teach")
+            with silence():
+                APP.train(app.store, quick=True, verbose=False)
+            self.assertEqual(panel.coach_counts()["teach"], 1)   # цикл не сброшен
+            with silence():
+                APP.train(app.store, quick=False, verbose=False)
+            self.assertEqual(panel.coach_counts()["teach"], 0)   # полное обучение закрывает цикл
+            app.store.db.close()
+
+
 class NoRepeatTests(unittest.TestCase):
     """Фото не возвращаются само по себе; вернуть показанные можно только кнопкой."""
 
