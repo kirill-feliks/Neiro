@@ -1100,6 +1100,11 @@ class AutoTrainSchedulerTests(unittest.TestCase):
         self.panel.collect()
         self.assertEqual(self.started, ["train-quick"])
 
+    def test_vision_threads_are_configurable(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertIn("NEIRO_VISION_THREADS", source)
+        self.assertNotIn("opts.intra_op_num_threads = 2\n", source)
+
     def test_start_records_the_rating_count(self):
         source = APP_FILE.read_text(encoding="utf-8")
         self.assertIn('self.app.store.put("autotrain_n"', source)

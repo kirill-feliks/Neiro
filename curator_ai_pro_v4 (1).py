@@ -944,7 +944,13 @@ class VisionEngine:
         if not model_path.is_file():
             raise RuntimeError(f"Не найден ONNX-файл визуальной модели: {model_path}")
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 2
+        # Потоки: по умолчанию до 4 (на телефоне индексация идёт быстрее, чем на 2);
+        # NEIRO_VISION_THREADS=2 вернёт щадящий режим, если телефон сильно греется.
+        try:
+            threads = int(os.environ.get("NEIRO_VISION_THREADS", "") or min(4, os.cpu_count() or 2))
+        except ValueError:
+            threads = 2
+        opts.intra_op_num_threads = max(1, min(threads, 8))
         opts.inter_op_num_threads = 1
         opts.enable_mem_pattern = False
         self.np = np
