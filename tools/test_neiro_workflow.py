@@ -718,6 +718,38 @@ class MissingFilesTests(unittest.TestCase):
         self.assertGreater(same, len(hashes) * 0.9)     # дубли-серии могут чуть сдвинуть
 
 
+class TrainingSetTests(unittest.TestCase):
+    """Обучение не должно «забывать» старые оценки при большой базе."""
+
+    def make_store(self, count):
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE ratings(feats BLOB, score REAL, session INT, dhash TEXT, "
+                   "origin TEXT, ver INT, ts REAL)")
+        blob = APP.pack([0.5] * len(APP.NAMES))
+        rnd = random.Random(3)
+        db.executemany("INSERT INTO ratings VALUES(?,?,?,?,?,?,?)", [
+            (blob, float(i % 10), 1 + i // 500, f"{rnd.getrandbits(64):016x}",
+             "import" if i < 1400 else "panel", APP.FEATURE_VERSION, float(i))
+            for i in range(count)])
+        return SimpleNamespace(db=db)
+
+    def test_full_training_sees_far_more_than_the_old_2500_cap(self):
+        store = self.make_store(4858)
+        self.assertEqual(len(APP.load_samples(store)), 4858)
+
+    def test_quick_training_is_capped_but_spread_over_all_ratings(self):
+        store = self.make_store(4858)
+        quick = APP.load_samples(store, quick=True)
+        self.assertLessEqual(len(quick), APP.MAX_TRAIN_QUICK * 1.1)
+        self.assertGreater(len(quick), APP.MAX_TRAIN_QUICK * 0.8)
+
+    def test_quick_selection_is_stable_for_the_same_ratings(self):
+        store = self.make_store(4000)
+        first = sorted(s[3] for s in APP.load_samples(store, quick=True))
+        again = sorted(s[3] for s in APP.load_samples(store, quick=True))
+        self.assertEqual(first, again)
+
+
 class NoRepeatTests(unittest.TestCase):
     """Фото не возвращаются само по себе; вернуть показанные можно только кнопкой."""
 

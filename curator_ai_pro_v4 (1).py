@@ -71,9 +71,10 @@ STRONG_PLUS, STRONG_MINUS = 7.5, 3.5
 LIKE_LINE = 5.5                # граница «нравится» для метрики точности
 DUP_DISTANCE = 6               # сколько бит dhash могут отличаться у дубля
 MIN_RATINGS = 12               # минимум оценок для первой модели
-MAX_TRAIN = 2500               # потолок выборки (самые свежие)
+MAX_TRAIN = 6000               # потолок полного обучения (самые свежие оценки)
+MAX_TRAIN_QUICK = 2500         # быстрое обучение: равномерная выборка из ВСЕХ оценок
 KNN_MEMORY = 500               # сколько оценок помнит «сосед»
-RETRAIN_EVERY = 10             # Android: реже запускаем тяжёлое обучение
+RETRAIN_EVERY = 40             # Android: реже запускаем тяжёлое обучение
 RELAX_STEP, RELAX_FLOOR = 0.25, 5.5
 BEST_DIR_NAME = "NEIRO_Best"     # сюда КОПИРУЮТСЯ лучшие фото; оригиналы не трогаются
 SCORE_VERSION = 2              # версия смысла кэша прогнозов (2: вкус без штрафа за качество)
@@ -652,12 +653,21 @@ def load_model(store):
     return Model(data) if data and data.get("ver") == FEATURE_VERSION else None
 
 
-def load_samples(store):
-    """Оценки с весами: контраст × свежесть × баланс классов."""
+def load_samples(store, quick=False):
+    """Оценки с весами: контраст × свежесть × баланс классов.
+
+    Раньше брались только последние 2500 оценок, и при большой базе старые оценки
+    (папки Liked/Disliked, первые сессии) выпадали: модель училась на одних «спорных»
+    кадрах из активного обучения, а метрика на них падала. Теперь полное обучение
+    видит до MAX_TRAIN оценок, а быстрое — равномерную по содержимому выборку из всех.
+    """
     rows = store.db.execute(
         "SELECT feats,score,session,dhash,origin FROM ratings "
         "WHERE ver=? ORDER BY ts DESC LIMIT ?",
         (FEATURE_VERSION, MAX_TRAIN)).fetchall()
+    if quick and len(rows) > MAX_TRAIN_QUICK:
+        share = MAX_TRAIN_QUICK / len(rows)       # выбор по содержимому: устойчив к новым оценкам
+        rows = [r for r in rows if zlib.crc32(str(r[3]).encode()) % 10000 < share * 10000]
     newest = max((r[2] for r in rows), default=0)
     liked = sum(r[1] >= LIKE_LINE for r in rows)
     disliked = len(rows) - liked
@@ -699,7 +709,7 @@ def top_features(rel, count=32):
 def train(store, quick=False, verbose=True, samples=None, save=True):
     """Кросс-валидация → выбор регуляризации и долей ансамбля → финал."""
     if samples is None:
-        samples = load_samples(store)
+        samples = load_samples(store, quick)
     scores = [s[1] for s in samples]
     if len(samples) < MIN_RATINGS or max(scores) - min(scores) < 3:
         if verbose:
