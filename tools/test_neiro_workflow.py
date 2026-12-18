@@ -953,13 +953,94 @@ class ImportBatchTests(unittest.TestCase):
                                 for p in self.top.iterdir()})
 
 
+class AutoTrainSchedulerTests(unittest.TestCase):
+    """Автодообучение: по числу новых оценок, по одному, с догоном очереди."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+        train_on_gallery(self.app)
+        args = SimpleNamespace(db=str(self.app.db_path), threshold=7.0, workers=2,
+                               liked_from=None, port=0)
+        self.panel = APP.Panel(self.app, args)
+        self.started = []
+        self.panel.start = lambda act, extra=(): self.started.append(act) or ""
+        self.panel.busy = lambda: False
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+
+    def bump(self, n):
+        """Имитируем n новых оценок: сдвигаем «штамп модели» в прошлое."""
+        count = self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        self.panel.model.d["stamp"] = 0           # все оценки новее модели
+        self.app.store.put("autotrain_n", max(0, count - n))
+
+    def test_gap_grows_with_the_amount_of_data(self):
+        self.assertEqual([APP.retrain_gap(n) for n in (10, 99, 100, 299, 300, 799, 800, 5000)],
+                         [10, 10, 20, 20, 30, 30, APP.RETRAIN_EVERY, APP.RETRAIN_EVERY])
+
+    def test_waits_until_enough_new_ratings(self):
+        total = self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        self.app.store.put("autotrain_n", total)           # только что обучали
+        self.assertFalse(self.panel.autotrain())
+        self.assertEqual(self.started, [])
+
+    def test_starts_quick_training_when_enough_new_ratings(self):
+        total = self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        self.bump(APP.retrain_gap(total))
+        self.assertTrue(self.panel.autotrain())
+        self.assertEqual(self.started, ["train-quick"])
+
+    def test_not_while_busy_or_queued_and_never_two_at_once(self):
+        total = self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        self.bump(APP.retrain_gap(total))
+        self.panel.busy = lambda: True
+        self.assertFalse(self.panel.autotrain())
+        self.panel.busy = lambda: False
+        self.panel.waiting.append(("self", ()))
+        self.assertFalse(self.panel.autotrain())
+        self.assertEqual(self.started, [])
+
+    def test_failed_training_does_not_restart_in_a_loop(self):
+        total = self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        self.panel.model.d["stamp"] = 0                    # модель так и не обновилась
+        self.app.store.put("autotrain_n", total)           # но попытка уже была
+        self.assertFalse(self.panel.autotrain())
+
+    def test_no_model_means_no_autotrain(self):
+        self.panel.model = None
+        self.assertFalse(self.panel.autotrain())
+
+    def test_backlog_is_picked_up_when_a_job_finishes(self):
+        total = self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        with self.app.store.db:               # collect() заново грузит модель: делаем оценки «новее» неё
+            self.app.store.db.execute("UPDATE ratings SET ts=ts+1000000")
+        self.app.store.put("autotrain_n", max(0, total - APP.retrain_gap(total)))
+        self.panel.pending = True
+        self.panel.job_act = "train-quick"
+        self.panel.worker = None
+        self.panel.collect()
+        self.assertEqual(self.started, ["train-quick"])
+
+    def test_start_records_the_rating_count(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertIn('self.app.store.put("autotrain_n"', source)
+
+
 class AutoRetrainTests(unittest.TestCase):
     """Автодообучение быстрое и не обнуляет шаги «Тренера»."""
 
     def test_auto_retrain_uses_the_quick_act_everywhere(self):
         source = APP_FILE.read_text(encoding="utf-8")
         self.assertNotIn('self.start("train")', source)
-        self.assertGreaterEqual(source.count('self.start("train-quick")'), 2)
+        self.assertIn('self.start("train-quick")', source)
+        self.assertGreaterEqual(source.count("self.autotrain()"), 3)   # оценка, оценка в «liked», конец задачи
+        self.assertNotIn("% RETRAIN_EVERY == 0 and not self.busy()", source)
 
     def test_quick_training_is_flagged_and_does_not_reset_the_coach(self):
         with tempfile.TemporaryDirectory() as tmp:

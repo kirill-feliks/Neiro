@@ -76,7 +76,13 @@ MAX_TRAIN = 6000               # потолок полного обучения 
 MAX_TRAIN_QUICK = 2500         # быстрое обучение: равномерная выборка из ВСЕХ оценок
 KNN_MEMORY = 500               # сколько оценок помнит «сосед»
 COACH_TEACH, COACH_BEST = 100, 30   # шаги цикла «Тренера»: оценки в 🎓 и проверки в ⭐
-RETRAIN_EVERY = 40             # Android: реже запускаем тяжёлое обучение
+RETRAIN_EVERY = 40             # Android: реже запускаем тяжёлое обучение (верхняя граница)
+
+
+def retrain_gap(total):
+    """Сколько новых оценок ждать до автодообучения. Пока модель молодая, каждая оценка
+    весит много, поэтому учим чаще; на большой базе реже, чтобы не нагружать телефон."""
+    return 10 if total < 100 else 20 if total < 300 else 30 if total < 800 else RETRAIN_EVERY
 RELAX_STEP, RELAX_FLOOR = 0.25, 5.5
 BEST_DIR_NAME = "NEIRO_Best"     # сюда КОПИРУЮТСЯ лучшие фото; оригиналы не трогаются
 SCORE_VERSION = 3              # версия смысла кэша прогнозов (2: вкус без штрафа за качество)
@@ -2680,7 +2686,9 @@ def _run_job_locked(app, args, act, store, count, before, message):
     model = load_model(store)
     if model and act in ("train", "train-quick", "self", "scores"):
         app.focus = ""                # прогнозы нужны для всей базы
-        score_all(app, model, "Прогнозы", include_rated=True)
+        # Быстрое дообучение считает только неоценённые кадры (из них строится очередь):
+        # ваши оценённые фото модель при показе всё равно считает сама.
+        score_all(app, model, "Прогнозы", include_rated=(act != "train-quick"))
         if act == "scores":
             message = "Прогнозы готовы."
     return message
@@ -3215,6 +3223,9 @@ class Panel:
         self.app.status_file.write_text("Начинаю", encoding="utf-8")
         self.app.store.put("job_done", "Задача прервана, нажмите ещё раз.")
         self.worker = subprocess.Popen(command, stdin=subprocess.DEVNULL)
+        if act in ("train", "train-quick", "self"):
+            self.app.store.put("autotrain_n", self.app.store.db.execute(
+                "SELECT COUNT(*) FROM ratings").fetchone()[0])
         self.pending, self.job_act = True, act
         return ""
 
@@ -3230,6 +3241,27 @@ class Panel:
             self.fresh = True
             if self.waiting:
                 self.start(*self.waiting.pop(0))
+            else:
+                self.autotrain()              # пока шло обучение, накопились новые оценки
+
+    def autotrain(self):
+        """Сама запускает быстрое дообучение, когда набралось достаточно новых оценок.
+
+        Раньше обучение шло только при «оценок кратно 40» и пропадало, если в этот момент
+        что-то работало. Теперь считаем новые оценки с прошлого обучения, а после каждого
+        задания проверяем накопленное. Задания идут строго по одному."""
+        if self.busy() or self.pending or self.waiting or not self.model:
+            return False                      # первую модель создаёт auto_stage/«Обучить»
+        store = self.app.store
+        total = store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        since_stamp = store.db.execute("SELECT COUNT(*) FROM ratings WHERE ts>?",
+                                       (self.model.d.get("stamp", 0),)).fetchone()[0]
+        gap = retrain_gap(total)
+        # второе условие защищает от бесконечных перезапусков, если обучение не удалось
+        if since_stamp < gap or total - int(store.get("autotrain_n", 0) or 0) < gap:
+            return False
+        self.start("train-quick")
+        return True
 
     # ── сбор фото с сайтов (отдельный процесс, базу не трогает: можно параллельно с обучением) ──
     HARVEST_LINKS = 20
@@ -3952,8 +3984,7 @@ class Panel:
                     (name, count + (1 if name.casefold() == label_name else 0))
                     for name, count in self.folder_rows]
             self.app.store.put("liked_search_scores", {})
-            if self.rated % RETRAIN_EVERY == 0 and not self.busy():
-                self.start("train-quick")
+            self.autotrain()
             return self.reply(data["mode"])
         if data["score"] == "skip" and data["mode"] in BROWSE_MODES:
             return self.nav({"mode": data["mode"], "dir": 1})   # в просмотре пропуск = «Дальше»
@@ -3995,8 +4026,7 @@ class Panel:
         self.dirty = True
         self.coach_bump(data["mode"])
         self.record_hit(data["mode"], score)
-        if self.rated % RETRAIN_EVERY == 0 and not self.busy():
-            self.start("train-quick")         # Android: быстрое дообучение в фоне
+        self.autotrain()                      # быстрое дообучение в фоне, когда накопилось достаточно
         return self.reply(data["mode"])
 
     @auto_aware
