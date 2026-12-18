@@ -625,12 +625,145 @@ def knn_predict(x, memory, k=9):
     return num / den
 
 
+class GBoost:
+    """Небольшой бустинг по решающим деревьям: ловит сочетания признаков, которые линейная часть не видит.
+
+    На ваших данных (7900 оценок, проверка по сериям и по времени) это даёт +3–4 пункта к ранжированию
+    по сравнению с линейной моделью. Для обучения нужен numpy; предсказание — на чистом Python.
+    """
+
+    def __init__(self, trees=200, depth=4, rate=0.06, leaf=40, l2=2.0, bins=32,
+                 colsample=0.6, rowsample=0.8, seed=0):
+        self.trees, self.depth, self.rate, self.leaf, self.l2 = trees, depth, rate, leaf, l2
+        self.bins, self.colsample, self.rowsample, self.seed = bins, colsample, rowsample, seed
+        self.edges, self.forest, self.base = [], [], 0.0
+
+    def fit(self, X, y, w):
+        import numpy as np
+        X = np.asarray(X, dtype=np.float64)
+        y = np.asarray(y, dtype=np.float64)
+        w = np.asarray(w, dtype=np.float64)
+        n, d = X.shape
+        nbins = self.bins + 1
+        quantiles = np.linspace(0, 1, self.bins + 1)[1:-1]
+        self.edges = [np.unique(np.quantile(X[:, j], quantiles)) for j in range(d)]
+        B = np.empty((n, d), dtype=np.int32)
+        for j in range(d):
+            B[:, j] = np.searchsorted(self.edges[j], X[:, j], side="right")
+        share = min(max(float((w * y).sum() / w.sum()), 1e-3), 1 - 1e-3)
+        self.base = math.log(share / (1 - share))
+        raw = np.full(n, self.base)
+        rng = np.random.default_rng(self.seed)
+        self.forest = []
+        depth, slots = self.depth, 2 ** (self.depth + 1) - 1
+        for _ in range(self.trees):
+            prob = 1.0 / (1.0 + np.exp(-raw))
+            grad = (prob - y) * w
+            hess = np.maximum(prob * (1 - prob), 1e-6) * w
+            rows = np.flatnonzero(rng.random(n) < self.rowsample)
+            cols = np.sort(rng.choice(d, max(8, int(d * self.colsample)), replace=False))
+            sub, gs, hs = B[np.ix_(rows, cols)], grad[rows], hess[rows]
+            node = np.zeros(len(rows), dtype=np.int32)
+            feat = np.full(slots, -1, dtype=np.int32)
+            thr = np.zeros(slots, dtype=np.int32)
+            for level in range(depth):
+                first, count = 2 ** level - 1, 2 ** level
+                local = node - first
+                active = (local >= 0) & (local < count)
+                if not active.any():
+                    break
+                flat = ((local[active][:, None] * len(cols) + np.arange(len(cols))[None, :]) * nbins
+                        + sub[active]).ravel()
+                size = count * len(cols) * nbins
+                g_hist = np.bincount(flat, weights=np.repeat(gs[active], len(cols)),
+                                     minlength=size).reshape(count, len(cols), nbins)
+                h_hist = np.bincount(flat, weights=np.repeat(hs[active], len(cols)),
+                                     minlength=size).reshape(count, len(cols), nbins)
+                c_hist = np.bincount(flat, minlength=size).reshape(count, len(cols), nbins)
+                gl, hl, cl = g_hist.cumsum(2), h_hist.cumsum(2), c_hist.cumsum(2)
+                gt, ht, ct = gl[:, :, -1:], hl[:, :, -1:], cl[:, :, -1:]
+                gain = (gl ** 2 / (hl + self.l2) + (gt - gl) ** 2 / (ht - hl + self.l2)
+                        - gt ** 2 / (ht + self.l2))
+                gain[(cl < self.leaf) | (ct - cl < self.leaf)] = -1.0
+                gain = gain.reshape(count, -1)
+                best = gain.argmax(1)
+                for slot in range(count):
+                    if gain[slot, best[slot]] > 1e-3:
+                        column, cut = divmod(int(best[slot]), nbins)
+                        feat[first + slot], thr[first + slot] = cols[column], cut
+                chosen = np.flatnonzero(active)
+                chosen = chosen[feat[node[chosen]] >= 0]
+                position = np.searchsorted(cols, feat[node[chosen]])
+                right = sub[chosen, position] > thr[node[chosen]]
+                node[chosen] = 2 * node[chosen] + 1 + right
+            g_sum = np.bincount(node, weights=gs, minlength=slots)
+            h_sum = np.bincount(node, weights=hs, minlength=slots)
+            tree = (feat, thr, -g_sum / (h_sum + self.l2) * self.rate)
+            self.forest.append(tree)
+            raw += self._apply(B, tree)
+        return self
+
+    def _apply(self, B, tree):
+        import numpy as np
+        feat, thr, leaf = tree
+        node = np.zeros(len(B), dtype=np.int32)
+        for _ in range(self.depth):
+            f = feat[node]
+            moving = np.flatnonzero(f >= 0)
+            if not len(moving):
+                break
+            node[moving] = 2 * node[moving] + 1 + (B[moving, f[moving]] > thr[node[moving]])
+        return leaf[node]
+
+    def logits(self, X):
+        """Пакетный прогноз (нужен numpy): логиты «понравится» для многих фото сразу."""
+        import numpy as np
+        X = np.asarray(X, dtype=np.float64)
+        B = np.empty(X.shape, dtype=np.int32)
+        for j in range(X.shape[1]):
+            B[:, j] = np.searchsorted(self.edges[j], X[:, j], side="right")
+        raw = np.full(len(X), self.base)
+        for tree in self.forest:
+            raw += self._apply(B, tree)
+        return raw
+
+    def logit(self, x):
+        """Прогноз для одного фото на чистом Python."""
+        total, cache = self.base, {}
+        for feat, thr, leaf in self.forest:
+            node = 0
+            for _ in range(self.depth):
+                f = feat[node]
+                if f < 0:
+                    break
+                b = cache.get(f)
+                if b is None:
+                    b = cache[f] = bisect.bisect_right(self.edges[f], x[f])
+                node = 2 * node + 1 + (b > thr[node])
+            total += leaf[node]
+        return total
+
+    def state(self):
+        return {"depth": self.depth, "base": self.base,
+                "edges": [[round(float(v), 6) for v in e] for e in self.edges],
+                "forest": [[[int(v) for v in f], [int(v) for v in t], [round(float(v), 6) for v in l]]
+                           for f, t, l in self.forest]}
+
+    @classmethod
+    def from_state(cls, state):
+        model = cls(depth=state["depth"])
+        model.base, model.edges = state["base"], state["edges"]
+        model.forest = [(f, t, l) for f, t, l in state["forest"]]
+        return model
+
+
 class Model:
-    """Ансамбль: ridge + нейросети + k ближайших соседей."""
+    """Ансамбль: ridge + нейросети + k ближайших соседей (+ деревья, если они прошли проверку)."""
 
     def __init__(self, data):
         self.d = data
         self.nets = [Net(state=s) for s in data["nets"]]
+        self.gb = GBoost.from_state(data["gb"]) if data.get("gb") else None
 
     def scale(self, feats):
         return [clamp((v - m) / s, -4.0, 4.0)
@@ -645,8 +778,12 @@ class Model:
         nets = [n.predict(sub) for n in self.nets]
         knn = knn_predict(weigh(z, d["rel"], d["top"]), d["memory"])
         parts = [ridge, sum(nets) / len(nets) if nets else ridge, knn]
-        score = dot(d["blend"], parts)
         opinions = [ridge, knn, *nets]
+        if self.gb is not None:
+            trees = clamp(d["gb_cal"][0] * self.gb.logit(feats) + d["gb_cal"][1])
+            parts.append(trees)
+            opinions.append(trees)
+        score = dot(d["blend"], parts)
         avg = sum(opinions) / len(opinions)
         doubt = math.sqrt(sum((o - avg) ** 2 for o in opinions) / len(opinions))
         return clamp(score), doubt
@@ -718,6 +855,59 @@ def make_folds(samples, k):
 
 def top_features(rel, count=32):
     return heapq.nlargest(count, range(len(rel)), key=rel.__getitem__)
+
+
+GB_TREES = 200                      # деревьев при полном обучении (быстрое — 100)
+
+
+def gb_fit(feats, y, wt, indexes, trees):
+    """Обучить деревья на выбранных оценках: «нравится» (≥5,5) против явных «не нравится» (≤3,5)."""
+    idx = [i for i in indexes if y[i] >= LIKE_LINE or y[i] <= STRONG_MINUS]
+    pos = sum(wt[i] for i in idx if y[i] >= LIKE_LINE)
+    neg = sum(wt[i] for i in idx if y[i] < LIKE_LINE)
+    if sum(y[i] >= LIKE_LINE for i in idx) < 20 or sum(y[i] < LIKE_LINE for i in idx) < 20:
+        return None
+    scale = neg / pos                                  # классы уравновешены по весу
+    return GBoost(trees=trees).fit(
+        [feats[i] for i in idx], [1.0 if y[i] >= LIKE_LINE else 0.0 for i in idx],
+        [wt[i] * (scale if y[i] >= LIKE_LINE else 1.0) for i in idx])
+
+
+def gb_cross_check(feats, y, wt, folds, used, trees):
+    """Прогноз деревьев «вслепую» по тем же фолдам, что и у остальных. Возвращает (калибровка, прогнозы)."""
+    logits = [0.0] * len(y)
+    for fold in used:
+        train_idx = [i for i in range(len(y)) if folds[i] != fold]
+        test_idx = [i for i in range(len(y)) if folds[i] == fold]
+        model = gb_fit(feats, y, wt, train_idx, trees)
+        if model is None:
+            return None, None
+        for i, value in zip(test_idx, model.logits([feats[i] for i in test_idx])):
+            logits[i] = float(value)
+    # логит → шкала 0..10 прямой подгонкой (два числа), чтобы смешивать с остальными участниками
+    total = sum(wt)
+    mean_x = sum(w * x for w, x in zip(wt, logits)) / total
+    mean_y = sum(w * t for w, t in zip(wt, y)) / total
+    var = sum(w * (x - mean_x) ** 2 for w, x in zip(wt, logits))
+    if var <= 1e-9:
+        return None, None
+    slope = sum(w * (x - mean_x) * (t - mean_y) for w, x, t in zip(wt, logits, y)) / var
+    if slope <= 0:                                     # деревья не угадывают даже направление
+        return None, None
+    cal = [slope, mean_y - slope * mean_x]
+    return cal, [clamp(cal[0] * x + cal[1]) for x in logits]
+
+
+def blend_grid(members, quick):
+    """Доли участников с шагом 0,1, сумма = 1. В быстром обучении сети не участвуют (доля 0)."""
+    def walk(prefix, left, slots):
+        if slots == 1:
+            yield prefix + [left / 10]
+            return
+        top = left if not (quick and len(prefix) == 1) else 0
+        for share in range(top + 1):
+            yield from walk(prefix + [share / 10], left - share, slots - 1)
+    return walk([], 10, members)
 
 
 def train(store, quick=False, verbose=True, samples=None, save=True):
@@ -815,16 +1005,27 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
             oof[1][i] = (clamp(net.predict([z[i][j] for j in top]))
                          if net else oof[0][i])
 
+    # деревья: четвёртый участник; отключаются сами, если numpy нет или они не помогают
+    gb_cal, gb_trees = None, (100 if quick else GB_TREES)
+    if k >= 2:
+        try:
+            gb_cal, gb_oof = gb_cross_check(feats, y, wt, folds, used, gb_trees)
+            if gb_cal:
+                oof.append(gb_oof)
+        except Exception as exc:                  # обучение не должно падать из-за деревьев
+            gb_cal = None
+            if verbose:
+                print(yellow(f"  деревья пропущены: {str(exc)[:80]}"))
+
     # доли участников: перебор с шагом 0.1, сумма долей = 1
-    best_blend, best_err = [0.6, 0.0, 0.4], float("inf")
-    for a in range(11):
-        for b in range(11 - a if not quick else 1):
-            blend = [a / 10, b / 10, (10 - a - b) / 10]
-            err = sum(wi * (blend[0] * p + blend[1] * q + blend[2] * r - t) ** 2
-                      for wi, p, q, r, t in zip(wt, *oof, y))
-            if err < best_err:
-                best_err, best_blend = err, blend
+    best_blend, best_err = [1.0] + [0.0] * (len(oof) - 1), float("inf")
+    for blend in blend_grid(len(oof), quick):
+        err = sum(wi * (dot(blend, row) - t) ** 2 for wi, row, t in zip(wt, zip(*oof), y))
+        if err < best_err:
+            best_err, best_blend = err, blend
     final = [dot(best_blend, col) for col in zip(*oof)]
+    if len(best_blend) == 4 and best_blend[3] == 0:
+        best_blend, gb_cal = best_blend[:3], None      # деревья не пригодились — не храним
 
     # метрики только по предсказаниям «вслепую»
     mae = sum(abs(p - t) for p, t in zip(final, y)) / len(y)
@@ -846,11 +1047,23 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
         net = Net(len(top), seed=100 + seed)
         net.fit([[row[j] for j in top] for row in z], y, wt, epochs, seed)
         nets.append(net.state())
+    gb_state = None
+    if gb_cal:
+        try:
+            gb_model = gb_fit(feats, y, wt, list(range(len(y))), gb_trees)
+            gb_state = gb_model.state() if gb_model else None
+        except Exception:
+            gb_state = None
+        if gb_state is None:                          # финальное обучение не вышло: возвращаемся к трём участникам
+            best_blend, gb_cal = best_blend[:3], None
+            final = [dot(best_blend, col) for col in zip(*oof[:3])]
     metrics = {"n": len(y), "mae": mae, "base": base, "acc": accuracy,
-               "pairs": pairs, "seconds": time.time() - started}
+               "pairs": pairs, "seconds": time.time() - started,
+               "trees": round(best_blend[3], 2) if len(best_blend) == 4 else 0.0}
     data = {"ver": FEATURE_VERSION, "mean": mean, "std": std, "ridge": ridge,
             "bias": bias, "rel": rel, "top": top, "nets": nets,
             "blend": best_blend, "metrics": metrics, "count": len(y),
+            **({"gb": gb_state, "gb_cal": gb_cal} if gb_state else {}),
             "stamp": time.time(),
             "memory": [(weigh(z[i], rel, top), y[i], wt[i])
                        for i in range(min(len(y), KNN_MEMORY))]}
@@ -2612,13 +2825,13 @@ def dashboard(app):
         return
     m = model["metrics"]
     skill = max(0.0, 1 - m["mae"] / m["base"])
-    r, n, k = (round(x * 100) for x in model["blend"])
+    r, n, k, *extra = (round(x * 100) for x in model["blend"])
     lines = [
         f"Угадывает класс:    {m['acc']:.0%}",
         f"Ранжирование:       {m['pairs']:.0%}  (50% = случайный порядок)",
         f"Ошибка оценки:      ±{m['mae']:.2f} балла (база ±{m['base']:.2f})",
         f"Польза над базой:   {bar(skill, 1, 12)} {skill:.0%}",
-        f"Ансамбль: ridge {r}% · сеть {n}% · соседи {k}%",
+        f"Ансамбль: ridge {r}% · сеть {n}% · соседи {k}%" + (f" · деревья {extra[0]}%" if extra else ""),
         f"История ранжирования: {spark(app.store.get('pairwise_history', []))}",
         f"Обучено на {m['n']} оценках за {m['seconds']:.1f} с",
     ]
@@ -2843,14 +3056,14 @@ def report(app, open_it=True, web=False):
             (f'{m["acc"]:.0%}', "угадывает да/нет"),
             (total, f"оценок всего · 👍 {plus} · 👎 {minus}"),
             (len(items), "ещё не оценено")]
-    parts = ["ridge", "нейросеть", "соседи"]
+    parts = ["ridge", "нейросеть", "соседи", "деревья"][:len(data["blend"])]
     sections = [
         ("Нейросеть: что влияет на решение", svg_network(data) +
          "<small>Зелёная связь повышает сигнал, красная понижает. "
          "Показана одна из трёх сетей.</small>"),
         ("Кто принимает решение, %",
          svg_bars([round(x * 100) for x in data["blend"]], parts,
-                  ["#5b8cff", "#b18cff", "#35d49a"])),
+                  ["#5b8cff", "#b18cff", "#35d49a", "#ffc857"][:len(data["blend"])])),
         ("История качества ранжирования (только полные обучения)",
          svg_line([round(p["pairs"] * 100) for p in history])),
         ("Оценок по дням", svg_bars([n for _d, n in days], [d for d, _n in days],

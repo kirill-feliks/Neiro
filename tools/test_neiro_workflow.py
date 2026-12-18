@@ -2011,5 +2011,86 @@ class ExportTrainingDataTests(unittest.TestCase):
             self.assertEqual(len(text.splitlines()[0].split(",")), 8 + len(APP.NAMES))
 
 
+class GradientTreesTests(unittest.TestCase):
+    """Деревья-бустинг как четвёртый участник ансамбля: помогают на сочетаниях признаков, не ломают обучение."""
+
+    @staticmethod
+    def synthetic(count, rule, seed=1):
+        rnd = random.Random(seed)
+        width = len(APP.NAMES)
+        samples = []
+        for _ in range(count):
+            feats = [rnd.random() for _ in range(width)]
+            samples.append((feats, 9.0 if rule(feats) else 1.0, 1.0, rnd.getrandbits(64)))
+        return samples
+
+    def test_trees_learn_a_feature_combination_that_a_straight_line_cannot(self):
+        samples = self.synthetic(900, lambda f: (f[0] > 0.5) != (f[1] > 0.5))        # «или-или»
+        model = APP.train(None, quick=False, verbose=False, samples=samples, save=False)
+        self.assertIsNotNone(model.gb)
+        self.assertEqual(len(model.d["blend"]), 4)
+        self.assertGreater(model.d["blend"][3], 0.5)                      # решают в основном деревья
+        yes = model.predict([0.9, 0.1] + [0.5] * (len(APP.NAMES) - 2))[0]
+        no = model.predict([0.9, 0.9] + [0.5] * (len(APP.NAMES) - 2))[0]
+        self.assertGreater(yes, no + 3)
+
+    def test_model_with_trees_survives_saving_to_the_database(self):
+        samples = self.synthetic(400, lambda f: (f[0] > 0.5) != (f[1] > 0.5))
+        with tempfile.TemporaryDirectory() as tmp:
+            store = APP.Store(Path(tmp) / "m.db")
+            try:
+                model = APP.train(store, verbose=False, samples=samples)
+                again = APP.load_model(store)
+                probe = [0.9, 0.1] + [0.5] * (len(APP.NAMES) - 2)
+                self.assertAlmostEqual(model.predict(probe)[0], again.predict(probe)[0], places=3)
+            finally:
+                store.db.close()
+
+    def test_training_works_without_numpy_and_without_trees(self):
+        samples = self.synthetic(300, lambda f: f[0] > 0.5)
+        with mock.patch.object(APP.GBoost, "fit", side_effect=ImportError("no numpy")):
+            model = APP.train(None, verbose=False, samples=samples, save=False)
+        self.assertIsNone(model.gb)
+        self.assertEqual(len(model.d["blend"]), 3)
+        self.assertNotIn("gb", model.d)
+        self.assertGreater(model.predict([0.9] + [0.5] * (len(APP.NAMES) - 1))[0],
+                           model.predict([0.1] + [0.5] * (len(APP.NAMES) - 1))[0])
+
+    def test_old_saved_model_without_trees_still_predicts(self):
+        samples = self.synthetic(300, lambda f: f[0] > 0.5)
+        with mock.patch.object(APP.GBoost, "fit", side_effect=ImportError):
+            old = APP.train(None, verbose=False, samples=samples, save=False)
+        restored = APP.Model(json.loads(json.dumps(old.d)))
+        probe = [0.9] + [0.5] * (len(APP.NAMES) - 1)
+        self.assertAlmostEqual(old.predict(probe)[0], restored.predict(probe)[0], places=6)
+
+    def test_pure_noise_does_not_break_training_or_give_wild_scores(self):
+        rnd = random.Random(7)
+        samples = self.synthetic(500, lambda f: rnd.random() < 0.3)               # метки не связаны с признаками
+        model = APP.train(None, verbose=False, samples=samples, save=False)
+        for feats, _score, _w, _h in samples[:50]:
+            score, doubt = model.predict(feats)
+            self.assertTrue(0.0 <= score <= 10.0 and doubt >= 0.0)
+
+    def test_blend_grid_matches_the_old_three_way_search_and_adds_a_fourth(self):
+        three = list(APP.blend_grid(3, False))
+        self.assertEqual(len(three), 66)
+        self.assertEqual(three[0], [0.0, 0.0, 1.0])
+        self.assertTrue(all(abs(sum(b) - 1.0) < 1e-9 for b in APP.blend_grid(4, False)))
+        self.assertEqual(len(list(APP.blend_grid(4, False))), 286)
+        quick = list(APP.blend_grid(4, True))
+        self.assertTrue(all(b[1] == 0.0 for b in quick))           # в быстром обучении сетей нет
+
+    def test_tree_prediction_is_fast_enough_for_the_whole_gallery(self):
+        samples = self.synthetic(400, lambda f: f[0] > 0.5)
+        model = APP.train(None, verbose=False, samples=samples, save=False)
+        if model.gb is None:
+            self.skipTest("деревья не пригодились на этих данных")
+        started = time.time()
+        for _ in range(500):
+            model.predict(samples[0][0])
+        self.assertLess(time.time() - started, 5.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
