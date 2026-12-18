@@ -1985,5 +1985,31 @@ class PhotoTagsPanelTests(unittest.TestCase):
         self.assertIsNone(rows[1][3])                          # про неизвестный тег ничего не придумываем
 
 
+class ExportTrainingDataTests(unittest.TestCase):
+    def test_export_has_labels_and_features_but_no_paths_and_leaves_db_alone(self):
+        import gzip
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "c.db"
+            store = APP.Store(db)
+            with store.db:
+                store.db.execute("INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                 ("k1", "00000000000000aa", "/secret/folder/photo.jpg", 9.0,
+                                  APP.pack([0.5] * len(APP.NAMES)), 1, 1000.0, 6.5, "manual", APP.FEATURE_VERSION))
+                store.db.execute("INSERT INTO photo_tags VALUES('00000000000000aa','sun')")
+            store.db.close()
+            out = Path(tmp) / "out.csv.gz"
+            spec = importlib.util.spec_from_file_location("exp", ROOT / "tools" / "export_training_data.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            before = db.read_bytes()
+            self.assertEqual(module.export(db, out), 1)
+            text = gzip.open(out, "rt", encoding="utf-8").read()
+            self.assertIn("00000000000000aa", text)
+            self.assertIn("sun", text)
+            self.assertNotIn("secret", text)
+            self.assertNotIn("photo.jpg", text)
+            self.assertEqual(len(text.splitlines()[0].split(",")), 8 + len(APP.NAMES))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
