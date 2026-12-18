@@ -79,6 +79,7 @@ class PageParser(HTMLParser):
         self.junk: set[str] = set()                  # url, помеченные как логотип/иконка/реклама
         self.thumb_links: list[str] = []             # ссылки, внутри которых картинка: «клик по фото → страница галереи»
         self.link_items: list[tuple[str, str]] = []  # (href, текст ссылки): названия тегов
+        self.keywords: list[str] = []                # <meta name="keywords"> страницы
         self._anchor_text: list[str] = []
 
     @staticmethod
@@ -126,6 +127,8 @@ class PageParser(HTMLParser):
                 self.images.append((2, a["content"]))
         elif tag == "meta" and a.get("name") == "twitter:image" and a.get("content"):
             self.images.append((2, a["content"]))
+        elif tag == "meta" and (a.get("name") or "").lower() == "keywords" and a.get("content"):
+            self.keywords = [x for x in a["content"].split(",") if x.strip()][:40]
 
     def handle_data(self, data):
         if self._anchor is not None:
@@ -485,6 +488,83 @@ def list_tags(start_url: str, *, delay=1.0, max_pages=40, allow_local=False, log
     return [{"url": t["url"], "name": t["name"], "count": t["count"]} for t in tags]
 
 
+# ───────────────────────────── теги фото ─────────────────────────────
+# Ссылки вида /tag/blonde, /category/outdoor, /model/anna на странице фото — это её теги.
+TAG_SEGMENTS = {"tag", "tags", "category", "categories", "cat", "genre", "niche", "topic",
+                "model", "models", "pornstar", "actress", "label", "theme", "style", "keyword"}
+MAX_PAGE_TAGS = 40
+
+
+def clean_tag(text: str) -> str:
+    """«  Big   Boobs (1 234) » → «big boobs». Пустая строка, если это не похоже на тег."""
+    name = " ".join(str(text or "").replace("#", " ").split())
+    if name:
+        name = split_tag_label(name, "")[0]            # «Blonde (1 234)» → «Blonde»
+    name = name.strip(" ,;:-_/|").casefold()
+    if len(name) < 2 or len(name) > 40 or name.isdigit() or name in _NEXT_WORDS:
+        return ""
+    return name
+
+
+def slug_tag(url: str) -> str:
+    """Имя тега из адреса /tag/big-boobs/ → «big boobs»."""
+    path = urllib.parse.unquote(urllib.parse.urlsplit(url).path.rstrip("/"))
+    parts = [p for p in path.split("/") if p]
+    while parts and (parts[-1].isdigit() or parts[-1].lower() in ("page", "all")):
+        parts.pop()
+    name = " ".join(parts[-1].replace("-", " ").replace("_", " ").split()).casefold() if parts else ""
+    return name if name and len(name) <= 40 and not name.isdigit() else ""
+
+
+def extract_page_tags(parser, base_url: str) -> list[str]:
+    """Теги, которые страница показывает ссылками /tag/…, /category/… и в meta keywords."""
+    found, seen = [], set()
+    for raw, text in parser.link_items:
+        link = clean_url(base_url, raw)
+        if not link:
+            continue
+        segments = {p.lower() for p in urllib.parse.urlsplit(link).path.split("/") if p}
+        if not segments & TAG_SEGMENTS:
+            continue
+        name = clean_tag(split_tag_label(text, link)[0]) or slug_tag(link)
+        if name and name not in seen:
+            seen.add(name)
+            found.append(name)
+    for word in parser.keywords:
+        name = clean_tag(word)
+        if name and name not in seen:
+            seen.add(name)
+            found.append(name)
+    return found[:MAX_PAGE_TAGS]
+
+
+def final_tags(rows: list[dict]) -> dict[str, list[str]]:
+    """файл → теги. Тег, который есть почти на всех страницах (меню сайта), — не признак фото.
+
+    Тег, по которому вы сами шли (source_tag), всегда остаётся.
+    """
+    pages = {r.get("page") for r in rows if r.get("page")}
+    counts: dict[str, int] = {}
+    seen_on: dict[str, set] = {}
+    for r in rows:
+        for tag in r.get("tags") or []:
+            seen_on.setdefault(tag, set()).add(r.get("page"))
+    for tag, where in seen_on.items():
+        counts[tag] = len(where)
+    chrome = set()
+    if len(pages) >= 6:
+        chrome = {t for t, n in counts.items() if n > 0.5 * len(pages)}
+    result = {}
+    for r in rows:
+        tags = [t for t in (r.get("tags") or []) if t not in chrome]
+        for extra in r.get("source_tags") or []:
+            if extra and extra not in tags:
+                tags.append(extra)
+        if tags and r.get("file"):
+            result[r["file"]] = tags
+    return result
+
+
 # ───────────────────────────── основной сбор ─────────────────────────────
 def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages=60,
             min_side=500, min_bytes=30_000, delay=1.0, stay_in_path=True,
@@ -515,6 +595,8 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     gallery_root: dict[str, str] = {}         # url галереи -> её путь (чтобы не уйти в «похожие»)
     tag_pages = 0
     start_dir = urllib.parse.urlsplit(start).path.rstrip("/")
+    inherited: dict[str, tuple[list, list]] = {}   # страница → (теги родителя, теги-источники)
+    page_source_tag = slug_tag(start) if exact_tag or tags else ""
 
     def own_pagination(link: str) -> bool:
         """exact_tag: ссылка принадлежит тому же тегу (его страницы 2, 3… или ?page=2), другие теги — нет."""
@@ -574,6 +656,14 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             for raw_url in {clean_url(base or page_url, r) for _p, r in parser.images}:
                 if raw_url:
                     page_hits[raw_url] = page_hits.get(raw_url, 0) + 1
+            parent_tags, parent_src = inherited.get(page_url, ([], []))
+            here_tags = extract_page_tags(parser, base or page_url)
+            cur_tags = list(dict.fromkeys(list(parent_tags) + here_tags))[:MAX_PAGE_TAGS]
+            cur_src = list(parent_src)
+            if page_url not in post_urls and page_url not in viewer_urls and tags:
+                own = slug_tag(page_url)           # страница тега: «этот тег я выбрал сам»
+                if own and same_scope(page_url, start, True):
+                    page_source_tag = own
             if smart:
                 junk_urls |= {clean_url(base or page_url, j) for j in parser.junk} - {None}
             # приоритет: полный размер → srcset → data-* → src
@@ -600,7 +690,8 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                     continue
                 attempts += 1
                 result = save_image(fetcher, image_url, page_url, out_dir, manifest,
-                                    domain, min_side, min_bytes, stats, smart)
+                                    domain, min_side, min_bytes, stats, smart,
+                                    tags=cur_tags, source_tags=cur_src)
                 if result:
                     log(f"    ✓ {result}")
             if tags and level < depth:
@@ -623,6 +714,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                             seen_pages.add(link)
                             post_urls.add(link)
                             gallery_root[link] = gallery_root.get(page_url, "")
+                            inherited[link] = (cur_tags, cur_src)
                             queue.appendleft((link, level + 1))
                     # «Клик по фото»: страницы отдельных кадров этой же галереи. Берём только ссылки
                     # внутри пути галереи, поэтому «похожие» галереи не открываются. На странице кадра
@@ -638,6 +730,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                                     and parts.path.startswith(root) and parts.path != root):
                                 seen_pages.add(link)
                                 viewer_urls.add(link)
+                                inherited[link] = (cur_tags, cur_src)
                                 queue.appendleft((link, level + 1))
                 elif page_url in viewer_urls:
                     pass                               # страница кадра: ссылок дальше не берём
@@ -661,6 +754,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                         seen_pages.add(link)
                         post_urls.add(link)
                         gallery_root[link] = parts.path.rstrip("/") + "/"
+                        inherited[link] = ([], [page_source_tag] if page_source_tag else [])
                         fresh.append((link, level + 1))
                     for item in reversed(fresh):       # порядок сайта сохраняем
                         queue.appendleft(item)
@@ -755,7 +849,7 @@ def _keep_best(out_dir, manifest, keep, stats, log):
 
 
 def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_bytes, stats,
-               smart=False):
+               smart=False, tags=None, source_tags=None):
     try:
         data, kind = fetcher.image(url, page_url)
     except (urllib.error.URLError, OSError, ValueError):
@@ -818,7 +912,9 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
     manifest.add({"file": name, "url": url, "page": page_url, "sha256": digest,
                   "dhash": value, "w": width, "h": height, "bytes": len(data),
                   "ts": time.time(), **({"quality": metrics.get("quality"),
-                                          "sharp": metrics.get("sharp")} if metrics else {})})
+                                          "sharp": metrics.get("sharp")} if metrics else {}),
+                  **({"tags": list(tags)} if tags else {}),
+                  **({"source_tags": list(source_tags)} if source_tags else {})})
     stats["saved"] += 1
     return f"{name} ({width}x{height})" if width else name
 

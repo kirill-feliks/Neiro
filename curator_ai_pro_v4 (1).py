@@ -215,6 +215,9 @@ CREATE TABLE IF NOT EXISTS vision_embeddings(
 CREATE INDEX IF NOT EXISTS vision_model_idx ON vision_embeddings(model_id);
 CREATE INDEX IF NOT EXISTS photos_dhash ON photos(dhash);
 CREATE INDEX IF NOT EXISTS ratings_dhash ON ratings(dhash);
+CREATE TABLE IF NOT EXISTS photo_tags(
+    dhash TEXT, tag TEXT, PRIMARY KEY(dhash, tag));
+CREATE INDEX IF NOT EXISTS photo_tags_tag ON photo_tags(tag);
 CREATE TABLE IF NOT EXISTS best_copies(
     src_path TEXT, size INTEGER, mtime INTEGER, dest TEXT, score REAL, ts REAL,
     PRIMARY KEY(src_path, size, mtime));
@@ -500,6 +503,7 @@ def scan(app):
         f"Битых:          {red(broken) if broken else 0}",
         f"Нет в текущем обходе (записи сохранены): {missing}",
     ])
+    import_tags(app)                    # теги из файлов парсера (оригиналы не трогаются)
     return True
 
 
@@ -1191,6 +1195,209 @@ def _auc(rows):
     return sum((g > b) + 0.5 * (g == b) for g in good for b in bad) / (len(good) * len(bad))
 
 
+# ───────────────────────────── Теги фото ────────────────────────────────
+TAG_ADJUST: dict[int, float] = {}     # отпечаток фото → поправка к прогнозу (если теги помогают)
+TAG_SMOOTH = 5.0                      # «щепотка» среднего: тег с 1–2 фото почти ничего не весит
+TAG_MIN_N = 3                         # тег учитывается, если встретился хотя бы на стольких оценённых фото
+TAG_MAX_ADJ = 1.5                     # максимум ±1,5 балла из 10: теги подсказывают, но не решают
+TAG_AUC_ON = 0.58                     # включаем только если на проверке теги реально различают лайки
+
+
+def _logit(p):
+    p = min(max(p, 1e-3), 1 - 1e-3)
+    return math.log(p / (1 - p))
+
+
+def _harvest_module():
+    """neiro_harvest.py лежит рядом с панелью; импортируем по пути файла, не завися от текущей папки."""
+    import importlib.util
+    cached = sys.modules.get("neiro_harvest")
+    if cached is not None:
+        return cached
+    path = Path(__file__).resolve().parent / "neiro_harvest.py"
+    spec = importlib.util.spec_from_file_location("neiro_harvest", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["neiro_harvest"] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop("neiro_harvest", None)
+        raise
+    return module
+
+
+def import_tags(app, quiet=False):
+    """Теги из harvest_manifest.jsonl (их пишет парсер) → таблица photo_tags по отпечатку фото.
+
+    Оригиналы не трогаем. Файл, которого сейчас нет в базе, пропускаем (не удаляем ничего).
+    """
+    try:
+        harvest_module = _harvest_module()
+    except Exception:
+        return 0
+    source, db = Path(app.source), app.store.db
+    added = 0
+    try:
+        for root, dirs, files in os.walk(str(source)):
+            if root[len(str(source)):].count(os.sep) >= 4:
+                dirs[:] = []
+            if harvest_module.MANIFEST not in files:
+                continue
+            rows = []
+            try:
+                for line in (Path(root) / harvest_module.MANIFEST).read_text(
+                        encoding="utf-8", errors="replace").splitlines():
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        pass
+            except OSError:
+                continue
+            tags_by_file = harvest_module.final_tags(rows)
+            for name, tags in tags_by_file.items():
+                path = os.path.join(root, name)
+                row = db.execute("SELECT dhash FROM photos WHERE path=?", (path,)).fetchone()
+                if not row or not row[0]:
+                    continue
+                for tag in tags:
+                    cur = db.execute("INSERT OR IGNORE INTO photo_tags VALUES(?,?)", (row[0], tag))
+                    added += cur.rowcount
+        db.commit()
+    except (OSError, sqlite3.Error):
+        return added
+    if added and not quiet:
+        print(f"Теги фото: добавлено {added}")
+    return added
+
+
+def _tag_rows(store):
+    """Оценённые фото с тегами: [(dhash, лайк 1/0, [теги])]. Середина шкалы (между дизлайком и лайком) пропускается."""
+    by_photo: dict[str, list] = {}
+    for dh, tag in store.db.execute("SELECT dhash,tag FROM photo_tags"):
+        by_photo.setdefault(dh, []).append(tag)
+    rows, seen = [], set()
+    for dh, score in store.db.execute("SELECT dhash,score FROM ratings WHERE dhash IS NOT NULL ORDER BY ts DESC"):
+        if dh in seen or dh not in by_photo:
+            continue
+        seen.add(dh)
+        label = 1 if score >= LIKE_LINE else 0 if score <= STRONG_MINUS else None
+        if label is not None:
+            rows.append((dh, label, sorted(by_photo[dh])))
+    return rows, by_photo
+
+
+def _tag_effects(counts, base):
+    """Вес тега = насколько ваша доля лайков на нём выше обычной (в логитах, со сглаживанием)."""
+    effects = {}
+    for tag, (n, likes) in counts.items():
+        if n >= TAG_MIN_N:
+            rate = (likes + TAG_SMOOTH * base) / (n + TAG_SMOOTH)
+            effects[tag] = _logit(rate) - _logit(base)
+    return effects
+
+
+def tag_stats(app):
+    """Статистика тегов + честная проверка: помогают ли они угадывать ваши оценки."""
+    store = app.store
+    total_tagged = store.db.execute("SELECT COUNT(DISTINCT dhash) FROM photo_tags").fetchone()[0]
+    rows, by_photo = _tag_rows(store)
+    out = {"tagged_photos": total_tagged, "tagged_rated": len(rows), "enabled": False,
+           "auc": None, "base": None, "liked": [], "disliked": [], "rates": {}, "reason": ""}
+    likes_total = sum(r[1] for r in rows)
+    if len(rows) < 30 or likes_total < 8 or len(rows) - likes_total < 8:
+        out["reason"] = (f"Пока мало оценённых фото с тегами ({len(rows)}). Скачайте фото парсером "
+                         "(теги сохраняются сами), оцените хотя бы 60 из них — тогда появятся выводы.")
+        return out
+    base = likes_total / len(rows)
+    out["base"] = base
+    counts: dict[str, list] = {}
+    keys: dict[tuple, list] = {}
+    for _dh, label, tags in rows:
+        key = tuple(tags)
+        entry = keys.setdefault(key, [0, 0])
+        entry[0] += 1
+        entry[1] += label
+        for tag in tags:
+            cell = counts.setdefault(tag, [0, 0])
+            cell[0] += 1
+            cell[1] += label
+    for tag, (n, likes) in counts.items():
+        if n >= TAG_MIN_N:
+            out["rates"][tag] = ((likes + TAG_SMOOTH * base) / (n + TAG_SMOOTH), n, likes)
+    ordered = sorted(out["rates"].items(), key=lambda kv: -kv[1][0])
+    out["liked"] = [(t, r, n, k) for t, (r, n, k) in ordered if r > base][:10]
+    out["disliked"] = [(t, r, n, k) for t, (r, n, k) in reversed(ordered) if r < base][:10]
+    # Проверка «без подглядывания»: фото той же серии (те же теги) не участвуют в оценке самого себя.
+    held = []
+    for _dh, label, tags in rows:
+        m, k_likes = keys[tuple(tags)]
+        effects = []
+        for tag in tags:
+            n, likes = counts[tag]
+            n, likes = n - m, likes - k_likes
+            if n >= TAG_MIN_N:
+                rate = (likes + TAG_SMOOTH * base) / (n + TAG_SMOOTH)
+                effects.append(_logit(rate) - _logit(base))
+        if effects:
+            held.append((label, sum(effects) / len(effects), 0))
+    out["checked"] = len(held)
+    out["auc"] = _auc(held) if len(held) >= 40 else None
+    if out["auc"] is None:
+        out["reason"] = "Для проверки нужно больше оценённых фото с разными тегами."
+    elif out["auc"] >= TAG_AUC_ON:
+        out["enabled"] = True
+    else:
+        out["reason"] = (f"Теги угадывают ваши оценки на {out['auc']:.0%} (50% = случайно): "
+                         "это слабый признак, в прогноз они не добавляются.")
+    return out
+
+
+def refresh_tag_adjust(store, stats=None, app=None):
+    """Пересчитать поправки за теги. Они включаются только после успешной проверки (см. tag_stats)."""
+    TAG_ADJUST.clear()
+    try:
+        stats = stats or (tag_stats(app) if app is not None else None)
+        if not stats or not stats.get("enabled"):
+            return 0
+        base = stats["base"]
+        effects = {t: _logit(r) - _logit(base) for t, (r, _n, _k) in stats["rates"].items()}
+        by_photo: dict[str, list] = {}
+        for dh, tag in store.db.execute("SELECT dhash,tag FROM photo_tags"):
+            if tag in effects:
+                by_photo.setdefault(dh, []).append(effects[tag])
+        for dh, values in by_photo.items():
+            try:
+                TAG_ADJUST[int(dh, 16)] = clamp(0.8 * sum(values) / len(values), -TAG_MAX_ADJ, TAG_MAX_ADJ,)
+            except ValueError:
+                pass
+    except sqlite3.Error:
+        TAG_ADJUST.clear()
+    return len(TAG_ADJUST)
+
+
+def tag_text(stats):
+    """Текст блока «🏷 Теги»."""
+    if not stats:
+        return ""
+    lines = [f"Фото с тегами: {stats['tagged_photos']}, из них вы оценили: {stats['tagged_rated']}."]
+    if stats["base"] is None:
+        lines.append(stats["reason"])
+        return "\n".join(lines)
+    base = stats["base"]
+    lines.append(f"Обычно вам нравится {base:.0%} таких фото.")
+    if stats["liked"]:
+        lines.append("❤ Чаще нравятся: " + ", ".join(f"{t} {r:.0%} ({k}/{n})" for t, r, n, k in stats["liked"][:8]))
+    if stats["disliked"]:
+        lines.append("👎 Чаще не нравятся: " + ", ".join(f"{t} {r:.0%} ({k}/{n})" for t, r, n, k in stats["disliked"][:8]))
+    if stats["auc"] is not None:
+        verdict = ("✅ теги добавлены в прогноз (поправка не больше ±1,5 балла)" if stats["enabled"]
+                   else "теги в прогноз не добавлены")
+        lines.append(f"Проверка тегов на фото, которых модель не видела: {stats['auc']:.0%} (50% = случайно) — {verdict}.")
+    if stats["reason"]:
+        lines.append(stats["reason"])
+    return "\n".join(lines)
+
+
 def model_health(app, window=150):
     """Честная картина: учится ли модель на самом деле, как ошибается и чего ей не хватает.
 
@@ -1779,6 +1986,8 @@ def apply_model(model, item):
     """Прогноз ЛИЧНОГО вкуса. Техническое качество считается отдельно."""
     feats = unpack(item["blob"])
     score, item["doubt"] = model.predict(feats)
+    if TAG_ADJUST and item.get("dhash") is not None:
+        score += TAG_ADJUST.get(item["dhash"], 0.0)       # подсказка от тегов (если они прошли проверку)
     item["score"] = clamp(score)
     item["_scored"] = True
 
@@ -2984,6 +3193,7 @@ def _run_job_locked(app, args, act, store, count, before, message):
     model = load_model(store)
     if model and act in ("train", "train-quick", "self", "scores"):
         app.focus = ""                # прогнозы нужны для всей базы
+        refresh_tag_adjust(store, app=app)     # теги в прогнозе — только если они прошли проверку
         # Быстрое дообучение считает только неоценённые кадры (из них строится очередь):
         # ваши оценённые фото модель при показе всё равно считает сама.
         score_all(app, model, "Прогнозы", include_rated=(act != "train-quick"))
@@ -3185,7 +3395,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <small>Слева: сколько тегов обойти, справа: сколько галерей с каждого тега. 0 = все (для ссылок со списком тегов, например /tag/).</small>
 <div class="row"><button id="h_find">🔎 Найти теги</button></div>
 <div id="h_tagbox" style="display:none;margin:6px 0">
-<div class="row"><button id="h_tag_all">Все</button><button id="h_tag_none">Снять</button><button id="h_tag_top">Топ-20</button></div>
+<div class="row"><button id="h_tag_all">Все</button><button id="h_tag_none">Снять</button><button id="h_tag_top">Топ-20</button><button id="h_tag_taste">❤ По вкусу</button></div>
 <div id="h_taglist" style="max-height:240px;overflow:auto;border:1px solid #2b3652;border-radius:10px;padding:6px;font-size:14px"></div>
 <div class="row"><button id="h_go_tags" class="yes">🌐 Собрать выбранные</button></div>
 <small id="h_tag_n"></small></div>
@@ -3201,6 +3411,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 </div>
 <div id="stats">загрузка…</div>
 <div id="train_box" style="color:#93a0bb;font-size:13px;margin:4px 2px;white-space:pre-line"></div>
+<div id="tags_box" style="color:#c9d3ea;font-size:13px;margin:6px 2px;white-space:pre-line"></div>
 <div id="health_box" style="color:#c9d3ea;font-size:13px;margin:6px 2px;white-space:pre-line"></div>
 <div id="vision_box" style="color:#93a0bb;font-size:12px;margin:4px 2px;white-space:pre-line"></div>
 <div id="warn" style="color:#ffc857;font-size:13px;margin:4px 2px"></div>
@@ -3380,6 +3591,7 @@ function show(d){
  $('warn').textContent=d.warn||'';
  if(d.autotrain){const ab=$('autotrain_btn');ab.textContent=d.autotrain.text;ab.className=d.autotrain.on?'yes on':''}
  if(d.health&&d.health.text){$('health_box').textContent='🧭 Что с моделью\\n'+d.health.text}
+ $('tags_box').textContent=(d.tagstats&&d.tagstats.text)?'🏷 Теги: что вам нравится\\n'+d.tagstats.text:''; 
  if(d.vision){const v=d.vision;$('vision_box').textContent='👁 '+v.verdict+(v.next?'\\n→ '+v.next:'')+(v.diag?'\\n\\n🩺 '+v.diag:'')}
  for(const id of ['v_all','v_liked','v_disliked'])$(id).className=mode==id?'on':'';
  if(d.folders){fill($('focus'),'🔎 Искать во всех папках',d.focus_folders||d.folders,
@@ -3421,13 +3633,18 @@ function renderTags(list){
  tagsData=list;const box=$('h_taglist');box.textContent='';
  list.forEach((t,i)=>{const row=document.createElement('label');row.style.display='block';row.style.padding='3px 0';
   const cb=document.createElement('input');cb.type='checkbox';cb.dataset.url=t[1];cb.onchange=tagCount;
-  row.appendChild(cb);row.appendChild(document.createTextNode(' '+(i+1)+'. '+t[0]+(t[2]?' ('+t[2]+')':'')));box.appendChild(row)});
+  cb.dataset.liked=t[5]?'1':'';
+  const taste=(t[3]!==null&&t[3]!==undefined)?'  '+(t[5]?'❤':'')+t[3]+'% ('+t[4]+' оц.)':'';
+  row.appendChild(cb);row.appendChild(document.createTextNode(' '+(i+1)+'. '+t[0]+(t[2]?' ('+t[2]+')':'')+taste));box.appendChild(row)});
  $('h_tagbox').style.display=list.length?'block':'none';tagCount()}
 $('autotrain_btn').onclick=()=>call('/act',{mode,act:'autotrain-toggle'});
 $('h_find').onclick=()=>call('/act',{mode,act:'tags-find',links:$('h_links').value});
 $('h_tag_all').onclick=()=>{tagChecks().forEach(c=>c.checked=true);tagCount()};
 $('h_tag_none').onclick=()=>{tagChecks().forEach(c=>c.checked=false);tagCount()};
 $('h_tag_top').onclick=()=>{tagChecks().forEach((c,i)=>c.checked=i<20);tagCount()};
+$('h_tag_taste').onclick=()=>{const boxes=tagChecks();boxes.forEach(c=>c.checked=c.dataset.liked==='1');
+ if(!boxes.some(c=>c.checked))$('h_tag_n').textContent='Пока нет тегов, которые вам нравятся: оцените фото из парсера (теги сохраняются сами).';
+ else tagCount()};
 $('h_go_tags').onclick=()=>{const urls=tagChecks().filter(c=>c.checked).map(c=>c.dataset.url);
  if(!urls.length){$('h_tag_n').textContent='Отметьте хотя бы один тег.';return}
  call('/act',{mode,act:'harvest',links:urls.join(' '),exact:true,count:Number($('h_count').value),per_tag:Number($('h_per').value)})};
@@ -3512,6 +3729,11 @@ class Panel:
         self.worker, self.pending, self.waiting = None, False, []
         self.autotrain_on = bool(app.store.get("autotrain_on", True))   # кнопка «Автообучение» в панели
         self.tag_list, self.tags_rev = [], 0
+        self._tag_cache = None
+        try:
+            self.tag_info()                          # поправки за теги (если они проверены) — до первых прогнозов
+        except Exception:
+            pass
         try:
             saved = json.loads((Path(app.db_path).parent / "tags.json").read_text(encoding="utf-8"))
             self.tag_list, self.tags_rev = list(saved.get("tags", []))[:800], 1
@@ -3573,6 +3795,7 @@ class Panel:
             if self.job_act in ("scan", "import", "folder"):
                 threading.Thread(target=self._refresh_folders, daemon=True).start()
             self.done = self.app.store.get("job_done", "")
+            self._tag_cache = None            # скан мог принести новые теги
             self.model = load_model(self.app.store)
             self.scores = load_scores(self.app.store)
             self.fresh = True
@@ -3766,8 +3989,7 @@ class Panel:
                 "running": names.get(self.job_act, self.job_act) if self.busy() else "",
                 "waiting": waiting, "harvest": self.harvest_state(),
                 "tags_rev": self.tags_rev,
-                "tags": ([[t.get("name", ""), t.get("url", ""), t.get("count")] for t in self.tag_list]
-                         if (data or {}).get("tags_rev") != self.tags_rev else None)}
+                "tags": (self.tag_rows() if (data or {}).get("tags_rev") != self.tags_rev else None)}
 
     # ── очередь фото ──
     def refill(self):
@@ -4032,6 +4254,8 @@ class Panel:
                     "прогнозы ориентировочные, это не «объективная красота».")
         return {"mode": mode, "stats": stats, "msg": msg, "item": item, "train": info, "warn": warn,
                 "vision": self.vision_info(), "health": self.health_info(),
+                "tagstats": ({"text": tag_text(self.tag_info())}
+                             if (self.tag_info() or {}).get("tagged_photos") else None),
                 "autotrain": self.autotrain_info(),
                 "coach": self.coach(info),
                 "auto": self.auto_info(mode) if auto else None,
@@ -4056,6 +4280,57 @@ class Panel:
         return self.app.store.db.execute(
             "SELECT COUNT(*) FROM photos WHERE feats IS NULL AND path>=? AND path<?",
             (lo, hi)).fetchone()[0]
+
+    def tag_info(self):
+        """Статистика тегов для панели (кэш 30 с). Заодно обновляет поправки за теги в прогнозе."""
+        cache = self._tag_cache
+        if cache is None or time.time() - cache[0] > 30:
+            try:
+                stats = tag_stats(self.app)
+                refresh_tag_adjust(self.app.store, stats)
+                cache = (time.time(), stats)
+            except Exception:                      # теги не должны ломать показ фото
+                cache = (time.time(), None)
+            self._tag_cache = cache
+        return cache[1]
+
+    def tag_rows(self):
+        """Список найденных тегов для галочек. Если вы уже оценивали фото с таким тегом — рядом ваша доля лайков."""
+        try:
+            norm = _harvest_module().clean_tag
+        except Exception:
+            norm = lambda text: str(text).casefold().strip()
+        stats = self.tag_info() or {}
+        rates, base = stats.get("rates", {}), stats.get("base")
+        rows = []
+        for t in self.tag_list:
+            name = t.get("name", "")
+            taste = rates.get(norm(name))
+            rows.append([name, t.get("url", ""), t.get("count"),
+                         round(taste[0] * 100) if taste else None, taste[1] if taste else 0,
+                         1 if taste and base is not None and taste[0] > base + 0.03 else 0])
+        return rows
+
+    def photo_tag_line(self, dhash):
+        """Теги текущего фото; рядом — ваша доля лайков на этом теге, если она уже известна."""
+        try:
+            tags = [r[0] for r in self.app.store.db.execute(
+                "SELECT tag FROM photo_tags WHERE dhash=?", (f"{dhash:016x}",))]
+        except (sqlite3.Error, TypeError, ValueError):
+            return ""
+        if not tags:
+            return ""
+        stats = self.tag_info() or {}
+        rates = stats.get("rates", {})
+        base = stats.get("base")
+        shown = []
+        for tag in sorted(tags, key=lambda t: -abs((rates.get(t, (base or 0,))[0]) - (base or 0)))[:6]:
+            if tag in rates and base is not None:
+                mark = "❤" if rates[tag][0] > base + 0.03 else "👎" if rates[tag][0] < base - 0.03 else ""
+                shown.append(f"{mark}{tag} {rates[tag][0]:.0%}")
+            else:
+                shown.append(tag)
+        return "теги: " + ", ".join(shown)
 
     def health_info(self):
         cache = getattr(self, "_health_cache", None)
@@ -4114,6 +4389,9 @@ class Panel:
             pass
         if top.get("rated") is not None:
             text += f" · ваша оценка {top['rated']:g}"
+        tag_line = self.photo_tag_line(top["dhash"]) if top.get("dhash") is not None else ""
+        if tag_line:
+            text += " · " + tag_line
         if mode in BROWSE_MODES:
             text = f"{self.browse_pos + 1}/{self.browse_total} · " + text
         return f"{text} · {shown}"

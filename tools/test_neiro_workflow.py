@@ -1527,7 +1527,9 @@ class HarvestPanelTests(unittest.TestCase):
         state = self.panel.harvest_state()
         self.assertIn("Найдено тегов: 2", state["text"])
         full = self.panel.status({"tags_rev": 0})
-        self.assertEqual(full["tags"], [["X", "https://a.example/tag/x", 5], ["Y", "https://a.example/tag/y", None]])
+        # после ссылки и числа идут: ваша доля лайков (пока неизвестна), число оценок, флаг «нравится»
+        self.assertEqual(full["tags"], [["X", "https://a.example/tag/x", 5, None, 0, 0],
+                                        ["Y", "https://a.example/tag/y", None, None, 0, 0]])
         again = self.panel.status({"tags_rev": full["tags_rev"]})
         self.assertIsNone(again["tags"])                     # список не гоняем по сети, пока он тот же
 
@@ -1852,6 +1854,135 @@ class HttpPanelEndToEndTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as caught:
             urllib.request.urlopen(request, timeout=10)
         self.assertEqual(caught.exception.code, 403)
+
+
+class PhotoTagsPanelTests(unittest.TestCase):
+    """Теги фото: импорт из файлов парсера, статистика вкуса, честная проверка, поправка к прогнозу."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = APP.Store(self.root / "t.db")
+        self.app = SimpleNamespace(store=self.store, source=self.root / "gallery")
+        APP.TAG_ADJUST.clear()
+
+    def tearDown(self):
+        APP.TAG_ADJUST.clear()
+        self.store.db.close()
+        self.tmp.cleanup()
+
+    def add(self, number, tags, score=None):
+        dhash = f"{number:016x}"
+        with self.store.db:
+            for tag in tags:
+                self.store.db.execute("INSERT OR IGNORE INTO photo_tags VALUES(?,?)", (dhash, tag))
+            if score is not None:
+                self.store.db.execute(
+                    "INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (f"k{number}", dhash, f"/x/{number}.jpg", score, APP.pack([0.0] * len(APP.NAMES)),
+                     1, 1000.0 + number, None, "manual", APP.FEATURE_VERSION))
+        return dhash
+
+    def galleries(self, signal, seed=3):
+        """40 галерей по 3 фото. signal=True: лайки только в галереях с тегом «sun», дизлайки — с «gray»."""
+        rnd = random.Random(seed)
+        number = 1
+        for g in range(40):
+            tags = [f"series{g}", rnd.choice(["sun", "gray"]), rnd.choice(["red", "blue", "green"])]
+            like = (tags[1] == "sun") if signal else rnd.random() < 0.5
+            for _ in range(3):
+                self.add(number, tags, 9.0 if like else 1.0)
+                number += 1
+        return number
+
+    def test_import_reads_parser_manifest_by_photo_fingerprint(self):
+        folder = self.app.source / "Harvest" / "site"
+        folder.mkdir(parents=True)
+        rows = [{"file": "a.jpg", "page": "p1", "tags": ["sun", "beach"], "source_tags": ["blonde"]},
+                {"file": "gone.jpg", "page": "p2", "tags": ["sun"]}]
+        (folder / "harvest_manifest.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+        with self.store.db:
+            self.store.db.execute("INSERT INTO photos(path,dhash) VALUES(?,?)",
+                                  (str(folder / "a.jpg"), "00000000000000aa"))
+        self.assertEqual(APP.import_tags(self.app, quiet=True), 3)
+        self.assertEqual(APP.import_tags(self.app, quiet=True), 0)          # повторно ничего не дублируется
+        tags = {r[0] for r in self.store.db.execute(
+            "SELECT tag FROM photo_tags WHERE dhash='00000000000000aa'")}
+        self.assertEqual(tags, {"sun", "beach", "blonde"})
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM photo_tags").fetchone()[0], 3)
+
+    def test_few_ratings_give_an_honest_reason_not_numbers(self):
+        self.add(1, ["sun"], 9.0)
+        stats = APP.tag_stats(self.app)
+        self.assertIsNone(stats["base"])
+        self.assertFalse(stats["enabled"])
+        self.assertIn("мало оценённых фото с тегами", stats["reason"])
+
+    def test_real_signal_is_found_and_turns_tags_on(self):
+        last = self.galleries(signal=True)
+        stats = APP.tag_stats(self.app)
+        self.assertGreater(stats["auc"], 0.9)
+        self.assertTrue(stats["enabled"])
+        self.assertEqual(stats["liked"][0][0], "sun")
+        self.assertEqual(stats["disliked"][0][0], "gray")
+        unseen_like = int(self.add(last + 1, ["sun", "new-series"]), 16)
+        unseen_dislike = int(self.add(last + 2, ["gray", "new-series"]), 16)
+        APP.refresh_tag_adjust(self.store, stats)
+        self.assertGreater(APP.TAG_ADJUST[unseen_like], 0.3)
+        self.assertLess(APP.TAG_ADJUST[unseen_dislike], -0.3)
+        self.assertLessEqual(abs(APP.TAG_ADJUST[unseen_like]), APP.TAG_MAX_ADJ)
+
+    def test_random_tags_are_not_added_to_the_forecast(self):
+        self.galleries(signal=False)
+        stats = APP.tag_stats(self.app)
+        self.assertFalse(stats["enabled"])
+        self.assertLess(stats["auc"], APP.TAG_AUC_ON)
+        self.assertEqual(APP.refresh_tag_adjust(self.store, stats), 0)
+        self.assertEqual(APP.TAG_ADJUST, {})
+        self.assertIn("в прогноз не добавлены", APP.tag_text(stats))
+
+    def test_a_series_does_not_vouch_for_itself(self):
+        """Серия с уникальным тегом не должна «угадывать» сама себя: иначе проверка нарисованная."""
+        number = 1
+        for g in range(40):
+            for _ in range(3):
+                self.add(number, [f"series{g}"], 9.0 if g % 2 else 1.0)
+                number += 1
+        stats = APP.tag_stats(self.app)
+        self.assertFalse(stats["enabled"])
+
+    def test_forecast_gets_the_small_tag_shift_only_when_enabled(self):
+        class Flat:
+            def predict(self, feats):
+                return 5.0, 0.5
+
+        item = {"blob": APP.pack([0.0] * len(APP.NAMES)), "dhash": 0xABC}
+        APP.apply_model(Flat(), item)
+        self.assertEqual(item["score"], 5.0)
+        APP.TAG_ADJUST[0xABC] = 1.2
+        APP.apply_model(Flat(), item)
+        self.assertAlmostEqual(item["score"], 6.2)
+        item2 = {"blob": APP.pack([0.0] * len(APP.NAMES)), "dhash": 0xDEF}
+        APP.apply_model(Flat(), item2)
+        self.assertEqual(item2["score"], 5.0)                  # у фото без тегов поправки нет
+
+    def test_panel_shows_tags_under_photo_and_taste_in_tag_list(self):
+        self.galleries(signal=True)
+        stats = APP.tag_stats(self.app)
+        shown = self.add(9001, ["sun", "gray", "mystery"])
+        fake = SimpleNamespace(app=self.app, tag_info=lambda: stats)
+        line = APP.Panel.photo_tag_line(fake, int(shown, 16))
+        self.assertTrue(line.startswith("теги: "))
+        self.assertIn("❤sun", line)
+        self.assertIn("👎gray", line)
+        self.assertIn("mystery", line)
+        fake.tag_list = [{"name": "Sun (50)", "url": "https://x/tag/sun", "count": 50},
+                         {"name": "Unknown", "url": "https://x/tag/u", "count": 3}]
+        rows = APP.Panel.tag_rows(fake)
+        self.assertEqual(rows[0][5], 1)                        # «Sun» вам нравится
+        self.assertIsNotNone(rows[0][3])
+        self.assertIsNone(rows[1][3])                          # про неизвестный тег ничего не придумываем
 
 
 if __name__ == "__main__":

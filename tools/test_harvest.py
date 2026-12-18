@@ -257,7 +257,7 @@ def build_tag_site():
             files[f"/t/{name}_{i}_s.jpg"] = ("image/jpeg", noise_image(next(seeds), size=(80, 80)))
         files[f"/t/{name}.jpg"] = ("image/jpeg", noise_image(next(seeds), size=(80, 80)))
     for name in ("a1", "a2", "a3", "b1", "c1"):
-        gallery(name)
+        gallery(name, '<a href="/category/outdoor">Outdoor (5)</a>' if name == "a1" else "")
     files["/gallery/related"] = page('<a href="/img/related_1.jpg"><img src="/t/r.jpg"></a>')
     files["/img/related_1.jpg"] = ("image/jpeg", noise_image(999))
     files["/t/rel.jpg"] = ("image/jpeg", noise_image(998, size=(80, 80)))
@@ -282,6 +282,37 @@ def build_tag_site():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, hits
+
+
+class PhotoTagsTests(unittest.TestCase):
+    def test_extract_page_tags_reads_tag_links_and_keywords(self):
+        parser = H.PageParser()
+        parser.feed('<meta name="keywords" content="Beach, Summer">'
+                    '<a href="/tag/blonde/">Blonde (12)</a><a href="/about">About</a>'
+                    '<a href="/category/red-hair">Red hair</a>')
+        self.assertEqual(H.extract_page_tags(parser, "https://x.test/g/1"),
+                         ["blonde", "red hair", "beach", "summer"])
+
+    def test_clean_tag_drops_counts_numbers_and_junk(self):
+        self.assertEqual(H.clean_tag("  Big   Boobs (1 234) "), "big boobs")
+        self.assertEqual(H.clean_tag("#Blonde"), "blonde")
+        self.assertEqual(H.clean_tag("12"), "")
+        self.assertEqual(H.clean_tag("»"), "")
+        self.assertEqual(H.slug_tag("https://x.test/tag/big-boobs/2"), "big boobs")
+
+    def test_menu_tags_on_every_page_are_dropped_but_the_chosen_tag_stays(self):
+        rows = []
+        for i in range(8):                       # 8 разных страниц; «menu» есть на каждой
+            rows.append({"file": f"f{i}.jpg", "page": f"https://x.test/g/{i}",
+                         "tags": ["menu", f"own{i}"], "source_tags": ["blonde"]})
+        result = H.final_tags(rows)
+        self.assertNotIn("menu", result["f0.jpg"])
+        self.assertIn("own0", result["f0.jpg"])
+        self.assertIn("blonde", result["f0.jpg"])      # тег, который выбрали сами, остаётся всегда
+
+    def test_few_pages_do_not_drop_anything(self):
+        rows = [{"file": "a.jpg", "page": "p1", "tags": ["x"]}, {"file": "b.jpg", "page": "p2", "tags": ["x"]}]
+        self.assertEqual(H.final_tags(rows)["a.jpg"], ["x"])
 
 
 class TagModeTests(unittest.TestCase):
@@ -317,6 +348,16 @@ class TagModeTests(unittest.TestCase):
         self.assertIn("b1_1.jpg", manifest)                       # второй тег тоже обойдён
         self.assertEqual(stats["saved"], len(files))
         self.assertNotIn("_s.jpg", manifest)                      # превью не сохраняются
+
+    def test_manifest_records_tags_and_source_tag_of_each_photo(self):
+        _stats, manifest, _files = self.run_tags()
+        rows = [json.loads(line) for line in manifest.splitlines()]
+        a1 = [r for r in rows if "a1_" in r["url"]]
+        self.assertTrue(a1)
+        self.assertTrue(all("outdoor" in r.get("tags", []) for r in a1))     # тег со страницы галереи
+        self.assertTrue(all(r.get("source_tags") == ["a"] for r in a1))      # тег, по которому пришли
+        b1 = [r for r in rows if "b1_" in r["url"]]
+        self.assertTrue(b1 and all(r.get("source_tags") == ["b"] for r in b1))
 
     def test_does_not_wander_into_related_galleries(self):
         self.run_tags()
