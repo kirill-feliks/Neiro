@@ -77,6 +77,7 @@ class PageParser(HTMLParser):
         self._anchor_has_img = False
         self._base: str | None = None
         self.junk: set[str] = set()                  # url, помеченные как логотип/иконка/реклама
+        self.thumb_links: list[str] = []             # ссылки, внутри которых картинка: «клик по фото → страница галереи»
 
     @staticmethod
     def _best_from_srcset(value: str) -> str | None:
@@ -128,6 +129,8 @@ class PageParser(HTMLParser):
             if self._anchor and self._anchor_has_img and \
                     os.path.splitext(urllib.parse.urlsplit(self._anchor).path)[1].lower() in IMAGE_EXT:
                 self.images.append((4, self._anchor))      # ссылка на полный размер
+            elif self._anchor and self._anchor_has_img:
+                self.thumb_links.append(self._anchor)
             self._anchor = None
 
     @property
@@ -402,8 +405,15 @@ class Manifest:
 def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages=60,
             min_side=500, min_bytes=30_000, delay=1.0, stay_in_path=True,
             allow_local=False, log=print, fetcher: Fetcher | None = None,
-            smart=False, deep=False, best=False) -> dict:
-    """Скачать до max_photos картинок. Возвращает счётчики."""
+            smart=False, deep=False, best=False, tags=False, per_tag=6, max_tags=30) -> dict:
+    """Скачать до max_photos картинок. Возвращает счётчики.
+
+    tags=True — режим «теги → галереи»: стартовая страница это список тегов/категорий.
+    Заходим в теги (до max_tags), на странице тега открываем первые per_tag галерей (ссылки,
+    внутри которых превью — «клик по фото»), в галерее берём все крупные кадры и её страницы
+    (2, 3…), но не уходим по «похожим» галереям. Порядок на странице тега — это порядок
+    самого сайта (обычно популярное выше); «топ» определяет он и фильтр качества, не вкус.
+    """
     fetcher = fetcher or Fetcher(delay, allow_local)
     start = clean_url(start_url, start_url)
     if not start:
@@ -415,6 +425,11 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
              "robots": 0, "errors": 0, "junk": 0, "chrome": 0, "below_top": 0}
     queue = deque([(start, 0)])
     seen_pages = {start}
+    post_urls: set[str] = set()               # страницы галерей (режим тегов)
+    tag_pages = 0
+    if tags:
+        depth = max(depth, 6)                  # границы задают max_pages / max_tags / per_tag
+        deep = False                           # sitemap и «весь сайт» ломают разделение «тег/галерея»
     if deep:                                   # страницы из sitemap.xml — «до головы» по сайту
         for loc in discover_sitemap(fetcher, start, max_pages, log):
             link = clean_url(start, loc)
@@ -488,7 +503,59 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                                     domain, min_side, min_bytes, stats, smart)
                 if result:
                     log(f"    ✓ {result}")
-            if level < depth:
+            if tags and level < depth:
+                here = urllib.parse.urlsplit(page_url)
+                if page_url in post_urls:
+                    # Галерея: идём только по её страницам (/post/1/2, ?page=2), не по «похожим».
+                    folder = here.path.rsplit("/", 1)[0] + "/"
+                    for raw in parser.links:
+                        link = clean_url(base or page_url, raw)
+                        if not link or link in seen_pages or link in post_urls:
+                            continue
+                        parts = urllib.parse.urlsplit(link)
+                        ext = os.path.splitext(parts.path)[1].lower()
+                        paged = ("page" in parts.query.lower()
+                                 or re.search(r"/(page/)?\d{1,3}/?$", parts.path) is not None)
+                        if (ext not in IMAGE_EXT and parts.netloc.lower() == here.netloc.lower()
+                                and parts.path.startswith(folder) and paged):
+                            seen_pages.add(link)
+                            post_urls.add(link)
+                            queue.appendleft((link, level + 1))
+                else:
+                    tag_pages += 1
+                    # 1) галереи по клику на превью — первые per_tag, сразу (до остальных тегов)
+                    taken = 0
+                    fresh = []
+                    for raw in parser.thumb_links:
+                        link = clean_url(base or page_url, raw)
+                        if not link or link in seen_pages:
+                            continue
+                        parts = urllib.parse.urlsplit(link)
+                        if parts.netloc.lower() != here.netloc.lower():
+                            continue
+                        if same_scope(link, start, True):
+                            continue                   # это другой тег/страница списка, не галерея
+                        if taken >= per_tag:
+                            break
+                        taken += 1
+                        seen_pages.add(link)
+                        post_urls.add(link)
+                        fresh.append((link, level + 1))
+                    for item in reversed(fresh):       # порядок сайта сохраняем
+                        queue.appendleft(item)
+                    # 2) другие теги и страницы списка — в конец очереди (с потолком max_tags)
+                    for raw in parser.links:
+                        link = clean_url(base or page_url, raw)
+                        if not link or link in seen_pages or link in post_urls:
+                            continue
+                        ext = os.path.splitext(urllib.parse.urlsplit(link).path)[1].lower()
+                        if ext in IMAGE_EXT or not same_scope(link, start, True):
+                            continue
+                        if len(seen_pages) >= max_tags + 1 + len(post_urls):
+                            break
+                        seen_pages.add(link)
+                        queue.append((link, level + 1))
+            elif level < depth:
                 for raw in parser.links:
                     link = clean_url(base or page_url, raw)
                     if not link or link in seen_pages:
@@ -687,13 +754,22 @@ def interactive(args):
                                   args.allow_local, deep=deep, best=best))
 
 
+TAG_PATH_RE = re.compile(r"/(tags?|categories|category|cats?|topics?|collections?)(/|$)", re.I)
+
+
+def looks_like_tag_index(url: str) -> bool:
+    """Ссылка вида https://сайт/tag/ или /categories/ — список тегов, а не одна галерея."""
+    return bool(TAG_PATH_RE.search(urllib.parse.urlsplit(url).path))
+
+
 def run_one(url, folder, number, depth, pages, side, delay, stay, allow_local,
-            smart=True, deep=False, best=False):
+            smart=True, deep=False, best=False, tags=False, per_tag=6, max_tags=30):
     try:
         return harvest(url, folder, max_photos=number, depth=max(0, min(depth, 6)),
                        max_pages=max(1, min(pages, 2000)), min_side=max(0, side),
                        delay=max(0.5, delay), stay_in_path=stay, allow_local=allow_local,
-                       smart=smart, deep=deep, best=best)
+                       smart=smart, deep=deep, best=best, tags=tags,
+                       per_tag=max(1, min(per_tag, 50)), max_tags=max(1, min(max_tags, 500)))
     except ValueError as exc:
         print(f"Ошибка: {exc}")
         return {"saved": 0, "folder": str(folder), "pages": 0, "small": 0, "duplicates": 0,
@@ -751,6 +827,12 @@ def main(argv=None) -> int:
     parser.add_argument("--root", default=os.environ.get("NEIRO_PHOTO_ROOT", DEFAULT_ROOT),
                         help="корень галереи; результат: <root>/Harvest/<сайт> или Harvest/Collection")
     parser.add_argument("--out", help="своя папка вывода (одна на все ссылки)")
+    parser.add_argument("--tags", action="store_true",
+                        help="режим «теги → галереи»: ссылка это список тегов/категорий; заходит в теги, "
+                             "открывает галереи по клику на превью и берёт все крупные кадры")
+    parser.add_argument("--no-tags", action="store_true", help="не включать режим тегов автоматически")
+    parser.add_argument("--per-tag", type=int, default=6, help="сколько галерей брать с каждого тега (6)")
+    parser.add_argument("--max-tags", type=int, default=30, help="сколько тегов обойти (30)")
     parser.add_argument("--known", help="файл с отпечатками фото вашей галереи (по одному в строке): "
                                          "такие фото не скачиваются повторно")
     parser.add_argument("--allow-local", action="store_true", help=argparse.SUPPRESS)
@@ -775,9 +857,14 @@ def main(argv=None) -> int:
     last = {}
     for number, url in enumerate(links, 1):
         print(f"\n=== [{number}/{len(links)}] {url} ===")
-        stats = run_one(url, folder, args.max, depth, pages, args.min_side, args.delay,
-                        not whole, args.allow_local, smart=not args.no_filter,
-                        deep=args.deep, best=args.best)
+        tags = args.tags or (not args.no_tags and looks_like_tag_index(url))
+        if tags:
+            print("Режим «теги → галереи»: захожу в теги, открываю галереи по превью "
+                  f"(до {args.max_tags} тегов, по {args.per_tag} галерей с каждого).")
+        stats = run_one(url, folder, args.max, depth, max(pages, 300) if tags else pages,
+                        args.min_side, args.delay, True if tags else not whole, args.allow_local,
+                        smart=not args.no_filter, deep=args.deep and not tags, best=args.best,
+                        tags=tags, per_tag=args.per_tag, max_tags=args.max_tags)
         print_summary(stats)
         total["saved"] += stats["saved"]
         total["errors"] += stats["errors"]

@@ -229,6 +229,114 @@ class HarvestTests(unittest.TestCase):
         self.assertEqual(H.safe_name("../.."), "site")
 
 
+def build_tag_site():
+    """Сайт «теги → галереи»: список тегов, страницы тегов с превью, галереи с несколькими ракурсами."""
+    def page(body):
+        return ("text/html", f"<html><body>{body}</body></html>".encode())
+
+    def thumb_link(href, seed):
+        return f'<a href="{href}"><img src="/t/{seed}.jpg"></a>'
+
+    files = {
+        "/robots.txt": ("text/plain", b"User-agent: *\nDisallow: /secret/\n"),
+        "/tag/": page('<a href="/tag/a">a</a><a href="/tag/b">b</a><a href="/tag/c">c</a>'),
+        "/tag/a": page(thumb_link("/gallery/a1", "a1") + thumb_link("/gallery/a2", "a2")
+                       + thumb_link("/gallery/a3", "a3") + '<a href="/tag/b">b</a>'),
+        "/tag/b": page(thumb_link("/gallery/b1", "b1")),
+        "/tag/c": page(thumb_link("/gallery/c1", "c1")),
+    }
+    seeds = iter(range(100, 1000))
+    def gallery(name, extra=""):
+        shots = "".join(f'<a href="/img/{name}_{i}.jpg"><img src="/t/{name}_{i}_s.jpg"></a>' for i in (1, 2, 3))
+        files[f"/gallery/{name}"] = page(shots + f'<a href="/gallery/{name}/2">2</a>'
+                                         + thumb_link("/gallery/related", "rel") + extra)
+        files[f"/gallery/{name}/2"] = page(f'<a href="/img/{name}_4.jpg"><img src="/t/{name}_4_s.jpg"></a>')
+        for i in (1, 2, 3, 4):
+            files[f"/img/{name}_{i}.jpg"] = ("image/jpeg", noise_image(next(seeds)))
+            files[f"/t/{name}_{i}_s.jpg"] = ("image/jpeg", noise_image(next(seeds), size=(80, 80)))
+        files[f"/t/{name}.jpg"] = ("image/jpeg", noise_image(next(seeds), size=(80, 80)))
+    for name in ("a1", "a2", "a3", "b1", "c1"):
+        gallery(name)
+    files["/gallery/related"] = page('<a href="/img/related_1.jpg"><img src="/t/r.jpg"></a>')
+    files["/img/related_1.jpg"] = ("image/jpeg", noise_image(999))
+    files["/t/rel.jpg"] = ("image/jpeg", noise_image(998, size=(80, 80)))
+    hits = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            hits.append(self.path)
+            item = files.get(self.path.split("?")[0])
+            if not item:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", item[0])
+            self.send_header("Content-Length", str(len(item[1])))
+            self.end_headers()
+            self.wfile.write(item[1])
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, hits
+
+
+class TagModeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server, cls.hits = build_tag_site()
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def run_tags(self, **kw):
+        self.hits.clear()
+        options = dict(max_photos=200, delay=0, min_side=300, min_bytes=1000, allow_local=True,
+                       log=lambda *_: None, tags=True, per_tag=2, max_tags=3, max_pages=100)
+        options.update(kw)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "Harvest" / "site"
+            stats = H.harvest(self.base + "/tag/", out, **options)
+            manifest = (out / H.MANIFEST).read_text(encoding="utf-8") if (out / H.MANIFEST).exists() else ""
+            files = sorted(p.name for p in out.glob("*.jpg"))
+        return stats, manifest, files
+
+    def test_tags_to_galleries_to_all_angles(self):
+        stats, manifest, files = self.run_tags()
+        # a1 и a2 (per_tag=2) со всеми 4 кадрами (3 на странице + 1 на странице 2), a3 пропущена
+        for name in ("a1", "a2"):
+            for i in (1, 2, 3, 4):
+                self.assertIn(f"{name}_{i}.jpg", manifest)
+        self.assertNotIn("a3_1.jpg", manifest)
+        self.assertIn("b1_1.jpg", manifest)                       # второй тег тоже обойдён
+        self.assertEqual(stats["saved"], len(files))
+        self.assertNotIn("_s.jpg", manifest)                      # превью не сохраняются
+
+    def test_does_not_wander_into_related_galleries(self):
+        self.run_tags()
+        self.assertNotIn("/gallery/related", self.hits)
+        self.assertNotIn("/img/related_1.jpg", self.hits)
+
+    def test_max_tags_limit_is_respected(self):
+        _stats, manifest, _files = self.run_tags(max_tags=2)      # старт + a, b; c не нужен
+        self.assertNotIn("c1_1.jpg", manifest)
+        self.assertNotIn("/tag/c", self.hits)
+
+    def test_max_photos_limit_still_applies(self):
+        stats, _m, files = self.run_tags(max_photos=5)
+        self.assertEqual(len(files), 5)
+
+    def test_tag_index_is_detected_from_the_link(self):
+        self.assertTrue(H.looks_like_tag_index("https://www.example.com/tag/"))
+        self.assertTrue(H.looks_like_tag_index("https://example.com/categories/x"))
+        self.assertFalse(H.looks_like_tag_index("https://example.com/gallery/1"))
+
+
 class HelperTests(unittest.TestCase):
     """Фильтр мусора, запасные адреса и разбор HTML без сети."""
 
