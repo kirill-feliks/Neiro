@@ -821,6 +821,10 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
     store.put("model", data)
     store.put("last_train", {"ts": time.time(), "n": len(y), "quick": bool(quick),
                              "acc": accuracy, "pairs": pairs, "mae": mae, "base": base})
+    store.put("train_history",
+              (store.get("train_history", []) +
+               [{"ts": int(time.time()), "n": len(y), "acc": round(accuracy, 3),
+                 "pairs": round(pairs, 3)}])[-60:])
     if not quick:
         store.put("pairwise_history",
                   (store.get("pairwise_history", []) + [round(pairs * 100)])[-30:])
@@ -2649,30 +2653,21 @@ padding:13px;font-size:15px;width:100%}
 .threshold label{font-weight:600}.threshold input{width:100%;accent-color:#5b8cff}
 .threshold small{color:#93a0bb}.yes{background:#14533c}.no{background:#5c2030}
 img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:14px}
+details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #2b3652;border-radius:12px;color:#aebbd4}
+.card{padding:10px 12px;background:#141a29;border:1px solid #2b3652;border-radius:12px;margin:8px 0}
+.kpi{background:#1b2336;border-radius:8px;padding:4px 8px}.kpi b{color:#fff}
 #job{color:#ffc857;margin:6px 2px}#info,#msg{color:#93a0bb;margin:6px 2px;min-height:20px}a{color:#5b8cff}
 </style><main>
 <div class="row one"><b>ИСТОЧНИК</b>
 <div id="source_label" style="color:#93a0bb">загрузка…</div></div>
 <div class="row one"><select id="focus"></select></div>
-<div class="row"><button id="show_photos">📂 Показать фотографии</button>
-<button id="v_all">🗂 Все фото</button></div>
-<div class="row"><button id="teach">🎓 Неоценённые</button>
+<div class="row"><button id="teach">🎓 Оценивать</button>
 <button id="best_mode">⭐ Лучшие фото</button></div>
-<div class="row"><button id="v_liked">❤️ Понравившиеся</button>
-<button id="v_disliked">👎 Отклонённые</button></div>
-<div class="row one"><select id="best_scope">
-<option value="folder">Лучшие: из выбранной папки</option>
-<option value="gallery">Лучшие: из всей галереи</option></select></div>
-<div class="row"><button id="liked_search">❤️ Искать по моим лайкам</button></div>
 <div class="row one threshold">
 <label for="min_score">Порог для «Лучших» и поиска по лайкам: <output id="min_score_value">8.0</output>/10</label>
 <input id="min_score" type="range" min="0" max="10" step="0.5" value="8">
 <small>Ниже порог — больше совпадений; выше порог — строже отбор.</small>
 </div>
-<div class="row"><button id="fix">🛠 Проверить спорные</button></div>
-<div id="stats">загрузка…</div>
-<div id="train_box" style="color:#93a0bb;font-size:13px;margin:4px 2px;white-space:pre-line"></div>
-<div id="warn" style="color:#ffc857;font-size:13px;margin:4px 2px"></div>
 <div id="job"></div><div id="msg"></div>
 <img id="pic" alt="Фото появится здесь" style="display:none"><div id="info">Загрузка фотографии…</div>
 <div id="liked_path" style="color:#93a0bb;font-size:12px;margin:6px 2px"></div>
@@ -2684,8 +2679,30 @@ img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:1
 <button id="next_btn">Дальше ➡</button></div>
 <div class="row"><button data-s="skip">Пропустить</button>
 <button id="undo">↩ Отменить</button></div>
-<div class="row one"><button data-act="new-round">🔁 Новый круг (вернуть показанные)</button></div>
+<div class="card" id="progress">
+<div id="procs" style="font-size:13px;color:#ffc857;margin-bottom:6px">Процессов нет</div>
+<div id="kpi" style="display:flex;gap:8px;flex-wrap:wrap;font-size:13px"></div>
+<svg id="ch_acc" viewBox="0 0 300 90" width="100%" style="margin-top:8px"></svg>
+<svg id="ch_day" viewBox="0 0 300 70" width="100%"></svg>
+</div>
+<div id="stats">загрузка…</div>
+<div id="train_box" style="color:#93a0bb;font-size:13px;margin:4px 2px;white-space:pre-line"></div>
+<div id="warn" style="color:#ffc857;font-size:13px;margin:4px 2px"></div>
 <div class="row one"><button data-act="autopilot" class="yes">🚀 Автопилот: скан → учёба → прогнозы</button></div>
+<div class="row"><input id="best_count" type="number" min="1" max="500" value="50"
+title="Сколько фото сохранить">
+<button data-act="save-best">💾 Сохранить лучшие в NEIRO_Best</button></div>
+<details><summary>⚙ Дополнительно</summary>
+<div class="row"><button id="show_photos">📂 Показать фотографии</button>
+<button id="v_all">🗂 Все фото</button></div>
+<div class="row"><button id="v_liked">❤️ Понравившиеся</button>
+<button id="v_disliked">👎 Отклонённые</button></div>
+<div class="row one"><select id="best_scope">
+<option value="folder">Лучшие: из выбранной папки</option>
+<option value="gallery">Лучшие: из всей галереи</option></select></div>
+<div class="row"><button id="liked_search">❤️ Искать по моим лайкам</button>
+<button id="fix">🛠 Проверить спорные</button></div>
+<div class="row one"><button data-act="new-round">🔁 Новый круг (вернуть показанные)</button></div>
 <div class="row"><button data-act="scan">🔄 Найти новые фото и папки</button>
 <button data-act="import">❤️ Учить на папках</button>
 <button data-act="vision">👁 Построить визуальный индекс</button>
@@ -2693,15 +2710,13 @@ img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:1
 <button data-act="train">🧠 Обучить</button>
 <button data-act="pick">⭐ Отобрать лучшие</button>
 </div>
-<div class="row"><input id="best_count" type="number" min="1" max="500" value="50"
-title="Сколько фото сохранить">
-<button data-act="save-best">💾 Сохранить лучшие в NEIRO_Best</button></div>
 <div class="row one"><select id="train_from"></select></div>
 <div class="row"><input id="train_number" type="number" min="1" step="1"
 placeholder="Номер папки, например 2">
 <button id="select_number">Выбрать номер</button></div>
 <div class="row"><button id="as_like">❤️ Выбранная папка — лайки</button>
 <button id="as_dislike">👎 Выбранная папка — дизлайки</button></div>
+</details>
 <p><a id="report" href="#">📊 Открыть графики</a></p></main><script>
 const T=new URLSearchParams(location.search).get('t');
 const $=id=>document.getElementById(id);
@@ -2777,6 +2792,7 @@ function call(path,body){
 async function poll(){
  if(!statusBusy){statusBusy=true;
   try{const d=await api('/status',{});
+   $('procs').textContent=d.running?('⏳ Сейчас: '+d.running+(d.waiting&&d.waiting.length?' · дальше по очереди: '+d.waiting.join(', '):'')):'Процессов нет — всё свободно';
    if(d.job)$('job').textContent='⏳ '+(d.state||'Работаю')+': '+d.job+' — можно продолжать оценивать фото; новые задачи встанут в очередь';
    else if(working){$('job').textContent=(d.state=='Ошибка'?'⚠️ ':'✅ ')+d.done;if(!cur)call('/next',{mode})}
    working=!!d.job
@@ -2786,6 +2802,31 @@ async function poll(){
  setTimeout(poll,1500)
 }
 let badInRow=0,d_focus_last;
+function drawProgress(t){
+ const ns='http://www.w3.org/2000/svg';
+ const mk=(tag,at)=>{const e=document.createElementNS(ns,tag);for(const k in at)e.setAttribute(k,at[k]);return e};
+ const last=t.history&&t.history.length?t.history[t.history.length-1]:null;
+ const today=(t.daily||[]).length?t.daily[t.daily.length-1][1]:0;
+ $('kpi').innerHTML='';
+ for(const [k,v] of [['Оценок',t.total],['За последний день',today],['👍',t.pos],['👎',t.neg],
+   ['Ранжирование',last?Math.round(last.pairs*100)+'%':'—']]){
+  const e=document.createElement('span');e.className='kpi';e.innerHTML=k+': <b>'+v+'</b>';$('kpi').appendChild(e)}
+ const a=$('ch_acc');a.textContent='';
+ a.appendChild(mk('text',{x:2,y:11,fill:'#93a0bb','font-size':10})).textContent='Качество ранжирования по обучениям, % (пунктир = 70%)';
+ const h=t.history||[];
+ const y=v=>80-(Math.min(Math.max(v,40),100)-40)/60*62;
+ a.appendChild(mk('line',{x1:0,x2:300,y1:y(70),y2:y(70),stroke:'#5b8cff','stroke-dasharray':'4 3','stroke-width':1}));
+ if(h.length>=2){const step=290/(h.length-1);
+  a.appendChild(mk('polyline',{fill:'none',stroke:'#14c38e','stroke-width':2,
+   points:h.map((p,i)=>(5+i*step)+','+y(p.pairs*100)).join(' ')}))}
+ else a.appendChild(mk('text',{x:60,y:50,fill:'#93a0bb','font-size':11})).textContent='График появится после 2 обучений';
+ const dd=$('ch_day');dd.textContent='';
+ dd.appendChild(mk('text',{x:2,y:10,fill:'#93a0bb','font-size':10})).textContent='Оценок по дням';
+ const days=t.daily||[],mx=Math.max(1,...days.map(x=>x[1])),w=290/Math.max(days.length,1);
+ days.forEach((x,i)=>{const hh=x[1]/mx*40;
+  dd.appendChild(mk('rect',{x:5+i*w+1,y:60-hh,width:Math.max(w-3,2),height:hh,fill:'#5b8cff'}));
+  dd.appendChild(mk('text',{x:5+i*w+1,y:69,fill:'#93a0bb','font-size':7})).textContent=x[0]})}
+
 function show(d){
  if(d.source)$('source_label').textContent='📍 '+d.source.label+' — найдено фото: '+d.source.count+(d.reviewed?' · просмотрено: '+d.reviewed:'');
  if(d.best_scope)$('best_scope').value=d.best_scope;
@@ -2794,7 +2835,7 @@ function show(d){
   if(t.ts)x+='\\nПоследнее обучение: '+t.ts+(t.quick?' (быстрое)':'')+' · на '+t.n+' оценках · угадывает да/нет '+Math.round(t.acc*100)+'% · ранжирование '+Math.round(t.pairs*100)+'%';
   else x+='\\nМодель ещё не обучена';
   if(t.new_since>0)x+='\\n⚠ Новых оценок после обучения: '+t.new_since+' — нажмите «Обучить»';
-  $('train_box').textContent=x}
+  $('train_box').textContent=x;drawProgress(t)}
  $('warn').textContent=d.warn||'';
  for(const id of ['v_all','v_liked','v_disliked'])$(id).className=mode==id?'on':'';
  if(d.folders){fill($('focus'),'🔎 Искать во всех папках',d.focus_folders||d.folders,
@@ -2957,7 +2998,13 @@ class Panel:
             except (OSError, UnicodeDecodeError):
                 pass
             text = text or "Работаю"
-        return {"job": text, "done": self.done, "state": self.state_label()}
+        names = {"scan": "поиск новых фото", "import": "учёба на папках", "train": "обучение",
+                 "self": "самообучение", "vision": "визуальный индекс", "pick": "отбор лучших",
+                 "save-best": "сохранение лучших", "scores": "прогнозы", "liked-search": "поиск по лайкам"}
+        waiting = [names.get(a, a) for a, _extra in self.waiting]
+        return {"job": text, "done": self.done, "state": self.state_label(),
+                "running": names.get(self.job_act, self.job_act) if self.busy() else "",
+                "waiting": waiting}
 
     # ── очередь фото ──
     def refill(self):
@@ -3212,6 +3259,11 @@ class Panel:
             info.update(ts=time.strftime("%d.%m %H:%M", time.localtime(last["ts"])),
                         acc=last["acc"], pairs=last["pairs"], mae=last["mae"], n=last["n"],
                         quick=last.get("quick", False))
+        info["history"] = (self.app.store.get("train_history", []) or [])[-30:]
+        daily = db.execute(
+            "SELECT strftime('%d.%m', ts, 'unixepoch', 'localtime') d, COUNT(*) FROM ratings "
+            "WHERE ts>? GROUP BY d ORDER BY MIN(ts)", (time.time() - 14 * 86400,)).fetchall()
+        info["daily"] = [[d, n] for d, n in daily]
         if self.model:
             info["new_since"] = one("SELECT COUNT(*) FROM ratings WHERE ts>?",
                                     self.model.d.get("stamp", 0))
