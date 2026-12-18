@@ -844,7 +844,7 @@ class ReportTests(unittest.TestCase):
         items = list(APP.score_all(self.app, self.model, "t", cached_only=False))
         with silence():
             cards = APP.best_cards(self.app, items, 24)
-        shown = [float(c.split("<b>")[1].split("</b>")[0]) for c in cards]
+        shown = [float(c.split("прогноз ")[1].split(" ")[0]) for c in cards]
         self.assertEqual(shown, sorted(shown, reverse=True))
         self.assertTrue(cards)
 
@@ -1009,6 +1009,50 @@ class VisionSeriesCheckTests(unittest.TestCase):
         series = _np.repeat(_np.arange(60), 10)
         split = sum(len(set(groups[series == c])) > 1 for c in range(60))
         self.assertLessEqual(split, 5)
+
+
+class ReportBestPhotosTests(unittest.TestCase):
+    """Отчёт: лучшие находки кликабельны, с процентилем, без секретного токена в файле."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+        train_on_gallery(self.app)
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+
+    def build(self, web):
+        with silence():
+            APP.report(self.app, open_it=False)                # считает и кэширует прогнозы
+            if web:
+                APP.report(self.app, open_it=False, web=True)
+        return (self.app.home / "report.html").read_text(encoding="utf-8")
+
+    def test_cards_have_rank_and_percentile(self):
+        page = self.build(False)
+        self.assertIn("лучше, чем", page)
+        self.assertIn("№1", page)
+        self.assertNotIn("/pic?", page)                         # из файла ссылки на панель не работают
+
+    def test_web_cards_are_links_and_the_real_token_is_not_written_to_disk(self):
+        self.app.store.put("token", "SECRET-TOKEN-123")
+        page = self.build(True)
+        self.assertIn('href="/pic?t=__TOKEN__&p=', page)
+        self.assertIn('target="_blank"', page)
+        self.assertNotIn("SECRET-TOKEN-123", page)
+
+    def test_full_photo_route_only_serves_indexed_files(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        start = source.index('elif route == "/pic":')
+        block = source[start:start + 900]
+        self.assertIn("SELECT 1 FROM photos WHERE path=?", block)
+        self.assertIn("is_file()", block)
+        self.assertIn('replace(b"__TOKEN__", token.encode())', source)
 
 
 class AutoTrainSchedulerTests(unittest.TestCase):

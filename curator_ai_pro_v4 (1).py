@@ -47,7 +47,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from operator import mul
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 try:                           # Termux/Linux: блокировки файлов
     import fcntl
@@ -2470,9 +2470,14 @@ def thumb(path):
     return "data:image/jpeg;base64," + base64.b64encode(jpeg(path, 320)).decode()
 
 
-def best_cards(app, items, limit=24):
-    """Плитки лучших находок: по рейтингу, без брака, без дублей и уже оценённых."""
+def best_cards(app, items, limit=24, token=None):
+    """Плитки лучших находок: по рейтингу, без брака, без дублей и уже оценённых.
+
+    token: если отчёт открыт из панели, фото кликабельно (открывается крупно).
+    Подпись «лучше, чем N% фото» надёжнее самого балла: прогнозы сжаты к середине шкалы.
+    """
     taken = rated_hashes(app.store)
+    everything = sorted(i["score"] for i in items)
     cards = []
     for item in sorted(items, key=lambda i: -i["score"]):
         if len(cards) >= limit:
@@ -2488,8 +2493,14 @@ def best_cards(app, items, limit=24):
                 where = where.relative_to(app.source)
             except ValueError:
                 pass
-            cards.append(f'<figure><img src="{thumb(item["path"])}">'
-                         f'<figcaption><b>{item["score"]:.1f}</b> · кач. {quality:.0f}<br>'
+            share = 100.0 * bisect.bisect_left(everything, item["score"]) / max(1, len(everything))
+            image = f'<img src="{thumb(item["path"])}" loading="lazy">'
+            if token:
+                link = f'/pic?t={token}&p={quote(item["path"], safe="")}'
+                image = f'<a href="{link}" target="_blank" rel="noopener">{image}</a>'
+            cards.append(f'<figure>{image}'
+                         f'<figcaption><b>№{len(cards) + 1}</b> · лучше, чем {share:.0f}% фото<br>'
+                         f'прогноз {item["score"]:.1f} · кач. {quality:.0f}<br>'
                          f'<small>{html.escape(str(where.parent))}</small></figcaption></figure>')
             taken.append(item["dhash"])
         except (OSError, ValueError, SyntaxError):
@@ -2514,7 +2525,7 @@ def report(app, open_it=True, web=False):
 
     known = load_scores(app.store) if web else None
     pool = [i for i in items if known is None or i["path"] in known]   # без прогноза — не берём
-    cards = best_cards(app, pool, 24)
+    cards = best_cards(app, pool, 48, token="__TOKEN__" if web else None)
     total = db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
     plus = db.execute("SELECT COUNT(*) FROM ratings WHERE score>=?", (STRONG_PLUS,)).fetchone()[0]
     minus = db.execute("SELECT COUNT(*) FROM ratings WHERE score<=?", (STRONG_MINUS,)).fetchone()[0]
@@ -2544,10 +2555,11 @@ def report(app, open_it=True, web=False):
                                  ["#ffc857"] * 4 + ["#35d49a"] * 3)),
         ("Прогноз по неоценённым фото",
          svg_bars(forecast, range(10), ["#5b8cff"] * 10)),
-        ("Лучшие находки (по рейтингу модели, без повторов ваших оценок)",
+        ("Лучшие находки: топ-48 по рейтингу модели (без уже оценённых)",
          (f'<div class="grid">{"".join(cards)}</div>'
-          "<small>Число — условный прогноз вкуса, важен порядок, а не значение. "
-          "Модель ошибается: оценивайте находки в панели, и она станет точнее.</small>")
+          "<small>Порядок — это рейтинг модели: №1 самое вероятное попадание в ваш вкус. Прогноз сжат к середине "
+          "шкалы (10/10 модель почти не ставит), поэтому смотрите на «лучше, чем N% фото». "
+          "Нажмите на фото, чтобы открыть крупно. Модель ошибается: оценивайте находки в панели, и она станет точнее.</small>")
          if cards else "<small>Пока нечего показать: дождитесь прогнозов "
                        "(«🚀 Автопилот») или оцените больше фото.</small>"),
     ]
@@ -4448,6 +4460,18 @@ def serve(app, args):
                     except Exception as exc:
                         print(yellow(f"Превью не удалось: {type(exc).__name__}: {exc}"))
                         return self.send_error(415, "Cannot decode image")
+                elif route == "/pic":
+                    # Крупное фото из отчёта. Только файлы, известные индексу: произвольные пути не отдаём.
+                    requested = q.get("p", "")
+                    with lock:
+                        known = app.store.db.execute("SELECT 1 FROM photos WHERE path=?", (requested,)).fetchone()
+                    if not requested or not known or not Path(requested).is_file():
+                        return self.send_error(404)
+                    try:
+                        self.send(cached_jpeg(app.db_path.parent / "thumbs", requested, 1600), "image/jpeg")
+                    except Exception as exc:
+                        print(yellow(f"Фото не удалось: {type(exc).__name__}: {exc}"))
+                        return self.send_error(415, "Cannot decode image")
                 elif route == "/report":
                     # Отчёт тяжёлый: формируем его отдельно, не блокируя кнопки.
                     target = app.home / "report.html"
@@ -4460,7 +4484,8 @@ def serve(app, args):
                         return self.send(
                             "<meta charset=utf-8><h2>Сначала обучите "
                             "модель.</h2>".encode(), html_type)
-                    self.send(target.read_bytes(), html_type)
+                    # секрет в файл на диске не пишем: там метка, ссылка получает токен только при показе
+                    self.send(target.read_bytes().replace(b"__TOKEN__", token.encode()), html_type)
                 else:
                     self.send_error(404)
             except ConnectionError:
