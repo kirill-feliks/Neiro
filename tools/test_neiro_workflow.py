@@ -551,7 +551,7 @@ class PanelLogicTests(unittest.TestCase):
 
     def test_best_mode_does_not_restart_score_job_in_a_loop(self):
         self.panel.scores = {}                                # прогнозов нет
-        with mock.patch.object(APP.subprocess, "Popen") as popen:
+        with mock.patch.object(APP, "BEST_ONTHEFLY", 0), mock.patch.object(APP.subprocess, "Popen") as popen:
             popen.return_value.poll.return_value = 0          # задача мгновенно «кончилась»
             for _ in range(4):
                 self.panel.pending = False
@@ -1055,6 +1055,51 @@ class ReportBestPhotosTests(unittest.TestCase):
         self.assertIn('replace(b"__TOKEN__", token.encode())', source)
 
 
+class BestAfterQuickTrainTests(unittest.TestCase):
+    """«Лучшие» не пустеют после быстрого дообучения: оно считает прогнозы только неоценённых фото."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+        train_on_gallery(self.app)
+        self.args = SimpleNamespace(db=str(self.app.db_path), threshold=0.0, workers=2,
+                                    liked_from=None, port=0)
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+
+    def test_best_shows_photos_without_waiting_for_a_scores_job(self):
+        model = APP.load_model(self.app.store)
+        self.app.focus = ""
+        with silence():
+            APP.score_all(self.app, model, "t", include_rated=False)     # как делает train-quick
+        panel = APP.Panel(self.app, self.args)
+        started = []
+        panel.start = lambda act, extra=(): started.append(act) or ""
+        panel.busy = lambda: False
+        panel.scores = APP.load_scores(self.app.store)
+        reply = panel.reply("best", min_score=0)
+        self.assertIsNotNone(reply["item"], reply.get("msg"))
+        self.assertNotIn("scores", started)
+
+    def test_a_few_missing_forecasts_are_computed_on_the_fly(self):
+        model = APP.load_model(self.app.store)
+        self.app.focus = ""
+        with silence():
+            APP.score_all(self.app, model, "t", include_rated=False)
+        panel = APP.Panel(self.app, self.args)
+        panel.start = lambda act, extra=(): ""
+        panel.busy = lambda: False
+        panel.scores = dict(list(APP.load_scores(self.app.store).items())[3:])   # у трёх фото прогноза нет
+        reply = panel.reply("best", min_score=0)
+        self.assertIsNotNone(reply["item"])
+        self.assertFalse(panel.scores_incomplete)
+
+
 class ModelHealthTests(unittest.TestCase):
     """«Что с моделью»: честная проверка по прогнозам, сделанным до оценки."""
 
@@ -1192,6 +1237,33 @@ class AutoTrainSchedulerTests(unittest.TestCase):
     def test_auto_cycle_best_stage_ignores_the_threshold(self):
         source = APP_FILE.read_text(encoding="utf-8")
         self.assertIn('not self.best_auto and not getattr(self, "_auto_req", False)', source)
+
+    def test_toggle_button_turns_autotraining_off_and_on_and_is_remembered(self):
+        total = self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        self.bump(APP.retrain_gap(total))
+        self.panel.mode = "teach"
+        self.assertTrue(self.panel.autotrain_info()["on"])
+        reply = self.panel.act({"mode": "teach", "act": "autotrain-toggle"})       # выключаем
+        self.assertFalse(self.panel.autotrain_on)
+        self.assertIn("ВЫКЛ", reply["autotrain"]["text"])
+        self.assertFalse(self.app.store.get("autotrain_on"))
+        self.assertFalse(self.panel.autotrain())
+        self.assertEqual(self.started, [])
+        args = SimpleNamespace(db=str(self.app.db_path), threshold=7.0, workers=2, liked_from=None, port=0)
+        self.assertFalse(APP.Panel(self.app, args).autotrain_on)                   # после перезапуска так же
+        self.panel.act({"mode": "teach", "act": "autotrain-toggle"})               # включаем: сразу догоняет
+        self.assertTrue(self.panel.autotrain_on)
+        self.assertEqual(self.started, ["train-quick"])
+
+    def test_info_text_says_when_the_next_training_comes(self):
+        total = self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        self.app.store.put("autotrain_n", total)
+        self.panel.mode = "teach"
+        text = self.panel.autotrain_info()["text"]
+        self.assertIn("ВКЛ", text)
+        self.assertIn("следующее через", text)
+        self.panel.mode = "best"
+        self.assertIn("на паузе", self.panel.autotrain_info()["text"])
 
     def test_no_model_means_no_autotrain(self):
         self.panel.model = None

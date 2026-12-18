@@ -76,6 +76,7 @@ MAX_TRAIN = 6000               # потолок полного обучения 
 MAX_TRAIN_QUICK = 2500         # быстрое обучение: равномерная выборка из ВСЕХ оценок
 KNN_MEMORY = 500               # сколько оценок помнит «сосед»
 COACH_TEACH, COACH_BEST = 100, 30   # шаги цикла «Тренера»: оценки в 🎓 и проверки в ⭐
+BEST_ONTHEFLY = 400            # «Лучшие»: столько фото без прогноза считаем сразу, больше — отдельной задачей
 RETRAIN_EVERY = 40             # Android: реже запускаем тяжёлое обучение (верхняя граница)
 
 
@@ -3152,6 +3153,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div id="source_label" style="color:#93a0bb">загрузка…</div></div>
 <div class="row one"><select id="focus"></select></div>
 <div class="row one"><button id="auto_mode" class="yes">🔁 Авто-цикл: вы оцениваете, остальное сама</button></div>
+<div class="row one"><button id="autotrain_btn">🤖 Автообучение…</button></div>
 <div class="row"><button id="teach">🎓 Оценивать</button>
 <button id="best_mode">⭐ Лучшие фото</button></div>
 <div class="row one threshold">
@@ -3376,6 +3378,7 @@ function show(d){
   if(t.new_since>0)x+='\\n⚠ Новых оценок после обучения: '+t.new_since+' — нажмите «Обучить»';
   $('train_box').textContent=x;drawProgress(t)}
  $('warn').textContent=d.warn||'';
+ if(d.autotrain){const ab=$('autotrain_btn');ab.textContent=d.autotrain.text;ab.className=d.autotrain.on?'yes on':''}
  if(d.health&&d.health.text){$('health_box').textContent='🧭 Что с моделью\\n'+d.health.text}
  if(d.vision){const v=d.vision;$('vision_box').textContent='👁 '+v.verdict+(v.next?'\\n→ '+v.next:'')+(v.diag?'\\n\\n🩺 '+v.diag:'')}
  for(const id of ['v_all','v_liked','v_disliked'])$(id).className=mode==id?'on':'';
@@ -3420,6 +3423,7 @@ function renderTags(list){
   const cb=document.createElement('input');cb.type='checkbox';cb.dataset.url=t[1];cb.onchange=tagCount;
   row.appendChild(cb);row.appendChild(document.createTextNode(' '+(i+1)+'. '+t[0]+(t[2]?' ('+t[2]+')':'')));box.appendChild(row)});
  $('h_tagbox').style.display=list.length?'block':'none';tagCount()}
+$('autotrain_btn').onclick=()=>call('/act',{mode,act:'autotrain-toggle'});
 $('h_find').onclick=()=>call('/act',{mode,act:'tags-find',links:$('h_links').value});
 $('h_tag_all').onclick=()=>{tagChecks().forEach(c=>c.checked=true);tagCount()};
 $('h_tag_none').onclick=()=>{tagChecks().forEach(c=>c.checked=false);tagCount()};
@@ -3506,6 +3510,7 @@ class Panel:
         self.browse_pos, self.browse_total, self.reviewed = 0, 0, 0
         self.job_act, self.scores_attempt, self.scores_incomplete = "", None, False
         self.worker, self.pending, self.waiting = None, False, []
+        self.autotrain_on = bool(app.store.get("autotrain_on", True))   # кнопка «Автообучение» в панели
         self.tag_list, self.tags_rev = [], 0
         try:
             saved = json.loads((Path(app.db_path).parent / "tags.json").read_text(encoding="utf-8"))
@@ -3576,12 +3581,33 @@ class Panel:
             else:
                 self.autotrain()              # пока шло обучение, накопились новые оценки
 
+    def autotrain_info(self):
+        """Состояние кнопки «Автообучение»: включено ли и когда следующее дообучение."""
+        if not self.autotrain_on:
+            return {"on": False, "text": "🤖 Автообучение: ВЫКЛ · нажмите, чтобы включить"}
+        if not self.model:
+            return {"on": True, "text": "🤖 Автообучение: ВКЛ · первая модель создаётся после 30 оценок"}
+        if self.busy() and self.job_act in ("train", "train-quick", "self"):
+            return {"on": True, "text": "🤖 Автообучение: ВКЛ · сейчас идёт обучение"}
+        if self.mode in ("best", "fix"):
+            return {"on": True, "text": "🤖 Автообучение: ВКЛ · на паузе в «Лучших», продолжится в «Оценивать»"}
+        store = self.app.store
+        total = store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        since_stamp = store.db.execute("SELECT COUNT(*) FROM ratings WHERE ts>?",
+                                       (self.model.d.get("stamp", 0),)).fetchone()[0]
+        gap = retrain_gap(total)
+        left = max(gap - since_stamp, gap - (total - int(store.get("autotrain_n", 0) or 0)), 0)
+        return {"on": True, "text": f"🤖 Автообучение: ВКЛ · следующее через {left} оценок" if left else
+                "🤖 Автообучение: ВКЛ · запускается"}
+
     def autotrain(self):
         """Сама запускает быстрое дообучение, когда набралось достаточно новых оценок.
 
         Раньше обучение шло только при «оценок кратно 40» и пропадало, если в этот момент
         что-то работало. Теперь считаем новые оценки с прошлого обучения, а после каждого
         задания проверяем накопленное. Задания идут строго по одному."""
+        if not self.autotrain_on:
+            return False                      # выключено кнопкой «Автообучение»
         if self.busy() or self.pending or self.waiting or not self.model:
             return False                      # первую модель создаёт auto_stage/«Обучить»
         if self.mode in ("best", "fix"):
@@ -3797,8 +3823,22 @@ class Panel:
         if self.mode == "best" and self.model:
             # Для глобального топа нельзя ранжировать случайные 500 кадров:
             # сначала считаем прогнозы для всего кэша в отдельном процессе.
-            known_paths = set(self.scores)
-            if len(known_paths.intersection(i["path"] for i in items)) < len(items):
+            # Прогноз нужен только тем фото, которые можно показать: не оценённым, не пропущенным
+            # и не копиям уже оценённого. Быстрое дообучение считает ровно их, поэтому «Лучшие»
+            # больше не пустеют и не запускают лишний пересчёт после каждого дообучения.
+            db0 = self.app.store.db
+            rated_now = {r[0] for r in db0.execute("SELECT path FROM ratings WHERE path IS NOT NULL")}
+            skipped_now = blocked_keys(self.app.store)
+            near_rated = HashIndex(rated_hashes(self.app.store))
+            items = [i for i in items if i["path"] not in rated_now and i["key"] not in skipped_now
+                     and not near_rated.near(i["dhash"])]
+            missing = [i for i in items if i["path"] not in self.scores]
+            if missing and len(missing) <= BEST_ONTHEFLY:
+                for item in missing:                 # немного без прогноза: считаем сразу
+                    apply_model(self.model, item)
+                    self.scores[item["path"]] = (item["score"], item["doubt"])
+                missing = []
+            if missing:
                 attempt = (self.model.d.get("stamp"), len(items))
                 # Одна попытка на состояние: сбой не должен запускать задачи по кругу.
                 if (not self.busy() and attempt != self.scores_attempt
@@ -3992,6 +4032,7 @@ class Panel:
                     "прогнозы ориентировочные, это не «объективная красота».")
         return {"mode": mode, "stats": stats, "msg": msg, "item": item, "train": info, "warn": warn,
                 "vision": self.vision_info(), "health": self.health_info(),
+                "autotrain": self.autotrain_info(),
                 "coach": self.coach(info),
                 "auto": self.auto_info(mode) if auto else None,
                 "state": self.state_label(), "best_scope": self.best_scope,
@@ -4482,6 +4523,15 @@ class Panel:
                 extra += ("--threshold", "0")
         if data["act"] == "harvest":
             return self.reply(data["mode"], self.harvest_start(data))
+        if data["act"] == "autotrain-toggle":
+            self.autotrain_on = not self.autotrain_on
+            self.app.store.put("autotrain_on", self.autotrain_on)
+            if self.autotrain_on:
+                self.autotrain()
+            return self.reply(data["mode"], "Автообучение включено: модель дообучается сама по мере ваших оценок."
+                              if self.autotrain_on else
+                              "Автообучение выключено: модель обучается только по кнопке «Обучить» "
+                              "и в конце авто-цикла.")
         if data["act"] == "tags-find":
             return self.reply(data["mode"], self.tags_find(data))
         if data["act"] == "harvest-stop":
