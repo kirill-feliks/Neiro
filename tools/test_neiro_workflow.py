@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Регрессионные проверки основного цикла NEIRO:
+выбрал папку → увидел настоящие фото → оценил → получил подборку → сохранил в NEIRO_Best.
+
+Без доступа к пользовательским фото: галерея создаётся во временной папке.
+Тесты 'HTTP' поднимают настоящую панель отдельным процессом.
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import importlib.util
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from PIL import Image, ImageDraw
+
+ROOT = Path(__file__).resolve().parents[1]
+APP_FILE = ROOT / "curator_ai_pro_v4 (1).py"
+SPEC = importlib.util.spec_from_file_location("neiro_workflow_under_test", APP_FILE)
+APP = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(APP)
+
+
+# ───────────────────────────── вспомогательное ─────────────────────────────
+def make_photo(path: Path, warm: float, seed: int, ext: str | None = None) -> Path:
+    """Небольшое настоящее изображение (разные цвета и фигуры)."""
+    rnd = random.Random(seed)
+    image = Image.new("RGB", (320, 240), (int(40 + 200 * warm), rnd.randint(40, 200),
+                                          int(230 - 200 * warm)))
+    draw = ImageDraw.Draw(image)
+    for _ in range(rnd.randint(4, 25)):
+        x, y, size = rnd.randint(0, 260), rnd.randint(0, 190), rnd.randint(15, 90)
+        draw.ellipse([x, y, x + size, y + size],
+                     fill=tuple(rnd.randint(0, 255) for _ in range(3)))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image.save(path.with_suffix(ext) if ext else path)
+    return path
+
+
+def make_gallery(root: Path) -> dict[str, int]:
+    """Вложенные папки, кириллица, пробелы, % и _ в именах; разные форматы."""
+    layout = {"Camera": 6, "Travel/Горы": 5, "Travel/Море": 5, "Travel/Cities/Алматы центр": 4,
+              "Мои фото/Семья 2024": 4, "100%_done": 3, "100X_done": 3}
+    seed = 0
+    for rel, count in layout.items():
+        for i in range(count):
+            seed += 1
+            ext = [".jpg", ".png", ".webp", ".jpeg"][i % 4]
+            make_photo(root / rel / f"фото {i:02d}{ext}", warm=(seed % 10) / 10, seed=seed)
+    return layout
+
+
+def make_app(tmp: Path, source: Path, **extra) -> "APP.App":
+    args = SimpleNamespace(db=str(tmp / "curator.db"), home=str(source), source=str(source),
+                           workers=2, move=False, liked_from=None, vision_model=None, **extra)
+    return APP.App(args)
+
+
+@contextlib.contextmanager
+def silence():
+    """Заглушить вывод программы (панели и прогресс-бары) на время вызова."""
+    with open(os.devnull, "w") as sink, mock.patch("sys.stdout", new=sink):
+        yield
+
+
+def scan_quietly(app):
+    with silence():
+        return APP.scan(app)
+
+
+def train_on_gallery(app, count=24):
+    """Реальные оценки реальных фото и реальное обучение (быстрый режим)."""
+    rows = app.store.db.execute(
+        "SELECT path,size,mtime,feats,dhash,w,h FROM photos WHERE feats IS NOT NULL "
+        "ORDER BY path").fetchall()
+    session = 1
+    for index, (path, size, mtime, blob, hsh, w, h) in enumerate(rows[:count]):
+        warm = APP.unpack(blob)[APP.NAMES.index("теплота")]
+        score = 9.0 if warm > 0 else 1.0
+        item = {"path": path, "key": APP.file_key(size, mtime, path), "blob": blob,
+                "dhash": int(hsh, 16), "w": w, "h": h, "score": 5.0}
+        with silence():
+            APP.apply_rating(app, item, score, session, None)
+    with silence():
+        return APP.train(app.store, quick=True, verbose=False)
+
+
+# ───────────────────────────── режимы просмотра ────────────────────────────
+class FolderViewTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        self.layout = make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+
+    def paths(self, mode="v_all"):
+        total = APP.browse_total(self.app, mode)
+        rows = []
+        while len(rows) < total:
+            page = APP.browse_rows(self.app, mode, len(rows), 7)
+            self.assertTrue(page)
+            rows += page
+        return [row["path"] for row in rows], total
+
+    def test_whole_gallery_lists_every_photo_once(self):
+        paths, total = self.paths()
+        self.assertEqual(total, sum(self.layout.values()))
+        self.assertEqual(len(paths), len(set(paths)))
+        self.assertTrue(all(Path(p).is_file() for p in paths))
+
+    def test_selected_folder_includes_nested_folders(self):
+        self.app.focus = "Travel"
+        paths, total = self.paths()
+        self.assertEqual(total, 5 + 5 + 4)
+        self.assertTrue(all("/Travel/" in p for p in paths))
+
+    def test_nested_folder_only_its_own_photos_with_cyrillic_and_spaces(self):
+        self.app.focus = "Travel/Cities/Алматы центр"
+        paths, total = self.paths()
+        self.assertEqual(total, 4)
+        self.assertTrue(all("/Travel/Cities/Алматы центр/" in p for p in paths))
+
+    def test_percent_and_underscore_in_folder_names_do_not_leak(self):
+        """Диапазон пути вместо LIKE: '100%_done' не должен цеплять '100X_done'."""
+        self.app.focus = "100%_done"
+        paths, total = self.paths()
+        self.assertEqual(total, 3)
+        self.assertTrue(all("/100%_done/" in p for p in paths))
+
+    def test_sibling_folders_with_similar_names_do_not_leak(self):
+        """«Travel» не должна подтягивать «Travel2», «Travel_old» и «Travel-x»."""
+        for sibling in ("Travel2", "Travel_old", "Travel-x", "Travel Копия"):
+            make_photo(self.root / sibling / "a.jpg", 0.3, hash(sibling) % 1000)
+        scan_quietly(self.app)
+        self.app.focus = "Travel"
+        paths, total = self.paths()
+        self.assertEqual(total, 14)
+        self.assertTrue(all("/Travel/" in p for p in paths), paths)
+        self.app.focus = "Travel2"
+        self.assertEqual(APP.browse_total(self.app, "v_all"), 1)
+
+    def test_paging_has_no_gaps_or_repeats(self):
+        first = APP.browse_rows(self.app, "v_all", 0, 10)
+        second = APP.browse_rows(self.app, "v_all", 10, 10)
+        self.assertFalse({r["path"] for r in first} & {r["path"] for r in second})
+
+    def test_result_and_label_folders_are_not_gallery_photos(self):
+        make_photo(self.root / "NEIRO_Best" / "Camera" / "copy.jpg", 0.5, 999)
+        make_photo(self.root / "Liked" / "x.jpg", 0.9, 998)
+        make_photo(self.root / "review" / "r.jpg", 0.1, 997)
+        before = APP.browse_total(self.app, "v_all")
+        scan_quietly(self.app)       # повторный скан не должен «найти» копии
+        self.assertEqual(APP.browse_total(self.app, "v_all"), before)
+        listed, _ = self.paths()
+        self.assertFalse([p for p in listed if "/NEIRO_Best/" in p or "/Liked/" in p
+                          or "/review/" in p])
+        self.assertEqual(self.app.store.db.execute(
+            "SELECT COUNT(*) FROM photos WHERE path LIKE '%/NEIRO_Best/%'").fetchone()[0], 0)
+
+    def test_liked_and_disliked_views_are_scoped_by_folder(self):
+        rows = self.app.store.db.execute(
+            "SELECT path,size,mtime,feats,dhash,w,h FROM photos ORDER BY path").fetchall()
+        for path, size, mtime, blob, hsh, w, h in rows:
+            score = 9.0 if "/Travel/" in path else 1.0 if "/Camera/" in path else None
+            if score is None:
+                continue
+            item = {"path": path, "key": APP.file_key(size, mtime, path), "blob": blob,
+                    "dhash": int(hsh, 16), "w": w, "h": h, "score": 5.0}
+            with silence():
+                APP.apply_rating(self.app, item, score, 1, None)
+        self.assertEqual(APP.browse_total(self.app, "v_liked"), 14)
+        self.assertEqual(APP.browse_total(self.app, "v_disliked"), 6)
+        self.app.focus = "Travel/Горы"
+        self.assertEqual(APP.browse_total(self.app, "v_liked"), 5)
+        self.assertEqual(APP.browse_total(self.app, "v_disliked"), 0)
+
+    def test_hash_index_matches_brute_force_duplicate_search(self):
+        rnd = random.Random(5)
+        base = [rnd.getrandbits(64) for _ in range(500)]
+        index = APP.HashIndex(base)
+        for _ in range(5000):
+            value = rnd.choice(base)
+            for _ in range(rnd.randint(0, 9)):
+                value ^= 1 << rnd.randrange(64)
+            if rnd.random() < 0.3:
+                value = rnd.getrandbits(64)
+            self.assertEqual(index.near(value), APP.is_dup(value, base))
+
+
+# ───────────────────────────── оценки ──────────────────────────────────────
+class RatingSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+        self.photo = APP.browse_rows(self.app, "v_all", 0, 1)[0]
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+
+    def ratings(self):
+        return self.app.store.db.execute("SELECT score FROM ratings ORDER BY ts").fetchall()
+
+    def test_rerating_replaces_previous_and_undo_restores_it(self):
+        with silence():
+            first = APP.apply_rating(self.app, dict(self.photo), 9.0, 1, None)
+            again = dict(self.photo)
+            second = APP.apply_rating(self.app, again, 2.0, 1, None)
+        self.assertEqual(self.ratings(), [(2.0,)])          # не две конфликтующие записи
+        APP.undo(self.app, second)
+        self.assertEqual(self.ratings(), [(9.0,)])          # прежняя оценка вернулась
+        APP.undo(self.app, first)
+        self.assertEqual(self.ratings(), [])
+
+    def test_rerating_a_photo_that_has_an_old_format_rating_does_not_duplicate_it(self):
+        """В старых базах оценки лежат под ключом «размер:время» — не должно быть двух записей."""
+        photo = dict(self.photo)
+        stat = Path(photo["path"]).stat()
+        with self.app.store.db:
+            self.app.store.db.execute(
+                "INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (APP.legacy_file_key(stat.st_size, int(stat.st_mtime)),
+                 f"{photo['dhash']:016x}", photo["path"], 9.0, photo["blob"],
+                 1, 1.0, None, "manual", APP.FEATURE_VERSION))
+        with silence():
+            record = APP.apply_rating(self.app, photo, 2.0, 2, None)
+        self.assertEqual(self.ratings(), [(2.0,)])            # заменена, а не добавлена вторая
+        APP.undo(self.app, record)
+        self.assertEqual(self.ratings(), [(9.0,)])            # старая оценка вернулась как была
+
+    def test_same_photo_is_never_copied_twice_into_label_folder(self):
+        with silence():
+            APP.apply_rating(self.app, dict(self.photo), 9.0, 1, None)
+            APP.apply_rating(self.app, dict(self.photo), 9.5, 1, None)
+        copies = list((self.root / "Liked").glob("*"))
+        self.assertEqual(len(copies), 1, copies)
+
+    def test_undo_never_deletes_a_file_it_did_not_create(self):
+        liked = self.root / "Liked"
+        original = Path(self.photo["path"])
+        existing = liked / original.name
+        shutil.copyfile(original, existing)                  # такая копия уже была
+        with silence():
+            record = APP.apply_rating(self.app, dict(self.photo), 9.0, 1, None)
+        APP.undo(self.app, record)
+        self.assertTrue(existing.is_file())
+        self.assertTrue(original.is_file())
+
+    def test_technical_quality_is_separate_from_taste(self):
+        model = train_on_gallery(self.app)
+        dark = [0.0] * len(APP.NAMES)
+        item = {"blob": APP.pack(dark), "w": 100, "h": 100}
+        APP.apply_model(model, item)
+        raw, _ = model.predict(dark)
+        self.assertAlmostEqual(item["score"], APP.clamp(raw), places=6)   # без штрафа качества
+        quality, flags = APP.technical_quality(dark, 100, 100)
+        self.assertLess(quality, APP.MIN_BEST_QUALITY)
+        self.assertIn("смаз", flags)
+
+
+# ───────────────────────────── NEIRO_Best ──────────────────────────────────
+class BestFolderTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+        self.model = train_on_gallery(self.app)
+        self.assertIsNotNone(self.model)
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+
+    def originals(self):
+        return {str(p): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in self.root.rglob("*") if p.is_file()
+                and "NEIRO_Best" not in p.parts and p.parent.name not in ("Liked", "Disliked")}
+
+    def best_files(self):
+        return [p for p in (self.root / "NEIRO_Best").rglob("*")
+                if p.is_file() and p.suffix != ".jsonl"]
+
+    def test_copies_only_originals_stay_untouched(self):
+        before = self.originals()
+        with silence():
+            result = APP.save_best(self.app, "gallery", 10, 0.0)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["copied"], len(self.best_files()))
+        self.assertGreater(result["copied"], 0)
+        self.assertEqual(self.originals(), before)           # ни изменено, ни удалено, ни перенесено
+
+    def test_manifest_records_source_destination_and_score(self):
+        with silence():
+            result = APP.save_best(self.app, "gallery", 5, 0.0)
+        lines = (self.root / "NEIRO_Best" / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), result["copied"])
+        entry = json.loads(lines[0])
+        self.assertTrue(Path(entry["source"]).is_file())
+        self.assertTrue(Path(entry["dest"]).is_file())
+        self.assertIn("score", entry)
+
+    def test_repeat_save_does_not_make_duplicate_copies(self):
+        with silence():
+            first = APP.save_best(self.app, "gallery", 6, 0.0)
+            second = APP.save_best(self.app, "gallery", 6, 0.0)
+        files = self.best_files()
+        self.assertEqual(len(files), first["copied"] + second["copied"])
+        digests = [hashlib.sha256(p.read_bytes()).hexdigest() for p in files]
+        self.assertEqual(len(digests), len(set(digests)))     # одна фотография — одна копия
+        self.assertGreaterEqual(second["existing"], first["copied"])
+
+    def test_folder_scope_groups_into_selected_folder_name(self):
+        self.app.focus = "Travel"
+        with silence():
+            result = APP.save_best(self.app, "folder", 50, 0.0)
+        self.assertGreater(result["copied"], 0)
+        self.assertTrue(all(p.parent == self.root / "NEIRO_Best" / "Travel"
+                            for p in self.best_files()))
+        sources = [json.loads(x)["source"] for x in
+                   (self.root / "NEIRO_Best" / "manifest.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(all("/Travel/" in s for s in sources))
+
+    def test_gallery_scope_groups_by_top_level_folder(self):
+        with silence():
+            APP.save_best(self.app, "gallery", 500, 0.0)
+        names = {p.parent.name for p in self.best_files()}
+        self.assertTrue(names <= {"Camera", "Travel", "Мои фото", "100%_done", "100X_done"}, names)
+
+    def test_failed_copies_are_reported_and_not_counted_as_saved(self):
+        with mock.patch.object(APP, "transfer", side_effect=OSError("диск полон")):
+            with silence():
+                result = APP.save_best(self.app, "gallery", 5, 0.0)
+        self.assertEqual(result["copied"], 0)
+        self.assertGreater(len(result["failed"]), 0)
+        self.assertEqual(self.app.store.db.execute(
+            "SELECT COUNT(*) FROM best_copies").fetchone()[0], 0)
+        self.assertEqual(self.best_files(), [])
+
+    def test_threshold_limits_what_is_saved(self):
+        with silence():
+            strict = APP.save_best(self.app, "gallery", 500, 10.01)
+        self.assertEqual(strict["copied"], 0)
+
+    def test_new_ratings_change_next_selection(self):
+        """Новые оценки влияют на следующие подборки: после переобучения прогнозы меняются."""
+        photos = APP.browse_rows(self.app, "v_all", 0, 200)
+        with silence():
+            before = {p["path"]: APP.clamp(self.model.predict(APP.unpack(p["blob"]))[0])
+                      for p in photos}
+            for p in photos[-12:]:                    # внезапно все эти кадры — «минус»
+                APP.apply_rating(self.app, dict(p), 0.5, 9, None)
+            fresh = APP.train(self.app.store, quick=True, verbose=False)
+        after = {p["path"]: APP.clamp(fresh.predict(APP.unpack(p["blob"]))[0]) for p in photos}
+        self.assertNotEqual(before, after)
+
+
+# ───────────────────────────── порог и задачи ──────────────────────────────
+class PanelLogicTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+        self.model = train_on_gallery(self.app)
+        self.args = SimpleNamespace(db=str(self.app.db_path), threshold=7.0, workers=2,
+                                    liked_from=None, port=0)
+        self.panel = APP.Panel(self.app, self.args)
+        self.panel.scores = {}
+        with silence():
+            APP.score_all(self.app, self.model, include_rated=True)
+        self.panel.model = self.model
+        self.panel.scores = APP.load_scores(self.app.store)
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+
+    def test_threshold_changes_best_results_and_is_persisted(self):
+        low = self.panel.reply("best", min_score=0)
+        self.assertIsNotNone(low["item"])
+        high = self.panel.reply("best", min_score=10)
+        self.assertIsNone(high["item"])
+        self.assertIn("10.0", high["msg"])                   # сообщение называет порог
+        self.assertEqual(self.app.store.get("panel_min_score"), 10.0)
+        again = APP.Panel(self.app, self.args)               # «перезапуск»
+        self.assertEqual(again.min_score, 10.0)
+
+    def test_background_jobs_use_the_slider_threshold_not_the_cli_default(self):
+        self.panel.min_score = 8.5
+        with mock.patch.object(APP.subprocess, "Popen") as popen:
+            self.panel.start("save-best", ("--scope", "gallery", "--count", "5"))
+        command = popen.call_args[0][0]
+        self.assertEqual(command[command.index("--threshold") + 1], "8.5")
+        self.assertIn("--scope", command)
+
+    def test_folder_selection_really_changes_the_source(self):
+        self.panel.folder({"mode": "v_all", "name": "Travel/Море"})
+        reply = self.panel.reply("v_all")
+        self.assertEqual(reply["source"]["label"], "Travel/Море")
+        self.assertEqual(reply["source"]["count"], 5)
+        self.assertIn("/Travel/Море/", self.panel.queue[0]["path"])
+        self.panel.folder({"mode": "v_all", "name": ""})
+        self.assertEqual(self.panel.reply("v_all")["source"]["count"], 30)
+
+    def test_folder_selection_rejects_paths_outside_the_source(self):
+        for bad in ("..", "../etc", "/etc", "Travel/../..", "нет такой"):
+            reply = self.panel.folder({"mode": "v_all", "name": bad})
+            self.assertEqual(self.app.focus, "")
+            self.assertIn("нет", reply["msg"].lower())
+
+    def test_stale_or_double_click_saves_one_rating(self):
+        reply = self.panel.reply("v_all")
+        item_id = reply["item"]["id"]
+        self.panel.rate({"mode": "v_all", "id": item_id, "score": "9"})
+        before = self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        again = self.panel.rate({"mode": "v_all", "id": item_id, "score": "9"})
+        after = self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        self.assertEqual(before, after)
+        self.assertIn("уже обработано", again["msg"])
+
+    def test_browse_back_and_forward_and_undo_keep_position(self):
+        first = self.panel.reply("v_all")["item"]["text"]
+        self.panel.nav({"mode": "v_all", "dir": 1})
+        self.panel.nav({"mode": "v_all", "dir": -1})
+        self.assertEqual(self.panel.reply("v_all")["item"]["text"], first)
+        item = self.panel.reply("v_all")["item"]
+        self.panel.rate({"mode": "v_all", "id": item["id"], "score": "6"})
+        self.assertEqual(self.panel.browse_pos, 1)
+        self.panel.undo({"mode": "v_all"})
+        self.assertEqual(self.panel.browse_pos, 0)
+
+    def test_missing_files_are_skipped_without_breaking_the_view(self):
+        paths = [r["path"] for r in APP.browse_rows(self.app, "v_all", 0, 3)]
+        for p in paths[:2]:
+            Path(p).unlink()                                  # файл пропал
+        reply = self.panel.reply("v_all")
+        self.assertIsNotNone(reply["item"])
+        self.assertTrue(Path(self.panel.queue[0]["path"]).is_file())
+        # запись о пропавшем файле из базы НЕ удалена
+        self.assertEqual(self.app.store.db.execute(
+            "SELECT COUNT(*) FROM photos WHERE path IN (?,?)", paths[:2]).fetchone()[0], 2)
+
+    def test_training_status_counts_and_retrain_hint(self):
+        info = self.panel.reply("v_all")["train"]
+        self.assertGreater(info["pos"], 0)
+        self.assertGreater(info["neg"], 0)
+        self.assertIn("ts", info)
+        item = self.panel.reply("v_all")["item"]
+        self.panel.rate({"mode": "v_all", "id": item["id"], "score": "9"})
+        # оценка новее модели -> панель подсказывает переобучить
+        self.assertGreaterEqual(self.panel.reply("v_all")["train"]["new_since"], 1)
+
+    def test_best_mode_does_not_restart_score_job_in_a_loop(self):
+        self.panel.scores = {}                                # прогнозов нет
+        with mock.patch.object(APP.subprocess, "Popen") as popen:
+            popen.return_value.poll.return_value = 0          # задача мгновенно «кончилась»
+            for _ in range(4):
+                self.panel.pending = False
+                self.panel.queue = []
+                self.panel.reply("best", min_score=0)
+        self.assertEqual(popen.call_count, 1)
+
+
+# ───────────────────────────── надёжность ──────────────────────────────────
+class SafetyInfrastructureTests(unittest.TestCase):
+    def test_only_one_heavy_job_and_one_panel_at_a_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "c.db"
+            with APP.job_lock(db, "train"):
+                with self.assertRaises(APP.JobBusy):
+                    with APP.job_lock(db, "import"):
+                        pass
+            with APP.job_lock(db, "train"):                   # после выхода блокировка свободна
+                pass
+            first = APP.single_instance(db, "panel")
+            self.assertIsNotNone(first)
+            self.assertIsNone(APP.single_instance(db, "panel"))
+            first.close()
+            self.assertIsNotNone(APP.single_instance(db, "panel"))
+
+    def test_backup_is_verified_and_old_copies_are_pruned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "c.db"
+            store = APP.Store(db)
+            store.put("marker", "важно")
+            store.db.close()
+            first = APP.backup_db(db, keep=2, min_age=0)
+            copy = sqlite3.connect(first)
+            self.assertEqual(copy.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(copy.execute("SELECT v FROM meta WHERE k='marker'").fetchone()[0],
+                             json.dumps("важно"))
+            copy.close()
+            for i in range(3):                                 # разные имена по времени
+                stamp = Path(tmp) / "backups" / f"curator-2000010{i}-000000.db"
+                shutil.copyfile(first, stamp)
+            APP.backup_db(db, keep=2, min_age=0)
+            self.assertLessEqual(len(list((Path(tmp) / "backups").glob("curator-*.db"))), 2)
+
+    def test_training_job_makes_a_backup_before_touching_the_model(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        start = source.index("def _run_job_locked(")
+        body = source[start:source.index("def self_train", start) if "def self_train" in source[start:]
+                      else start + 4000]
+        self.assertLess(body.index("backup_db(app.db_path)"), body.index('act == "train"'))
+
+    def test_panel_javascript_is_valid_and_number_buttons_have_no_help_icon(self):
+        script = re.search(r"<script>(.*)</script>", APP.PANEL, re.S).group(1)
+        self.assertIn("b.closest('#nums')", script)            # касание не должно уходить в «ⓘ»
+        node = shutil.which("node")
+        if node:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "panel.js"
+                path.write_text(script, encoding="utf-8")
+                result = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        ids = re.findall(r'id="([^"]+)"', APP.PANEL)
+        self.assertEqual(len(ids), len(set(ids)), "повторяющиеся id в панели")
+
+
+# ───────────────────────────── настоящий HTTP ──────────────────────────────
+class HttpPanelEndToEndTests(unittest.TestCase):
+    """Запускает панель отдельным процессом и ходит по ней так же, как браузер."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        self.layout = make_gallery(self.root)
+        (self.root / "Camera" / "broken.jpg").write_bytes(b"not an image")
+        self.db = Path(self.tmp.name) / "home" / "c.db"
+        self.env = dict(os.environ, HOME=str(Path(self.tmp.name) / "home"))
+        (Path(self.tmp.name) / "home").mkdir()
+        self.proc = None
+
+    def tearDown(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGINT)
+            try:
+                self.proc.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.tmp.cleanup()
+
+    def command(self):
+        return [sys.executable, "-u", str(APP_FILE), "panel", "--db", str(self.db), "--source",
+                str(self.root), "--home", str(self.root), "--port", "0", "--workers", "2"]
+
+    def start(self):
+        self.proc = subprocess.Popen(self.command(), stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, env=self.env)
+        for line in self.proc.stdout:
+            if line.startswith("http://"):
+                self.base, self.token = line.strip().split("/?t=")
+                return
+        self.fail("панель не напечатала адрес")
+
+    def post(self, path, body):
+        request = urllib.request.Request(f"{self.base}{path}?t={self.token}",
+                                         data=json.dumps(body).encode(), method="POST")
+        return json.load(urllib.request.urlopen(request, timeout=60))
+
+    def get(self, path):
+        sep = "&" if "?" in path else "?"
+        return urllib.request.urlopen(f"{self.base}{path}{sep}t={self.token}", timeout=60)
+
+    def wait_idle(self):
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            status = self.post("/status", {})
+            count = sqlite3.connect(self.db).execute(
+                "SELECT COUNT(*) FROM photos").fetchone()[0] if self.db.exists() else 0
+            if not status["job"] and count >= sum(self.layout.values()):
+                return
+            time.sleep(0.3)
+        self.fail("сканирование не завершилось")
+
+    def test_choose_folder_see_real_photos_rate_and_restart(self):
+        self.start()
+        self.wait_idle()
+        first = self.post("/next", {"mode": "v_all"})
+        self.assertIn("Travel/Cities/Алматы центр", first["folders"])
+        self.assertIn("Мои фото/Семья 2024", first["folders"])
+        reply = self.post("/folder", {"mode": "v_all", "name": "Travel/Море"})
+        self.assertEqual(reply["source"]["count"], 5)
+        shown = set()
+        for _ in range(5):
+            reply = self.post("/next", {"mode": "v_all"})
+            image = self.get(f"/img?id={reply['item']['id']}")
+            payload = image.read()
+            self.assertEqual(image.status, 200)
+            self.assertEqual(payload[:3], b"\xff\xd8\xff")      # настоящий JPEG
+            Image.open(__import__("io").BytesIO(payload)).verify()
+            shown.add(reply["item"]["text"].split(" · ")[-1])
+            self.post("/nav", {"mode": "v_all", "dir": 1})
+        self.assertEqual(len(shown), 5)
+        self.assertTrue(all(name.startswith("Travel/Море/") for name in shown))
+        # оценка сохраняется в SQLite; Like копируется, оригинал остаётся
+        self.post("/folder", {"mode": "v_all", "name": "Camera"})
+        reply = self.post("/next", {"mode": "v_all"})
+        name = reply["item"]["text"].split(" · ")[-1]
+        original = self.root / name
+        digest = hashlib.sha256(original.read_bytes()).hexdigest()
+        self.post("/rate", {"mode": "v_all", "id": reply["item"]["id"], "score": "9"})
+        rows = sqlite3.connect(self.db).execute("SELECT score,path FROM ratings").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], 9.0)
+        self.assertTrue(original.is_file())
+        self.assertEqual(hashlib.sha256(original.read_bytes()).hexdigest(), digest)
+        # повреждённый файл не ломает панель
+        broken = [r for r in APP.browse_rows(
+            SimpleNamespace(store=APP.Store(self.db), source=self.root, focus="Camera"), "v_all", 0, 60)
+            if r["path"].endswith("broken.jpg")]
+        self.assertEqual(broken, [])        # битый файл не попал в индекс как фото
+        # вторая панель не запускается
+        second = subprocess.run(self.command(), capture_output=True, text=True,
+                                env=self.env, timeout=30)
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn("уже запущена", second.stdout + second.stderr)
+        # перезапуск: оценки и выбранная папка сохранились, адрес тот же
+        old_token = self.token
+        self.proc.send_signal(signal.SIGINT)
+        self.proc.communicate(timeout=60)
+        self.start()
+        self.assertEqual(self.token, old_token)
+        again = self.post("/next", {"mode": "v_all"})
+        self.assertEqual(again["source"]["label"], "Camera")
+        self.assertEqual(again["train"]["total"], 1)
+
+    def test_deleted_file_gives_clear_404_and_panel_keeps_working(self):
+        self.start()
+        self.wait_idle()
+        reply = self.post("/next", {"mode": "v_all"})
+        image_id = reply["item"]["id"]
+        shown = Path(self.root / reply["item"]["text"].split(" · ")[-1])
+        shown.unlink()
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.get(f"/img?id={image_id}")
+        self.assertEqual(caught.exception.code, 404)
+        self.assertIsNotNone(self.post("/next", {"mode": "v_all"})["item"])   # панель жива
+
+    def test_wrong_token_is_rejected(self):
+        self.start()
+        request = urllib.request.Request(f"{self.base}/status?t=wrong", data=b"{}", method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=10)
+        self.assertEqual(caught.exception.code, 403)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

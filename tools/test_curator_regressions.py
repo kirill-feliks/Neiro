@@ -317,7 +317,7 @@ class CoreRegressionTests(unittest.TestCase):
         start = source.index("def apply_rating(")
         end = source.index("def undo(", start)
         handler = source[start:end]
-        self.assertIn("target = transfer(path, folder)", handler)
+        self.assertIn("transfer_once(path, folder)", handler)   # только копия, без дублей
         self.assertNotIn("app.move", handler)
 
 

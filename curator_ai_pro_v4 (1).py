@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import heapq
 import html
@@ -46,6 +47,11 @@ from operator import mul
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+try:                           # Termux/Linux: блокировки файлов
+    import fcntl
+except ImportError:            # pragma: no cover
+    fcntl = None
+
 try:
     from PIL import (Image, ImageChops, ImageFilter, ImageOps, ImageStat,
                      UnidentifiedImageError)
@@ -63,6 +69,11 @@ MAX_TRAIN = 2500               # потолок выборки (самые св�
 KNN_MEMORY = 500               # сколько оценок помнит «сосед»
 RETRAIN_EVERY = 10             # Android: реже запускаем тяжёлое обучение
 RELAX_STEP, RELAX_FLOOR = 0.25, 5.5
+BEST_DIR_NAME = "NEIRO_Best"     # сюда КОПИРУЮТСЯ лучшие фото; оригиналы не трогаются
+SCORE_VERSION = 2              # версия смысла кэша прогнозов (2: вкус без штрафа за качество)
+MIN_BEST_QUALITY = 4.0         # ниже — технический брак, в «Лучшие» не попадает
+BROWSE_MODES = ("v_all", "v_liked", "v_disliked")   # режимы просмотра с кнопками «Назад/Дальше»
+BACKUP_KEEP = 5                # сколько резервных копий базы хранить
 
 Image.MAX_IMAGE_PIXELS = 120_000_000         # ограничиваем риск переполнения памяти на телефоне
 warnings.simplefilter("ignore", Image.DecompressionBombWarning)
@@ -185,6 +196,11 @@ CREATE TABLE IF NOT EXISTS vision_embeddings(
     path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, embedding BLOB,
     model_id TEXT, ts REAL);
 CREATE INDEX IF NOT EXISTS vision_model_idx ON vision_embeddings(model_id);
+CREATE INDEX IF NOT EXISTS photos_dhash ON photos(dhash);
+CREATE INDEX IF NOT EXISTS ratings_dhash ON ratings(dhash);
+CREATE TABLE IF NOT EXISTS best_copies(
+    src_path TEXT, size INTEGER, mtime INTEGER, dest TEXT, score REAL, ts REAL,
+    PRIMARY KEY(src_path, size, mtime));
 """
 
 
@@ -395,6 +411,9 @@ def scan(app):
         return False
     db = app.store.db
     skip = {p.resolve() for p in (app.review, app.liked, app.disliked)}
+    best_dir = getattr(app, "best_dir", None)
+    if best_dir is not None:
+        skip.add(best_dir.resolve())      # копии лучших — не новые кандидаты
     # User-provided label folders are training data, not gallery candidates.
     label_names = {"liked", "disliked", "unpleasure"}
     try:
@@ -800,6 +819,8 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
     if not save:
         return Model(data)
     store.put("model", data)
+    store.put("last_train", {"ts": time.time(), "n": len(y), "quick": bool(quick),
+                             "acc": accuracy, "pairs": pairs, "mae": mae, "base": base})
     if not quick:
         store.put("pairwise_history",
                   (store.get("pairwise_history", []) + [round(pairs * 100)])[-30:])
@@ -824,6 +845,8 @@ class App:
         self.store.put("home", str(self.home))
         self.store.put("source", str(self.source))
         self.review = self.home / "review"
+        self.best_dir = self.home / BEST_DIR_NAME      # создаётся при первом сохранении
+        self.db_path = Path(args.db).expanduser()
         self.liked = self.home / "liked"
         self.disliked = self.home / "disliked"
         # Public, easy-to-find label folders inside the gallery root.
@@ -1319,9 +1342,13 @@ def candidates(app):
     skipped = {r[0] for r in
                db.execute("SELECT fkey FROM offered WHERE kind='skip'")}
     prefix = str(app.source / app.focus).rstrip("/") + "/"
+    best_prefix = (str(app.best_dir).rstrip("/") + "/"
+                   if getattr(app, "best_dir", None) else None)
     for path, size, mtime, blob, hsh, w, h in db.execute(
             "SELECT path,size,mtime,feats,dhash,w,h FROM photos "
             "WHERE feats IS NOT NULL AND ver=?", (FEATURE_VERSION,)):
+        if best_prefix and path.startswith(best_prefix):
+            continue
         key = file_key(size, mtime, path)
         legacy_key = legacy_file_key(size, mtime)
         # Existing legacy ratings are matched by exact path, not by a
@@ -1354,12 +1381,37 @@ def quality_penalty(feats, item, trained_on):
     return penalty * max(0.3, 1 - trained_on / 600)
 
 
+def technical_quality(feats, w=0, h=0):
+    """Объективное качество кадра 0..10: резкость, экспозиция, размер.
+
+    НЕ зависит от личного вкуса. Кадр может быть техничным, но не нравиться
+    вам, и наоборот. В «Лучшие» используется только как фильтр брака.
+    """
+    sharp, bright = feats[IDX_SHARP], feats[IDX_BRIGHT]
+    score, flags = 10.0, []
+    if sharp < 0.25:
+        score -= 4.0
+        flags.append("смаз")
+    elif sharp < 0.40:
+        score -= 1.5
+        flags.append("мягкая резкость")
+    if bright < 0.08:
+        score -= 3.5
+        flags.append("слишком тёмный")
+    elif bright > 0.94:
+        score -= 3.5
+        flags.append("пересвет")
+    if w and h and w * h < 400_000:
+        score -= 2.0
+        flags.append("малое разрешение")
+    return clamp(score), flags
+
+
 def apply_model(model, item):
-    """Прогноз модели минус штраф за технический брак."""
+    """Прогноз ЛИЧНОГО вкуса. Техническое качество считается отдельно."""
     feats = unpack(item["blob"])
     score, item["doubt"] = model.predict(feats)
-    item["score"] = clamp(
-        score - quality_penalty(feats, item, model.d["count"]))
+    item["score"] = clamp(score)
 
 
 def disliked_hashes(store):
@@ -1369,28 +1421,77 @@ def disliked_hashes(store):
         (STRONG_MINUS,)) if row[0]]
 
 
+class HashIndex:
+    """Быстрый поиск почти-дублей по dHash без перебора всех пар.
+
+    64 бита режем на DUP_DISTANCE+1 частей. Если хэши отличаются не больше чем
+    на DUP_DISTANCE бит, хотя бы одна часть совпадает (принцип Дирихле), поэтому
+    сравниваем только с хэшами из тех же «корзин». Результат такой же, как у
+    полного перебора is_dup(), но без 17 млн сравнений на 22 000 фото.
+    """
+
+    def __init__(self, hashes=()):
+        self.parts = DUP_DISTANCE + 1
+        self.size = 64 // self.parts
+        self.buckets = [{} for _ in range(self.parts)]
+        self.exact = set()
+        for value in hashes:
+            self.add(value)
+
+    def _chunks(self, value):
+        mask = (1 << self.size) - 1
+        for index in range(self.parts):
+            shifted = value >> (index * self.size)
+            yield index, (shifted if index == self.parts - 1 else shifted & mask)
+
+    def add(self, value):
+        if value in self.exact:
+            return
+        self.exact.add(value)
+        for index, chunk in self._chunks(value):
+            self.buckets[index].setdefault(chunk, []).append(value)
+
+    def near(self, value):
+        if value in self.exact:
+            return True
+        for index, chunk in self._chunks(value):
+            for other in self.buckets[index].get(chunk, ()):
+                if hamming(value, other) <= DUP_DISTANCE:
+                    return True
+        return False
+
+
 def all_photo_items(app):
     """Все проиндексированные фото для глобального топа, кроме дизлайков."""
     prefix = str(app.source / app.focus).rstrip("/") + "/"
+    best_prefix = (str(app.best_dir).rstrip("/") + "/"
+                   if getattr(app, "best_dir", None) else None)
     disliked_paths = {r[0] for r in app.store.db.execute(
         "SELECT path FROM ratings WHERE score<=?", (STRONG_MINUS,))}
-    blocked_hashes = disliked_hashes(app.store)
+    blocked_hashes = HashIndex(disliked_hashes(app.store))
     rows = app.store.db.execute(
         "SELECT path,size,mtime,feats,dhash,w,h FROM photos "
         "WHERE feats IS NOT NULL AND ver=?", (FEATURE_VERSION,))
     for path, size, mtime, blob, hsh, w, h in rows:
-        if not path.startswith(prefix) or path in disliked_paths or not Path(path).is_file():
+        # Существование файла НЕ проверяем для каждой строки: на Android 20 000 вызовов
+        # is_file() занимают десятки секунд. Пропавший файл отсеивается при показе.
+        if not path.startswith(prefix) or path in disliked_paths:
+            continue
+        if best_prefix and path.startswith(best_prefix):
             continue
         dh = int(hsh, 16)
         # Не показываем повторно даже слегка изменённые копии дизлайкнутого фото.
-        if is_dup(dh, blocked_hashes):
+        if blocked_hashes.near(dh):
             continue
         yield {"path": path, "key": file_key(size, mtime, path), "blob": blob,
                "dhash": dh, "w": w, "h": h}
 
 
 def load_scores(store):
-    return (store.get("scores") or {}).get("s", {})
+    data = store.get("scores") or {}
+    if data.get("sv") != SCORE_VERSION:      # кэш старой версии не смешиваем
+        return {}
+    return data.get("s", {})
 
 
 def score_all(app, model, label="Оценка", cached_only=False, include_rated=False):
@@ -1406,6 +1507,7 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
         "SELECT MAX(ts) AS ts FROM vision_embeddings WHERE model_id=?)",
         (VisionEngine.MODEL_ID,)).fetchone()[0]
     same = (bool(model) and cache.get("stamp") == model.d.get("stamp")
+            and cache.get("sv") == SCORE_VERSION
             and cache.get("vision_stamp", 0) == vision_stamp)
     known = cache.get("s", {}) if same or cached_only else {}
     started, fresh = time.time(), 0
@@ -1467,7 +1569,7 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
         merged = dict(known)
         merged.update({i["path"]: (round(i["score"], 3), round(i["doubt"], 3))
                        for i in items})
-        app.store.put("scores", {"stamp": model.d.get("stamp"),
+        app.store.put("scores", {"stamp": model.d.get("stamp"), "sv": SCORE_VERSION,
                                  "vision_stamp": vision_stamp, "s": merged})
     return items
 
@@ -1495,7 +1597,8 @@ def build_queue(app, model, limit=60, items=None):
         while pos[which] < len(pools[which]):
             item = pools[which][pos[which]]
             pos[which] += 1
-            if item["path"] not in chosen and not is_dup(item["dhash"], taken):
+            if (item["path"] not in chosen and not is_dup(item["dhash"], taken)
+                    and Path(item["path"]).is_file()):
                 chosen.add(item["path"])
                 taken.append(item["dhash"])
                 queue.append(item)
@@ -1524,8 +1627,32 @@ def transfer(source, folder):
     return target
 
 
+def transfer_once(source, folder):
+    """Копия без дублей: если такой же файл (имя и размер) уже есть — берём его.
+
+    Возвращает (путь, создан_ли_сейчас). Отмена удаляет только то, что создали.
+    """
+    existing = folder / source.name
+    try:
+        if existing.is_file() and existing.stat().st_size == source.stat().st_size:
+            return existing, False
+    except OSError:
+        pass
+    return transfer(source, folder), True
+
+
+def prior_ratings(db, item):
+    """Прежние оценки этого же кадра (тот же ключ или тот же отпечаток)."""
+    return [tuple(r) for r in db.execute(
+        "SELECT * FROM ratings WHERE fkey=? OR (dhash=? AND feats=?)",
+        (item["key"], f"{item['dhash']:016x}", item["blob"]))]
+
+
 def add_rating(store, item, path, score, session, pred, origin):
     with store.db:
+        # Повторная оценка заменяет прежнюю, а не добавляет конфликтующую вторую.
+        for old in item.get("_prior", ()):
+            store.db.execute("DELETE FROM ratings WHERE fkey=?", (old[0],))
         store.db.execute(
             "INSERT OR REPLACE INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)",
             (item["key"], f"{item['dhash']:016x}", path, score, item["blob"],
@@ -1539,13 +1666,14 @@ def apply_rating(app, item, score, session, model):
               if score >= STRONG_PLUS else
               getattr(app, "public_disliked", app.disliked)
               if score <= STRONG_MINUS else None)
-    target = None
+    target, created = None, False
     if folder and path.parent != folder:
         # Always create a copy. Original gallery files are never moved or deleted.
         try:
-            target = transfer(path, folder)
+            target, created = transfer_once(path, folder)
         except OSError as exc:
             print(red(f"Не удалось скопировать файл: {exc}"))
+    item["_prior"] = prior_ratings(app.store.db, item)
     add_rating(app.store, item, str(target if target else path),
                score, session, item["score"] if model else None, "manual")
     # Keep a cached visual vector linked to the new label-folder copy.
@@ -1562,7 +1690,9 @@ def apply_rating(app, item, score, session, model):
                         (str(target), st.st_size, int(st.st_mtime), row[2], row[3], time.time()))
             except OSError:
                 pass
-    return item, target, False
+    # В записи отмены только созданная сейчас копия: уже существовавший файл
+    # в Liked/Disliked отмена не удаляет.
+    return item, (target if created else None), False
 
 
 def undo(app, record):
@@ -1572,6 +1702,9 @@ def undo(app, record):
     with app.store.db:
         app.store.db.execute("DELETE FROM ratings WHERE fkey=?", (item["key"],))
         app.store.db.execute("DELETE FROM offered WHERE fkey=?", (item["key"],))
+        for old in item.get("_prior", ()):        # вернуть прежнюю оценку
+            app.store.db.execute(
+                "INSERT OR REPLACE INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)", old)
 
 
 def parse_score(text):
@@ -1975,6 +2108,37 @@ def jpeg(path, size):
     return buffer.getvalue()
 
 
+_THUMB_WRITES = [0]
+
+
+def cached_jpeg(cache_dir, path, size=1000):
+    """Миниатюра с дисковым кэшем: повторный показ не перекодирует оригинал."""
+    path = Path(path)
+    st = path.stat()
+    key = hashlib.blake2b(
+        f"{path}\0{st.st_size}\0{int(st.st_mtime)}\0{size}".encode("utf-8", "surrogatepass"),
+        digest_size=16).hexdigest()
+    target = Path(cache_dir) / key[:2] / f"{key}.jpg"
+    try:
+        return target.read_bytes()
+    except OSError:
+        pass
+    data = jpeg(path, size)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part = target.with_suffix(".part")
+        part.write_bytes(data)
+        os.replace(part, target)
+        _THUMB_WRITES[0] += 1
+        if _THUMB_WRITES[0] % 200 == 0:          # кэш ограничен ~4000 файлов
+            files = sorted(Path(cache_dir).glob("*/*.jpg"), key=lambda f: f.stat().st_mtime)
+            for old in files[:-4000]:
+                old.unlink(missing_ok=True)
+    except OSError:
+        pass                                     # кэш необязателен
+    return data
+
+
 def thumb(path):
     return "data:image/jpeg;base64," + base64.b64encode(jpeg(path, 320)).decode()
 
@@ -2043,6 +2207,173 @@ def report(app, open_it=True, web=False):
         subprocess.run([opener, str(target)], check=False)
 
 
+# ─────────────── Резервные копии, блокировки, NEIRO_Best ───────────────
+class JobBusy(RuntimeError):
+    """Другой процесс уже выполняет тяжёлую задачу."""
+
+
+@contextlib.contextmanager
+def job_lock(db_path, name):
+    """Одна тяжёлая задача за раз (обучение, импорт, скан...), даже из двух окон Termux."""
+    if fcntl is None:
+        yield
+        return
+    path = Path(db_path).expanduser().with_suffix(".job.lock")
+    handle = open(path, "a+")
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.seek(0)
+            who = handle.read().strip() or "другая задача"
+            raise JobBusy(f"Уже выполняется: {who}. Дождитесь её окончания.")
+        handle.seek(0)
+        handle.truncate()
+        handle.write(f"{name} (pid {os.getpid()})")
+        handle.flush()
+        yield
+    finally:
+        handle.close()                 # закрытие снимает блокировку
+
+
+def single_instance(db_path, name="panel"):
+    """Блокировка «панель одна». None, если уже запущена другая."""
+    if fcntl is None:
+        return object()
+    handle = open(Path(db_path).expanduser().with_suffix(f".{name}.lock"), "a+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    handle.seek(0)
+    handle.truncate()
+    handle.write(str(os.getpid()))
+    handle.flush()
+    return handle                       # держим открытым всё время работы
+
+
+def backup_db(db_path, keep=BACKUP_KEEP, min_age=600):
+    """Проверенная копия базы (SQLite backup API) перед рискованными изменениями."""
+    db_path = Path(db_path).expanduser()
+    folder = db_path.parent / "backups"
+    folder.mkdir(parents=True, exist_ok=True)
+    existing = sorted(folder.glob("curator-*.db"))
+    if existing and time.time() - existing[-1].stat().st_mtime < min_age:
+        return existing[-1]            # свежая копия уже есть
+    target = folder / time.strftime("curator-%Y%m%d-%H%M%S.db")
+    source = sqlite3.connect(db_path)
+    copy = sqlite3.connect(target)
+    try:
+        source.backup(copy)
+        if copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise sqlite3.DatabaseError("резервная копия не прошла проверку")
+    except Exception:
+        copy.close()
+        target.unlink(missing_ok=True)
+        raise
+    finally:
+        source.close()
+        try:
+            copy.close()
+        except sqlite3.Error:
+            pass
+    for old in sorted(folder.glob("curator-*.db"))[:-keep]:
+        old.unlink(missing_ok=True)
+    return target
+
+
+@contextlib.contextmanager
+def focus_scope(app, focus):
+    """Временно сменить папку поиска (None — не менять)."""
+    old = app.focus
+    if focus is not None:
+        app.focus = focus
+    try:
+        yield
+    finally:
+        app.focus = old
+
+
+def best_subdir(app, path, scope):
+    """Подпапка в NEIRO_Best: выбранная папка либо верхняя папка источника."""
+    if scope == "folder" and app.focus:
+        return app.focus
+    try:
+        parts = Path(path).relative_to(app.source).parts
+    except ValueError:
+        return "_other"
+    return parts[0] if len(parts) > 1 else "_root"
+
+
+def save_best(app, scope="folder", count=50, threshold=7.0):
+    """Копирует лучшие фото в NEIRO_Best. Оригиналы не меняются. Возвращает отчёт."""
+    report_data = {"copied": 0, "existing": 0, "failed": [], "low_quality": 0,
+                   "folder": str(app.best_dir), "ok": False}
+    model = load_model(app.store)
+    if not model:
+        report_data["msg"] = "Модели ещё нет: сначала оцените фото и обучите её."
+        return report_data
+    with focus_scope(app, "" if scope == "gallery" else None):
+        items = score_all(app, model, "Лучшие", include_rated=True)
+    db = app.store.db
+    saved = {(r[0], r[1], r[2]) for r in db.execute(
+        "SELECT src_path,size,mtime FROM best_copies")}
+    chosen, hashes = [], []
+    for item in sorted(items, key=lambda i: -i["score"]):
+        if item["score"] < threshold or len(chosen) >= count:
+            break
+        try:
+            st = Path(item["path"]).stat()
+        except OSError:
+            continue                       # файл временно недоступен — пропуск, не ошибка
+        if (item["path"], st.st_size, int(st.st_mtime)) in saved:
+            hashes.append(item["dhash"])
+            report_data["existing"] += 1
+            continue
+        quality, _flags = technical_quality(unpack(item["blob"]), item["w"], item["h"])
+        if quality < MIN_BEST_QUALITY:
+            report_data["low_quality"] += 1
+            continue
+        if is_dup(item["dhash"], hashes):
+            continue
+        hashes.append(item["dhash"])
+        chosen.append((item, st))
+    manifest = app.best_dir / "manifest.jsonl"
+    for item, st in chosen:
+        source = Path(item["path"])
+        dest_dir = app.best_dir / best_subdir(app, item["path"], scope)
+        dest, created = None, False
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest, created = transfer_once(source, dest_dir)
+            if dest.stat().st_size != st.st_size:
+                raise OSError("размер копии не совпал с оригиналом")
+            with open(manifest, "a", encoding="utf-8") as listing:
+                listing.write(json.dumps({
+                    "ts": time.strftime("%Y-%m-%d %H:%M:%S"), "source": str(source),
+                    "dest": str(dest), "score": round(item["score"], 2),
+                    "scope": scope}, ensure_ascii=False) + "\n")
+            with db:
+                db.execute("INSERT OR REPLACE INTO best_copies VALUES(?,?,?,?,?,?)",
+                           (item["path"], st.st_size, int(st.st_mtime), str(dest),
+                            item["score"], time.time()))
+            report_data["copied" if created else "existing"] += 1
+        except OSError as exc:
+            if created and dest is not None:
+                dest.unlink(missing_ok=True)       # неудачную копию не оставляем
+            report_data["failed"].append(f"{source.name}: {exc}")
+    report_data["ok"] = True
+    msg = (f"В {BEST_DIR_NAME} скопировано: {report_data['copied']}; "
+           f"уже было: {report_data['existing']}; ошибок: {len(report_data['failed'])}")
+    if report_data["low_quality"]:
+        msg += f"; отброшено как брак: {report_data['low_quality']}"
+    report_data["msg"] = msg + ". Оригиналы не тронуты."
+    app.store.put("last_best_save", {k: report_data[k] for k in
+                                     ("copied", "existing", "msg")} | {"ts": time.time()})
+    return report_data
+
+
 # ───────────────────────────── Самообучение ─────────────────────────────
 def pseudo_samples(app, teacher, pool, limit):
     """Фото, в которых «учитель» уверен, становятся слабыми примерами."""
@@ -2102,61 +2433,153 @@ def run_job(app, args):
     before = store.db.execute(count).fetchone()[0]
     message = "Модель обучена."
     try:
-        if act == "scan":
-            set_status("Сканирую новые фото во всех вложенных папках…")
-            ok = scan(app)
-            message = ("Сканирование завершено; новые фото добавлены в индекс."
-                       if ok else "Сканирование не выполнено; проверьте путь и доступ.")
-        elif act == "liked-search":
-            selected = Path(args.folder).expanduser() if args.folder else None
-            if selected is None:
-                raise ValueError("Не выбрана папка с лайками.")
-            if not selected.is_absolute():
-                selected = app.source / selected
-            message = liked_only_search(app, selected)
-        elif act == "train":
-            if not train(store, verbose=False):
-                message = "Нужно ≥12 разных оценок, включая плохие."
-        elif act == "self":
-            message = self_train(app)
-        elif act == "import":
-            plan = None
-            selected = None
-            if args.folder:               # выбранная в панели папка
-                selected = (app.source / args.folder).resolve()
-                try:
-                    selected.relative_to(app.source.resolve())
-                except ValueError:
-                    raise ValueError("Выбранная папка находится вне источника фото.")
-                plan = ((selected, 1.0 if args.label == "dislike" else 9.0),)
-            import_folders(app, plan)
-            added = store.db.execute(count).fetchone()[0] - before
-            if selected and args.label != "dislike":
-                vision_index(app, folder=selected)
-            message = f"Из выбранной папки добавлено оценок: {added}."
-        elif act == "vision":
-            vision_index(app)
-            message = "Визуальный индекс MobileCLIP-S2 готов."
-        elif act == "pick":
-            old = store.get("last_pick")
-            pick(app, args.threshold, 20, 100, True)
-            new = store.get("last_pick")
-            number = len(store.get("last_pick_items", []))
-            message = (f"Отобрано {number} фото в review/{Path(new).name}"
-                       if new != old else "Новых подходящих фото нет.")
-        elif act == "report":
-            report(app, open_it=False)
-            message = "Графики обновлены: нажмите «Открыть графики»."
-        model = load_model(store)
-        if model and act in ("train", "self", "scores"):
-            app.focus = ""                # прогнозы нужны для всей базы
-            score_all(app, model, "Прогнозы", include_rated=True)
-            if act == "scores":
-                message = "Прогнозы готовы."
+        with job_lock(app.db_path, act):
+            message = _run_job_locked(app, args, act, store, count, before, message)
+    except JobBusy as exc:
+        message = f"Ошибка: {exc}"
     except Exception as exc:              # причина будет видна в панели
         print(red(f"Фоновая задача: {type(exc).__name__}: {exc}"))
         message = f"Ошибка: {exc}"
     store.put("job_done", message)
+
+
+def _run_job_locked(app, args, act, store, count, before, message):
+    """Тело задачи под блокировкой. Рискованные задачи сначала делают backup."""
+    if act in ("train", "self", "import"):
+        set_status("Резервная копия базы…")
+        backup_db(app.db_path)          # при сбое копии задача не запускается
+    if act == "scan":
+        set_status("Сканирую новые фото во всех вложенных папках…")
+        ok = scan(app)
+        message = ("Сканирование завершено; новые фото добавлены в индекс."
+                   if ok else "Сканирование не выполнено; проверьте путь и доступ.")
+    elif act == "liked-search":
+        selected = Path(args.folder).expanduser() if args.folder else None
+        if selected is None:
+            raise ValueError("Не выбрана папка с лайками.")
+        if not selected.is_absolute():
+            selected = app.source / selected
+        message = liked_only_search(app, selected)
+    elif act == "train":
+        if not train(store, verbose=False):
+            message = "Нужно ≥12 разных оценок, включая плохие."
+    elif act == "self":
+        message = self_train(app)
+    elif act == "import":
+        plan = None
+        selected = None
+        if args.folder:               # выбранная в панели папка
+            selected = (app.source / args.folder).resolve()
+            try:
+                selected.relative_to(app.source.resolve())
+            except ValueError:
+                raise ValueError("Выбранная папка находится вне источника фото.")
+            plan = ((selected, 1.0 if args.label == "dislike" else 9.0),)
+        import_folders(app, plan)
+        added = store.db.execute(count).fetchone()[0] - before
+        if selected and args.label != "dislike":
+            vision_index(app, folder=selected)
+        message = f"Из выбранной папки добавлено оценок: {added}."
+    elif act == "vision":
+        vision_index(app)
+        message = "Визуальный индекс MobileCLIP-S2 готов."
+    elif act == "save-best":
+        set_status("Выбираю и копирую лучшие фото…")
+        result = save_best(app, args.scope or "folder",
+                           max(1, min(int(args.count or 50), 500)), args.threshold)
+        message = result["msg"]
+        if result["failed"]:
+            message += " Не скопировано: " + "; ".join(result["failed"][:3])
+    elif act == "pick":
+        old = store.get("last_pick")
+        pick(app, args.threshold, 20, 100, True)
+        new = store.get("last_pick")
+        number = len(store.get("last_pick_items", []))
+        message = (f"Отобрано {number} фото в review/{Path(new).name}"
+                   if new != old else "Новых подходящих фото нет.")
+    elif act == "report":
+        report(app, open_it=False)
+        message = "Графики обновлены: нажмите «Открыть графики»."
+    model = load_model(store)
+    if model and act in ("train", "self", "scores"):
+        app.focus = ""                # прогнозы нужны для всей базы
+        score_all(app, model, "Прогнозы", include_rated=True)
+        if act == "scores":
+            message = "Прогнозы готовы."
+    return message
+
+
+# ───────────────────────────── Просмотр по режимам ──────────────────────
+def path_bounds(prefix):
+    """Диапазон строк пути внутри папки; '0' идёт в ASCII сразу после '/'.
+
+    Диапазон вместо LIKE: символы % и _ в именах папок не ломают поиск.
+    """
+    return prefix, prefix[:-1] + "0"
+
+
+def excluded_prefixes(app):
+    """Папки, которые не являются «галереей»: результаты, отборы, метки."""
+    out = []
+    for name in ("best_dir", "review", "public_liked", "public_disliked", "liked", "disliked"):
+        folder = getattr(app, name, None)
+        if folder:
+            out.append(str(folder).rstrip("/") + "/")
+    return out
+
+
+def _photos_where(app):
+    lo, hi = path_bounds(str(app.source / app.focus).rstrip("/") + "/")
+    sql = "FROM photos WHERE feats IS NOT NULL AND ver=? AND path>=? AND path<?"
+    params = [FEATURE_VERSION, lo, hi]
+    for prefix in excluded_prefixes(app):
+        elo, ehi = path_bounds(prefix)
+        sql += " AND NOT (path>=? AND path<?)"
+        params += [elo, ehi]
+    return sql, params
+
+
+def _ratings_where(app, mode):
+    liked = mode == "v_liked"
+    sql = "FROM ratings WHERE score>=?" if liked else "FROM ratings WHERE score<=?"
+    params = [STRONG_PLUS if liked else STRONG_MINUS]
+    if app.focus:                          # оригиналы выбранной папки ↔ оценки по отпечатку
+        lo, hi = path_bounds(str(app.source / app.focus).rstrip("/") + "/")
+        sql += " AND dhash IN (SELECT dhash FROM photos WHERE path>=? AND path<?)"
+        params += [lo, hi]
+    return sql, params
+
+
+def browse_total(app, mode):
+    db = app.store.db
+    sql, params = (_photos_where(app) if mode == "v_all" else _ratings_where(app, mode))
+    return db.execute("SELECT COUNT(*) " + sql, params).fetchone()[0]
+
+
+def browse_rows(app, mode, pos, limit=60):
+    """Страница фото для режимов «Все», «Понравившиеся», «Отклонённые»."""
+    db = app.store.db
+    items = []
+    if mode == "v_all":
+        sql, params = _photos_where(app)
+        for path, size, mtime, blob, hsh, w, h in db.execute(
+                "SELECT path,size,mtime,feats,dhash,w,h " + sql +
+                " ORDER BY path LIMIT ? OFFSET ?", params + [limit, pos]).fetchall():
+            row = db.execute(
+                "SELECT score FROM ratings WHERE dhash=? AND feats=? ORDER BY ts DESC LIMIT 1",
+                (hsh, blob)).fetchone()
+            items.append({"path": path, "key": file_key(size, mtime, path), "blob": blob,
+                          "dhash": int(hsh, 16) if hsh else 0, "w": w, "h": h,
+                          "score": 5.0, "doubt": 0.0, "rated": row[0] if row else None})
+        return items
+    sql, params = _ratings_where(app, mode)
+    for fkey, hsh, path, score, blob in db.execute(
+            "SELECT fkey,dhash,path,score,feats " + sql +
+            " ORDER BY ts DESC, fkey LIMIT ? OFFSET ?", params + [limit, pos]).fetchall():
+        items.append({"path": path or "", "key": fkey, "blob": blob,
+                      "dhash": int(hsh, 16) if hsh else 0, "w": 0, "h": 0,
+                      "score": 5.0, "doubt": 0.0, "rated": score})
+    return items
 
 
 # ───────────────────────────── Веб-панель ───────────────────────────────
@@ -2179,8 +2602,18 @@ padding:13px;font-size:15px;width:100%}
 img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:14px}
 #job{color:#ffc857;margin:6px 2px}#info,#msg{color:#93a0bb;margin:6px 2px;min-height:20px}a{color:#5b8cff}
 </style><main>
-<div class="row"><button id="teach">🎓 Обучать</button>
+<div class="row one"><b>ИСТОЧНИК</b>
+<div id="source_label" style="color:#93a0bb">загрузка…</div></div>
+<div class="row one"><select id="focus"></select></div>
+<div class="row"><button id="show_photos">📂 Показать фотографии</button>
+<button id="v_all">🗂 Все фото</button></div>
+<div class="row"><button id="teach">🎓 Неоценённые</button>
 <button id="best_mode">⭐ Лучшие фото</button></div>
+<div class="row"><button id="v_liked">❤️ Понравившиеся</button>
+<button id="v_disliked">👎 Отклонённые</button></div>
+<div class="row one"><select id="best_scope">
+<option value="folder">Лучшие: из выбранной папки</option>
+<option value="gallery">Лучшие: из всей галереи</option></select></div>
 <div class="row"><button id="liked_search">❤️ Искать по моим лайкам</button></div>
 <div class="row one threshold">
 <label for="min_score">Порог для «Лучших» и поиска по лайкам: <output id="min_score_value">8.0</output>/10</label>
@@ -2188,13 +2621,18 @@ img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:1
 <small>Ниже порог — больше совпадений; выше порог — строже отбор.</small>
 </div>
 <div class="row"><button id="fix">🛠 Проверить спорные</button></div>
-<div id="stats">загрузка…</div><div id="job"></div><div id="msg"></div>
+<div id="stats">загрузка…</div>
+<div id="train_box" style="color:#93a0bb;font-size:13px;margin:4px 2px;white-space:pre-line"></div>
+<div id="warn" style="color:#ffc857;font-size:13px;margin:4px 2px"></div>
+<div id="job"></div><div id="msg"></div>
 <img id="pic" alt="Фото появится здесь" style="display:none"><div id="info">Загрузка фотографии…</div>
 <div id="liked_path" style="color:#93a0bb;font-size:12px;margin:6px 2px"></div>
 <div class="row"><button id="dislike_btn" class="no" data-s="1">👎 Дизлайк (1)</button>
 <button id="like_btn" class="yes" data-s="9">❤️ Лайк (9)</button></div>
 <div class="row num" id="nums"></div>
 <div id="hint">В режиме «Лучшие фото» можно поставить свою оценку — она станет главным обучающим сигналом.</div>
+<div class="row"><button id="prev_btn">⬅ Назад</button>
+<button id="next_btn">Дальше ➡</button></div>
 <div class="row"><button data-s="skip">Пропустить</button>
 <button id="undo">↩ Отменить</button></div>
 <div class="row"><button data-act="import">❤️ Учить на папках</button>
@@ -2203,7 +2641,9 @@ img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:1
 <button data-act="train">🧠 Обучить</button>
 <button data-act="pick">⭐ Отобрать лучшие</button>
 </div>
-<div class="row one"><select id="focus"></select></div>
+<div class="row"><input id="best_count" type="number" min="1" max="500" value="50"
+title="Сколько фото сохранить">
+<button data-act="save-best">💾 Сохранить лучшие в NEIRO_Best</button></div>
 <div class="row one"><select id="train_from"></select></div>
 <div class="row"><input id="train_number" type="number" min="1" step="1"
 placeholder="Номер папки, например 2">
@@ -2213,7 +2653,7 @@ placeholder="Номер папки, например 2">
 <p><a id="report" href="#">📊 Открыть графики</a></p></main><script>
 const T=new URLSearchParams(location.search).get('t');
 const $=id=>document.getElementById(id);
-let mode='teach',cur=null,working=false,minScore=8;
+let mode='teach',cur=null,working=false,minScore=8,lastState='';
 let requestQueue=Promise.resolve(),pendingRequests=0,statusBusy=false;
 for(let i=0;i<=10;i++){const b=document.createElement('button');
 b.textContent=i;b.dataset.s=i;$('nums').appendChild(b)}
@@ -2224,6 +2664,13 @@ const helpText=b=>{
  if(b.id==='liked_search')return 'Отдельный поиск: использует только выбранную папку лайков и твои дополнительные лайки. Старые дизлайки и оценки не участвуют. Обрабатывает галерею партиями до 300 новых фото за запуск.';
  if(mode==='liked'&&b.dataset.s!==undefined)return 'В режиме поиска по лайкам: оценка 6–10 добавит фото в положительный профиль. Оценка 0–5 лишь скроет фото из этой очереди и НЕ станет дизлайком для обучения.';
  if(b.id==='fix')return 'Проверить спорные: показывает кадры, в которых модель менее уверена. Твои оценки особенно полезны здесь.';
+ if(b.id==='show_photos')return 'Показать фотографии: открывает настоящие фото выбранной папки (или всей галереи) по порядку.';
+ if(b.id==='v_all')return 'Все фото: просмотр всех фото выбранного источника с кнопками «Назад» и «Дальше». Можно ставить и менять оценки.';
+ if(b.id==='v_liked')return 'Понравившиеся: фото с вашей оценкой 7.5 и выше.';
+ if(b.id==='v_disliked')return 'Отклонённые: фото с вашей оценкой 3.5 и ниже.';
+ if(b.id==='prev_btn')return 'Назад: предыдущее фото (в режимах просмотра).';
+ if(b.id==='next_btn')return 'Дальше: следующее фото без оценки.';
+ if(b.dataset.act==='save-best')return 'Сохранить лучшие: КОПИРУЕТ лучшие фото выбранной области в папку NEIRO_Best. Оригиналы не меняются и не переносятся; повторных копий не делает.';
  if(b.id==='undo')return 'Отменить: возвращает последнее действие в текущей сессии.';
  if(b.id==='select_number')return 'Выбрать номер: выбирает папку из списка по её номеру.';
  if(b.id==='as_like')return 'Эталон лайков: импортирует выбранную папку как понравившиеся фото и строит по ней визуальный профиль вкуса.';
@@ -2238,6 +2685,9 @@ const helpText=b=>{
  return 'Нажми, чтобы выполнить действие.';
 };
 document.querySelectorAll('button').forEach(b=>{
+ // У узких кнопок оценок 0–10 нет значка: касание по центру попадало в «ⓘ»
+ // и вместо оценки открывало подсказку.
+ if(b.closest('#nums'))return;
  const h=document.createElement('span');h.className='help';h.textContent='ⓘ';
  h.setAttribute('role','button');h.setAttribute('aria-label','Подсказка');
  h.addEventListener('click',e=>{e.stopPropagation();alert(helpText(b))});
@@ -2273,8 +2723,8 @@ function call(path,body){
 async function poll(){
  if(!statusBusy){statusBusy=true;
   try{const d=await api('/status',{});
-   if(d.job)$('job').textContent='⏳ '+d.job+' — можно продолжать оценивать фото; новые задачи встанут в очередь';
-   else if(working){$('job').textContent='✅ '+d.done;if(!cur)call('/next',{mode})}
+   if(d.job)$('job').textContent='⏳ '+(d.state||'Работаю')+': '+d.job+' — можно продолжать оценивать фото; новые задачи встанут в очередь';
+   else if(working){$('job').textContent=(d.state=='Ошибка'?'⚠️ ':'✅ ')+d.done;if(!cur)call('/next',{mode})}
    working=!!d.job
   }catch(e){$('job').textContent='⚠️ Нет связи, пробую снова…'}
   finally{statusBusy=false}
@@ -2282,6 +2732,15 @@ async function poll(){
  setTimeout(poll,1500)
 }
 function show(d){
+ if(d.source)$('source_label').textContent='📍 '+d.source.label+' — найдено фото: '+d.source.count+(d.reviewed?' · просмотрено: '+d.reviewed:'');
+ if(d.best_scope)$('best_scope').value=d.best_scope;
+ if(d.train){const t=d.train;let x='Оценок: '+t.total+' (👍 '+t.pos+' · 👎 '+t.neg+')';
+  if(t.ts)x+='\\nПоследнее обучение: '+t.ts+(t.quick?' (быстрое)':'')+' · на '+t.n+' оценках · угадывает да/нет '+Math.round(t.acc*100)+'% · ранжирование '+Math.round(t.pairs*100)+'%';
+  else x+='\\nМодель ещё не обучена';
+  if(t.new_since>0)x+='\\n⚠ Новых оценок после обучения: '+t.new_since+' — нажмите «Обучить»';
+  $('train_box').textContent=x}
+ $('warn').textContent=d.warn||'';
+ for(const id of ['v_all','v_liked','v_disliked'])$(id).className=mode==id?'on':'';
  if(d.folders){fill($('focus'),'🔎 Искать во всех папках',d.folders,d.focus);
   fill($('train_from'),'Выберите папку для обучения',d.folders,$('train_from').value,d.folder_counts,d.liked_folder_name);
   $('liked_path').textContent='Папка лайков: '+(d.liked_folder_path||'')}
@@ -2298,10 +2757,11 @@ function show(d){
  if(cur){
   $('pic').style.display='block';$('info').textContent=cur.text;
   $('pic').onload=()=>{$('pic').style.display='block'};
-  $('pic').onerror=()=>{$('pic').style.display='none';$('info').textContent='Не удалось показать фото. Проверь файл и смотри сообщение в Termux.'};
+  $('pic').onerror=()=>{$('pic').style.display='none';$('info').textContent='Не удалось показать фото ('+(cur?cur.text:'')+'). Файл повреждён или недоступен — нажмите «Дальше».'};
   $('pic').src='/img?t='+T+'&id='+cur.id+'&v='+Date.now();
  } else{$('pic').removeAttribute('src');$('pic').style.display='none';$('info').textContent='Фото для оценки нет.'}}
 $('focus').onchange=()=>call('/folder',{mode,name:$('focus').value});
+$('best_scope').onchange=()=>call('/next',{mode:'best',best_scope:$('best_scope').value});
 $('liked_search').onclick=()=>{
  const name=$('train_from').value||'Liked';
  if(!name){$('msg').textContent='Сначала выбери папку с лайками.';return}
@@ -2322,10 +2782,13 @@ for(const [id,label,word] of [['as_like','like','лайки'],['as_dislike','dis
    call('/act',{mode,act:'folder',name,label}).then(()=>working=true)};
 document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
  if(b.id.startsWith('as_'))return;
- if(b.id=='teach'||b.id=='fix'||b.id=='best_mode'){mode=b.id=='best_mode'?'best':b.id;call('/next',{mode})}
+ if(b.id=='teach'||b.id=='fix'||b.id=='best_mode'||b.id.startsWith('v_')||b.id=='show_photos'){
+  mode=b.id=='best_mode'?'best':(b.id=='show_photos'?'v_all':b.id);call('/next',{mode})}
+ else if(b.id=='prev_btn')call('/nav',{mode,dir:-1});
+ else if(b.id=='next_btn')call('/nav',{mode,dir:1});
  else if(b.id=='undo')call('/undo',{mode});
  else if(b.dataset.act){$('job').textContent='⏳ Запускаю…';
-  call('/act',{mode,act:b.dataset.act}).then(()=>working=true)}
+  call('/act',{mode,act:b.dataset.act,scope:$('best_scope').value,count:Number($('best_count').value)}).then(()=>working=true)}
  else if(b.dataset.s!==undefined&&cur)call('/rate',{mode,id:cur.id,score:b.dataset.s})});
 $('min_score').value=String(minScore);
 $('min_score_value').textContent=minScore.toFixed(1);
@@ -2338,7 +2801,7 @@ call('/next',{mode,min_score:minScore});poll();
 class Panel:
     """Состояние панели. Всё долгое выполняется в отдельном потоке."""
 
-    def __init__(self, app, args):
+    def __init__(self, app, args, lazy=False):
         self.app, self.args = app, args
         self.session = app.store.next_session()
         self.model = load_model(app.store)
@@ -2348,11 +2811,34 @@ class Panel:
         self.min_score = max(0.0, min(10.0, float(app.store.get("panel_min_score", 8.0))))
         score_data = app.store.get("scores") or {}
         self.scores = (score_data.get("s", {}) if self.model and
-                       score_data.get("stamp") == self.model.d.get("stamp") else {})
+                       score_data.get("stamp") == self.model.d.get("stamp")
+                       and score_data.get("sv") == SCORE_VERSION else {})
+        self.best_scope = app.store.get("best_scope", "folder")
+        self.browse_pos, self.browse_total, self.reviewed = 0, 0, 0
+        self.job_act, self.scores_attempt, self.scores_incomplete = "", None, False
         self.worker, self.pending, self.waiting = None, False, []
         self.done, self.fresh = "", False
         # Cache folder counts once; /next is called after every photo.
-        self.folder_rows = self.scan_folders()
+        # В реальном сервере (lazy) обход диска идёт в фоне: панель открывается сразу.
+        self._folders_new = None
+        if lazy:
+            cached = app.store.get("folder_rows") or []
+            self.folder_rows = [tuple(row) for row in cached]
+            threading.Thread(target=self._refresh_folders, daemon=True).start()
+        else:
+            self.folder_rows = self.scan_folders()
+
+    def _refresh_folders(self):
+        try:
+            self._folders_new = self.scan_folders()
+        except Exception as exc:                   # инвентаризация не критична
+            print(yellow(f"Список папок: {exc}"))
+
+    def adopt_folders(self):
+        """Забрать результат фонового обхода диска (из потока HTTP, под lock)."""
+        if self._folders_new is not None:
+            self.folder_rows, self._folders_new = self._folders_new, None
+            self.app.store.put("folder_rows", [list(row) for row in self.folder_rows])
 
     # ── фоновые задачи (отдельный процесс: панель не тормозит) ──
     def busy(self):
@@ -2367,14 +2853,14 @@ class Panel:
         command = [sys.executable, str(Path(__file__).resolve()), "job",
                    "--act", act, "--db", a.db, "--home", str(self.app.home),
                    "--source", str(self.app.source),
-                   "--threshold", str(a.threshold), "--workers", str(a.workers)]
+                   "--threshold", str(self.min_score), "--workers", str(a.workers)]
         if a.liked_from:
             command += ["--liked", a.liked_from]
         command += list(extra)
         self.app.status_file.write_text("Начинаю", encoding="utf-8")
         self.app.store.put("job_done", "Задача прервана, нажмите ещё раз.")
         self.worker = subprocess.Popen(command, stdin=subprocess.DEVNULL)
-        self.pending = True
+        self.pending, self.job_act = True, act
         return ""
 
     def collect(self):
@@ -2388,6 +2874,15 @@ class Panel:
             if self.waiting:
                 self.start(*self.waiting.pop(0))
 
+    def state_label(self):
+        if self.busy():
+            return {"scan": "Сканирование", "vision": "Индексация", "vision-index": "Индексация",
+                    "liked-search": "Индексация", "scores": "Подготовка рейтинга",
+                    "pick": "Подготовка рейтинга", "save-best": "Подготовка рейтинга",
+                    "train": "Обучение", "self": "Обучение", "import": "Обучение"
+                    }.get(self.job_act, "Работаю")
+        return "Ошибка" if self.done.startswith("Ошибка") else "Готово"
+
     def status(self, _=None):
         self.collect()
         text = ""
@@ -2397,10 +2892,17 @@ class Panel:
             except (OSError, UnicodeDecodeError):
                 pass
             text = text or "Работаю"
-        return {"job": text, "done": self.done}
+        return {"job": text, "done": self.done, "state": self.state_label()}
 
     # ── очередь фото ──
     def refill(self):
+        if self.mode in BROWSE_MODES:
+            rows = browse_rows(self.app, self.mode, self.browse_pos, 60)
+            if self.model:
+                for row in rows:
+                    apply_model(self.model, row)
+            self.queue = rows
+            return
         if self.mode == "liked":
             score_map = self.app.store.get("liked_search_scores", {}) or {}
             seen = set(self.app.store.get("liked_search_seen", []))
@@ -2437,15 +2939,23 @@ class Panel:
                         and not self.busy()):
                     self.start("liked-search", ("--folder", root))
             return
-        items = (list(all_photo_items(self.app)) if self.mode == "best"
-                 else list(candidates(self.app)))
+        scope_focus = "" if (self.mode == "best" and self.best_scope == "gallery") else None
+        with focus_scope(self.app, scope_focus):
+            items = (list(all_photo_items(self.app)) if self.mode == "best"
+                     else list(candidates(self.app)))
+        self.scores_incomplete = False
         if self.mode == "best" and self.model:
             # Для глобального топа нельзя ранжировать случайные 500 кадров:
             # сначала считаем прогнозы для всего кэша в отдельном процессе.
             known_paths = set(self.scores)
             if len(known_paths.intersection(i["path"] for i in items)) < len(items):
-                if not self.busy():
+                attempt = (self.model.d.get("stamp"), len(items))
+                # Одна попытка на состояние: сбой не должен запускать задачи по кругу.
+                if (not self.busy() and attempt != self.scores_attempt
+                        and not self.done.startswith("Ошибка")):
+                    self.scores_attempt = attempt
                     self.start("scores")
+                self.scores_incomplete = True
                 self.queue = []
                 return
             for item in items:
@@ -2468,11 +2978,14 @@ class Panel:
             # Режим «Лучшие» показывает только верх рейтинга; «спорные»
             # оставляет прежний порядок уверенных/неуверенных прогнозов.
             if self.mode == "best":
-                ranked = [i for i in ranked if i["score"] >= self.min_score]
+                # Вкус (прогноз) — порог; техническое качество — только фильтр брака.
+                ranked = [i for i in ranked if i["score"] >= self.min_score
+                          and technical_quality(unpack(i["blob"]), i["w"], i["h"])[0]
+                          >= MIN_BEST_QUALITY]
             for item in ranked:
                 if self.mode == "best" and item["path"] in self.seen_best:
                     continue
-                if not is_dup(item["dhash"], taken):
+                if not is_dup(item["dhash"], taken) and Path(item["path"]).is_file():
                     self.queue.append(item)
                     taken.append(item["dhash"])
                     if len(self.queue) == 60:
@@ -2484,6 +2997,7 @@ class Panel:
 
     def reply(self, mode, msg="", min_score=None):
         self.collect()
+        self.adopt_folders()
         if min_score is not None:
             try:
                 next_min = max(0.0, min(10.0, float(min_score)))
@@ -2495,12 +3009,21 @@ class Panel:
             except (TypeError, ValueError):
                 pass
         # новая модель готова: следующая очередь уже по её прогнозам
-        if mode != self.mode or self.fresh:
+        if mode != self.mode:
             self.mode, self.queue, self.fresh = mode, [], False
+            self.browse_pos = 0
+        elif self.fresh:
+            self.fresh = False
+            if mode not in BROWSE_MODES:      # позиция в просмотре не сбрасывается
+                self.queue = []
         if not self.queue:
             self.refill()
         while self.queue and not Path(self.queue[0]["path"]).is_file():
-            self.queue.pop(0)
+            self.queue.pop(0)                 # файл пропал: показываем следующий
+            if mode in BROWSE_MODES:
+                self.browse_pos += 1
+        if mode in BROWSE_MODES:
+            self.browse_total = browse_total(self.app, mode)
         total = self.app.store.db.execute(
             "SELECT COUNT(*) FROM ratings").fetchone()[0]
         folder_counts = {name.casefold(): count for name, count in self.folder_rows}
@@ -2523,15 +3046,7 @@ class Panel:
             top = self.queue[0]
             self.counter += 1
             self.items = {self.counter: top}
-            text = Path(top["path"]).name
-            if mode == "liked":
-                text = f"Сходство с лайками {top['score']:.1f}/10 · {Path(top['path']).name}"
-            elif self.model:
-                text = f"Прогноз {top['score']:.1f}/10"
-                if "vision_score" in top:
-                    text += f" · визуальный сигнал {top['vision_score']:.1f}/10"
-                text += f" · {Path(top['path']).name}"
-            item = {"id": self.counter, "text": text}
+            item = {"id": self.counter, "text": self.describe(top, mode)}
         if mode == "liked" and not item:
             total = int(self.app.store.get("liked_search_total", 0) or 0)
             scored = len(self.app.store.get("liked_search_scores", {}) or {})
@@ -2541,19 +3056,129 @@ class Panel:
         elif mode == "best" and not self.model:
             msg = msg or "Сначала поставьте несколько своих оценок и обучите модель — тогда появится рейтинг лучших фото."
         elif mode == "best" and not item:
-            msg = msg or (f"Пока нет новых фото с прогнозом от {self.min_score:.1f}/10. "
-                          "Оцените ещё фотографии или уменьшите порог.")
-        return {"stats": stats, "msg": msg, "item": item,
+            where = "во всей галерее" if self.best_scope == "gallery" else (
+                f"в папке «{self.app.focus}»" if self.app.focus else "во всей галерее")
+            if self.busy():
+                msg = msg or "Готовлю рейтинг фотографий в фоне (статус выше). Экран обновится сам."
+            elif self.scores_incomplete:
+                msg = msg or ("Рейтинг подготовлен не для всех фото. Дождитесь сканирования "
+                              "или нажмите «Обучить».")
+            else:
+                msg = msg or (f"Нет фото {where} с прогнозом вкуса от {self.min_score:.1f}/10. "
+                              "Уменьшите порог или оцените ещё фотографии.")
+        elif mode in BROWSE_MODES and not item:
+            what = {"v_all": "фотографий", "v_liked": "понравившихся фото",
+                    "v_disliked": "отклонённых фото"}[mode]
+            where = f"в папке «{self.app.focus}»" if self.app.focus else "в галерее"
+            msg = msg or (f"Нет {what} {where}." + (" Сканирование ещё идёт." if self.busy() else ""))
+        info = self.train_info()
+        warn = ""
+        if self.model and info.get("pairs") is not None and info["pairs"] < 0.70:
+            warn = (f"Модель пока слабая (ранжирование {info['pairs']:.0%}, 50% = случайно): "
+                    "прогнозы ориентировочные, это не «объективная красота».")
+        return {"stats": stats, "msg": msg, "item": item, "train": info, "warn": warn,
+                "state": self.state_label(), "best_scope": self.best_scope,
+                "source": {"label": self.app.focus or "Вся галерея",
+                           "count": browse_total(self.app, "v_all")},
+                "reviewed": self.reviewed,
                 "folders": self.folders(),
                 "folder_counts": {name: count for name, count in self.folder_rows},
                 "liked_folder_name": self.app.public_liked.name,
                 "liked_folder_path": str(self.app.public_liked),
                 "focus": self.app.focus, "min_score": self.min_score}
 
+    def describe(self, top, mode):
+        """Подпись под фото: вкус и техническое качество показываются раздельно."""
+        path = Path(top["path"])
+        try:
+            shown = str(path.relative_to(self.app.source))
+        except ValueError:
+            shown = path.name
+        if mode == "liked":
+            text = f"Сходство с лайками {top['score']:.1f}/10"
+        elif self.model:
+            text = f"Вкус (прогноз) {top['score']:.1f}/10"
+            if "vision_score" in top:
+                text += f" · визуальный сигнал {top['vision_score']:.1f}/10"
+        else:
+            text = "Модель ещё не обучена"
+        try:
+            quality, flags = technical_quality(unpack(top["blob"]), top.get("w", 0), top.get("h", 0))
+            text += f" · качество кадра {quality:.0f}/10" + (f" ({', '.join(flags)})" if flags else "")
+        except (ValueError, IndexError, TypeError):
+            pass
+        if top.get("rated") is not None:
+            text += f" · ваша оценка {top['rated']:g}"
+        if mode in BROWSE_MODES:
+            text = f"{self.browse_pos + 1}/{self.browse_total} · " + text
+        return f"{text} · {shown}"
+
+    def train_info(self):
+        """Состояние обучения: оценки, последнее обучение, нужно ли переобучить."""
+        db = self.app.store.db
+        one = lambda sql, *a: db.execute(sql, a).fetchone()[0]
+        info = {"total": one("SELECT COUNT(*) FROM ratings"),
+                "pos": one("SELECT COUNT(*) FROM ratings WHERE score>=?", STRONG_PLUS),
+                "neg": one("SELECT COUNT(*) FROM ratings WHERE score<=?", STRONG_MINUS)}
+        last = self.app.store.get("last_train")
+        if last:
+            info.update(ts=time.strftime("%d.%m %H:%M", time.localtime(last["ts"])),
+                        acc=last["acc"], pairs=last["pairs"], mae=last["mae"], n=last["n"],
+                        quick=last.get("quick", False))
+        if self.model:
+            info["new_since"] = one("SELECT COUNT(*) FROM ratings WHERE ts>?",
+                                    self.model.d.get("stamp", 0))
+        return info
+
+    def valid_folder(self, name):
+        """Папка существует внутри источника; выход наружу («..») запрещён."""
+        if not name:
+            return True
+        if name.startswith("/") or ".." in Path(name).parts:
+            return False
+        target = self.app.source / name
+        try:
+            target.resolve().relative_to(self.app.source.resolve())
+        except ValueError:
+            return False
+        return target.is_dir()
+
+    def reset_browse(self):
+        self.browse_pos, self.queue = 0, []
+
+    def set_best_scope(self, data):
+        scope = data.get("best_scope")
+        if scope in ("folder", "gallery") and scope != self.best_scope:
+            self.best_scope = scope
+            self.app.store.put("best_scope", scope)
+            self.queue = []
+
+    def nav(self, data):
+        """Кнопки «Назад»/«Дальше». Назад работает в режимах просмотра."""
+        mode, step = data["mode"], int(data.get("dir", 1))
+        if mode in BROWSE_MODES:
+            self.mode = mode
+            if step < 0:
+                if self.browse_pos == 0:
+                    return self.reply(mode, "Это первое фото.")
+                self.browse_pos -= 1
+                self.queue = []
+            elif self.queue:
+                self.queue.pop(0)
+                self.browse_pos += 1
+                self.reviewed += 1
+            return self.reply(mode)
+        if step < 0:
+            return self.reply(mode, "В этом режиме для возврата есть «Отменить»; "
+                                    "«Назад» работает в режимах просмотра (Все, Понравившиеся, Отклонённые).")
+        if self.queue and self.items:
+            return self.rate({"mode": mode, "id": max(self.items), "score": "skip"})
+        return self.reply(mode)
+
     def scan_folders(self):
         """Single-pass recursive folder inventory; counts include descendants."""
         root = self.app.source
-        excluded = {"review"}
+        excluded = {"review", BEST_DIR_NAME.casefold()}
         label_folders = {"liked", "disliked", "unpleasure"}
         counts = {}
         stack = [(root, "")]
@@ -2605,14 +3230,15 @@ class Panel:
 
     def folder(self, data):
         name = data.get("name", "")
-        if name and name not in self.folders():
+        if name and not self.valid_folder(name):
             return self.reply(data["mode"], "Такой папки нет.")
-        if name.casefold() in ("liked", "disliked", "unpleasure"):
+        if name.casefold() in ("liked", "disliked", "unpleasure", "review",
+                               BEST_DIR_NAME.casefold()):
             return self.reply(data["mode"],
                               "Эта папка — источник меток, а не галерея для оценки.")
         self.app.focus = name
         self.app.store.put("focus", name)
-        self.queue = []
+        self.reset_browse()
         msg = f"Ищу только в папке {name}." if name else "Ищу во всех папках."
         return self.reply(data["mode"], msg, data.get("min_score"))
 
@@ -2652,6 +3278,8 @@ class Panel:
             if self.rated % RETRAIN_EVERY == 0 and not self.busy():
                 self.start("train")
             return self.reply(data["mode"])
+        if data["score"] == "skip" and data["mode"] in BROWSE_MODES:
+            return self.nav({"mode": data["mode"], "dir": 1})   # в просмотре пропуск = «Дальше»
         if data["score"] == "skip":
             with self.app.store.db:
                 self.app.store.db.execute(
@@ -2659,6 +3287,7 @@ class Panel:
                     (item["key"], "skip", time.time()))
             self.history.append(((item, None, False), 0))
             self.queue.pop(0)
+            self.reviewed += 1
             return self.reply(data["mode"])
         score = parse_score(str(data["score"]))
         if score is None:
@@ -2673,11 +3302,19 @@ class Panel:
         self.queue.pop(0)
         if data["mode"] == "best":
             self.seen_best.add(item["path"])
-        if score <= STRONG_MINUS:
+        item["_advanced"] = False
+        if data["mode"] in BROWSE_MODES:
+            stays = {"v_all": True, "v_liked": score >= STRONG_PLUS,
+                     "v_disliked": score <= STRONG_MINUS}[data["mode"]]
+            if stays:                       # кадр остался в списке — идём дальше
+                self.browse_pos += 1
+                item["_advanced"] = True
+        elif score <= STRONG_MINUS:
             # Удаляем из уже подготовленной очереди визуальные дубли дизлайка.
             self.queue = [queued for queued in self.queue
                           if hamming(queued["dhash"], item["dhash"]) > DUP_DISTANCE]
         self.rated += 1
+        self.reviewed += 1
         self.dirty = True
         if self.rated % RETRAIN_EVERY == 0 and not self.busy():
             self.start("train")               # Android: обновляем модель реже, в фоне
@@ -2719,6 +3356,9 @@ class Panel:
             self.rated -= was_rating
             self.queue.insert(0, record[0])
             self.seen_best.discard(record[0]["path"])
+            if record[0].get("_advanced"):
+                self.browse_pos = max(0, self.browse_pos - 1)
+                record[0]["_advanced"] = False
         return self.reply(data["mode"], "Отменено.")
 
     def act(self, data):
@@ -2728,6 +3368,13 @@ class Panel:
             if name not in self.folders():
                 return self.reply("liked", "Сначала выберите папку с лайками.")
             extra = ("--folder", name)
+        if data["act"] == "save-best":
+            scope = data.get("scope") if data.get("scope") in ("folder", "gallery") else self.best_scope
+            try:
+                number = max(1, min(int(data.get("count", 50)), 500))
+            except (TypeError, ValueError):
+                number = 50
+            extra = ("--scope", scope, "--count", str(number))
         if data["act"] == "folder":       # учиться на выбранной папке
             if data.get("name") not in self.folders():
                 return self.reply(data["mode"], "Сначала выберите папку.")
@@ -2741,7 +3388,11 @@ class Panel:
 
 def serve(app, args):
     """Панель доступна только с этого телефона и только по секретной ссылке."""
-    panel = Panel(app, args)
+    instance = single_instance(app.db_path, "panel")
+    if instance is None:
+        sys.exit("Панель NEIRO уже запущена в другом окне Termux. Закройте её (Ctrl+C) "
+                 "и запустите снова: две панели портят очередь и оценки.")
+    panel = Panel(app, args, lazy=True)
     # Start one incremental recursive scan in the background. Cached photos
     # Cached photos are skipped; only new or changed files are decoded and indexed.
     panel.start("scan")
@@ -2788,12 +3439,12 @@ def serve(app, args):
                         return self.send_error(404)
                     try:
                         if not Path(path).is_file():
-                            return self.send_error(404, "Файл фотографии не найден")
-                        payload = jpeg(path, 1000)
+                            return self.send_error(404, "Photo file not found")   # ASCII: заголовок HTTP не принимает кириллицу
+                        payload = cached_jpeg(app.db_path.parent / "thumbs", path, 1000)
                         self.send(payload, "image/jpeg")
                     except Exception as exc:
                         print(yellow(f"Превью не удалось: {type(exc).__name__}: {exc}"))
-                        return self.send_error(415, "Не удалось декодировать изображение")
+                        return self.send_error(415, "Cannot decode image")
                 elif route == "/report":
                     # Отчёт тяжёлый: формируем его отдельно, не блокируя кнопки.
                     target = app.home / "report.html"
@@ -2811,7 +3462,10 @@ def serve(app, args):
 
         def do_POST(self):
             route, _, ok = self.query()
-            actions = {"/next": lambda d: panel.reply(d["mode"], min_score=d.get("min_score")),
+            def next_photo(d):
+                panel.set_best_scope(d)
+                return panel.reply(d["mode"], min_score=d.get("min_score"))
+            actions = {"/next": next_photo, "/nav": panel.nav,
                        "/rate": panel.rate, "/undo": panel.undo,
                        "/act": panel.act, "/status": panel.status,
                        "/folder": panel.folder}
@@ -2856,7 +3510,12 @@ def serve(app, args):
             print(yellow("Жду конца фоновой задачи (CTRL+C ещё раз: не ждать)"))
             panel.worker.wait()
         elif panel.dirty:
-            train(app.store)
+            try:                                  # итоговое обучение: тоже под блокировкой и с backup
+                with job_lock(app.db_path, "train"):
+                    backup_db(app.db_path)
+                    train(app.store)
+            except (JobBusy, sqlite3.Error, OSError) as exc:
+                print(yellow(f"Итоговое обучение пропущено: {exc}"))
 
 
 # ───────────────────────────── 8. CLI и меню ────────────────────────────
@@ -2868,6 +3527,8 @@ def build_parser():
     p.add_argument("--act", help=argparse.SUPPRESS)
     p.add_argument("--folder", help=argparse.SUPPRESS)
     p.add_argument("--label", help=argparse.SUPPRESS)
+    p.add_argument("--scope", help=argparse.SUPPRESS)
+    p.add_argument("--count", type=int, help=argparse.SUPPRESS)
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--liked", dest="liked_from",
                    help="папка с вашими лайкнутыми (для import)")
@@ -2888,7 +3549,22 @@ def build_parser():
     return p
 
 
+HEAVY_COMMANDS = {"scan", "train", "self", "import", "pick", "vision-index"}
+
+
 def run(app, command, args):
+    if command in HEAVY_COMMANDS:
+        try:
+            with job_lock(app.db_path, command):
+                if command in ("train", "self", "import"):
+                    backup_db(app.db_path)
+                return run_unlocked(app, command, args)
+        except JobBusy as exc:
+            sys.exit(str(exc))
+    return run_unlocked(app, command, args)
+
+
+def run_unlocked(app, command, args):
     if command == "job":
         run_job(app, args)
     elif command == "vision-index":
