@@ -199,5 +199,36 @@ class HarvestTests(unittest.TestCase):
         self.assertEqual(H.safe_name("../.."), "site")
 
 
+class HelperTests(unittest.TestCase):
+    """Фильтр мусора, запасные адреса и разбор HTML без сети."""
+
+    def test_flat_graphics_and_banners_are_junk_photos_are_not(self):
+        flat = Image.new("RGB", (400, 400), (255, 255, 255))
+        self.assertEqual(H.junk_reason(H.image_metrics(flat)), "flat-graphic")
+        banner = Image.effect_noise((1000, 200), 80).convert("RGB")
+        self.assertEqual(H.junk_reason(H.image_metrics(banner)), "banner-shape")
+        from PIL import ImageDraw
+        rnd = random.Random(5)
+        photo = Image.linear_gradient("L").resize((600, 500)).convert("RGB")
+        draw = ImageDraw.Draw(photo)
+        for _ in range(60):                       # похоже на реальный кадр: плавные цвета и края
+            x, y, r = rnd.randint(0, 560), rnd.randint(0, 460), rnd.randint(20, 90)
+            draw.ellipse([x, y, x + r, y + r], fill=tuple(rnd.randint(0, 255) for _ in range(3)))
+        self.assertIsNone(H.junk_reason(H.image_metrics(photo)))
+
+    def test_parser_marks_logo_and_icon_urls_by_name_class_and_width(self):
+        parser = H.PageParser()
+        parser.feed('<img src="/a/site-logo.png"><img class="avatar" src="/a/u1.jpg">'
+                    '<img width="48" src="/a/small.jpg"><img src="/a/photo123.jpg">')
+        self.assertTrue({"/a/site-logo.png", "/a/u1.jpg", "/a/small.jpg"} <= parser.junk)
+        self.assertNotIn("/a/photo123.jpg", parser.junk)
+
+    def test_variants_try_www_and_scheme_but_never_the_original(self):
+        found = H.variants("https://example.com/cat")
+        self.assertNotIn("https://example.com/cat", found)
+        self.assertIn("https://www.example.com/cat", found)
+        self.assertIn("http://example.com/cat", found)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import math
+import shutil
 import io
 import ipaddress
 import json
@@ -45,7 +47,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 try:
-    from PIL import Image, ImageFile
+    from PIL import Image, ImageFile, ImageFilter, ImageStat
 except ImportError:                       # без Pillow работаем по размеру в байтах
     Image = None
 
@@ -55,6 +57,10 @@ IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 MAX_PAGE_BYTES = 3_000_000
 MAX_IMAGE_BYTES = 25_000_000
 MANIFEST = "harvest_manifest.jsonl"
+# Служебные картинки сайта: логотипы, иконки, аватары, реклама и т.п.
+JUNK_RE = re.compile(r"(logo|icon|favicon|avatar|sprite|banner|advert|(?<![a-z])ads?(?![a-z])|"
+                     r"emoji|badge|button|placeholder|spinner|loader|captcha|watermark|"
+                     r"pixel|tracking|social|flag-|gravatar)", re.I)
 SRC_ATTRS = ("src", "data-src", "data-original", "data-lazy-src", "data-full",
              "data-large", "data-zoom-src")
 
@@ -70,6 +76,7 @@ class PageParser(HTMLParser):
         self._anchor: str | None = None
         self._anchor_has_img = False
         self._base: str | None = None
+        self.junk: set[str] = set()                  # url, помеченные как логотип/иконка/реклама
 
     @staticmethod
     def _best_from_srcset(value: str) -> str | None:
@@ -96,6 +103,13 @@ class PageParser(HTMLParser):
             self.links.append(a["href"])
         elif tag in ("img", "source"):
             self._anchor_has_img = True
+            hint = " ".join(a.get(k, "") for k in ("class", "id", "alt", "title", "name"))
+            if tag == "img" and a.get("width", "").isdigit() and int(a["width"]) < 120:
+                hint += " icon"
+            for name in SRC_ATTRS:
+                if a.get(name) and (JUNK_RE.search(hint) or JUNK_RE.search(
+                        urllib.parse.urlsplit(a[name]).path.rsplit("/", 1)[-1])):
+                    self.junk.add(a[name])
             srcset = a.get("srcset") or a.get("data-srcset") or ""
             best = self._best_from_srcset(srcset) if srcset else None
             if best:
@@ -126,6 +140,7 @@ class Fetcher:
     def __init__(self, delay: float, allow_local: bool, timeout: float = 20.0):
         self.delay, self.allow_local, self.timeout = delay, allow_local, timeout
         self._last = 0.0
+        self.retry_scale = 1.0
         self._robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
 
     def _check_host(self, url: str):
@@ -174,10 +189,27 @@ class Fetcher:
         if referer:
             headers["Referer"] = referer
         request = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
-            self._check_host(response.geturl())              # после редиректов тоже
-            kind = response.headers.get("Content-Type", "")
-            data = response.read(limit + 1)
+        # Повторы при временных сбоях (429/5xx/таймаут) с нарастающей паузой.
+        # Это честные повторы, а не обход защиты: 403/401 и запреты robots не обходятся.
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                    self._check_host(response.geturl())      # после редиректов тоже
+                    kind = response.headers.get("Content-Type", "")
+                    data = response.read(limit + 1)
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                    raise
+                try:
+                    pause = min(60.0, float(exc.headers.get("Retry-After", "")))
+                except ValueError:
+                    pause = 2.0 * (attempt + 1)
+                time.sleep(pause * self.retry_scale)
+            except (urllib.error.URLError, TimeoutError, socket.timeout):
+                if attempt == 2:
+                    raise
+                time.sleep(2.0 * (attempt + 1) * self.retry_scale)
         if len(data) > limit:
             raise ValueError("слишком большой ответ")
         return data, kind
@@ -230,6 +262,76 @@ def same_scope(url: str, start: str, stay_in_path: bool) -> bool:
     return a.path.startswith(prefix or "/")
 
 
+def image_metrics(img) -> dict:
+    """Техническая оценка кадра: размер, резкость, «плоская графика». Вкус тут не оценивается."""
+    width, height = img.size
+    gray = img.convert("L")
+    gray.thumbnail((256, 256))
+    edges = ImageStat.Stat(gray.filter(ImageFilter.FIND_EDGES)).stddev[0]
+    tiny = img.convert("RGB").resize((48, 48))
+    colors = len(tiny.getcolors(maxcolors=48 * 48) or [])
+    megapixels = width * height / 1e6
+    quality = 6.0 * min(megapixels, 8.0) / 8.0 + 4.0 * min(edges, 30.0) / 30.0
+    return {"sharp": round(edges, 2), "colors": colors, "quality": round(quality, 2),
+            "ratio": round(max(width, height) / max(1, min(width, height)), 2)}
+
+
+def junk_reason(metrics: dict) -> str | None:
+    if metrics["ratio"] > 3.2:
+        return "banner-shape"                    # очень вытянутый баннер/шапка
+    if metrics["colors"] < 40:
+        return "flat-graphic"                    # логотип, иконка, схема (мало цветов)
+    if metrics["sharp"] < 2.0:
+        return "blank-or-blurry"                 # пустая или сильно размытая картинка
+    return None
+
+
+def variants(url: str) -> list[str]:
+    """Запасные адреса главной страницы: с/без www и http/https (только если основной не открылся)."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.netloc
+    alt_hosts = [host[4:] if host.startswith("www.") else "www." + host]
+    out = []
+    for scheme in (parts.scheme, "http" if parts.scheme == "https" else "https"):
+        for h in [host] + alt_hosts:
+            candidate = urllib.parse.urlunsplit((scheme, h, parts.path, parts.query, ""))
+            if candidate != url and candidate not in out:
+                out.append(candidate)
+    return out
+
+
+def discover_sitemap(fetcher, start: str, limit: int, log=print) -> list[str]:
+    """Адреса страниц из sitemap.xml (обычного, который сайт сам публикует для роботов)."""
+    parts = urllib.parse.urlsplit(start)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    pending = [origin + "/sitemap.xml"]
+    try:
+        raw = fetcher._get(origin + "/robots.txt", 500_000, check_robots=False)[0]
+        for line in raw.decode("utf-8", "replace").splitlines():
+            if line.lower().startswith("sitemap:"):
+                pending.insert(0, line.split(":", 1)[1].strip())
+    except (urllib.error.URLError, OSError, ValueError):
+        pass
+    pages, seen = [], set()
+    while pending and len(pages) < limit and len(seen) < 20:
+        sitemap = pending.pop(0)
+        if sitemap in seen or not fetcher.allowed(sitemap):
+            continue
+        seen.add(sitemap)
+        try:
+            text = fetcher._get(sitemap, 5_000_000, check_robots=False)[0].decode("utf-8", "replace")
+        except (urllib.error.URLError, OSError, ValueError):
+            continue
+        for loc in re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", text):
+            loc = loc.replace("&amp;", "&")
+            if loc.lower().endswith(".xml") or "sitemap" in loc.lower() and loc.endswith(".xml.gz"):
+                pending.append(loc)
+            elif len(pages) < limit:
+                pages.append(loc)
+    log(f"  sitemap: найдено страниц {len(pages)}")
+    return pages
+
+
 class Manifest:
     def __init__(self, folder: Path):
         self.path = folder / MANIFEST
@@ -263,7 +365,8 @@ class Manifest:
 # ───────────────────────────── основной сбор ─────────────────────────────
 def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages=60,
             min_side=500, min_bytes=30_000, delay=1.0, stay_in_path=True,
-            allow_local=False, log=print, fetcher: Fetcher | None = None) -> dict:
+            allow_local=False, log=print, fetcher: Fetcher | None = None,
+            smart=False, deep=False, best=False) -> dict:
     """Скачать до max_photos картинок. Возвращает счётчики."""
     fetcher = fetcher or Fetcher(delay, allow_local)
     start = clean_url(start_url, start_url)
@@ -273,13 +376,22 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest = Manifest(out_dir)
     stats = {"pages": 0, "saved": 0, "small": 0, "duplicates": 0, "broken": 0,
-             "robots": 0, "errors": 0}
+             "robots": 0, "errors": 0, "junk": 0, "chrome": 0, "below_top": 0}
     queue = deque([(start, 0)])
     seen_pages = {start}
+    if deep:                                   # страницы из sitemap.xml — «до головы» по сайту
+        for loc in discover_sitemap(fetcher, start, max_pages, log):
+            link = clean_url(start, loc)
+            if link and link not in seen_pages and same_scope(link, start, stay_in_path):
+                seen_pages.add(link)
+                queue.append((link, 1))
     tried_images = set(manifest.urls)
+    page_hits: dict[str, int] = {}            # на скольких страницах встретилась картинка
+    junk_urls: set[str] = set()
+    target = max_photos * 3 if best else max_photos     # с запасом: потом оставим лучшие
     domain = safe_name(urllib.parse.urlsplit(start).netloc)
     try:
-        while queue and stats["saved"] < max_photos and stats["pages"] < max_pages:
+        while queue and stats["saved"] < target and stats["pages"] < max_pages:
             page_url, level = queue.popleft()
             if not fetcher.allowed(page_url):
                 stats["robots"] += 1
@@ -288,9 +400,20 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             try:
                 html = fetcher.page(page_url)
             except (urllib.error.URLError, OSError, ValueError) as exc:
-                stats["errors"] += 1
-                log(f"  страница не открылась ({exc}): {page_url}")
-                continue
+                html = None
+                if page_url == start and stats["pages"] == 0:
+                    # Главная не открылась: пробуем соседние адреса (www/без www, http/https).
+                    for alt in variants(start):
+                        try:
+                            html = fetcher.page(alt)
+                            log(f"  основной адрес не открылся, работает: {alt}")
+                            break
+                        except (urllib.error.URLError, OSError, ValueError):
+                            continue
+                if html is None:
+                    stats["errors"] += 1
+                    log(f"  страница не открылась ({exc}): {page_url}")
+                    continue
             if html is None:
                 continue
             stats["pages"] += 1
@@ -300,14 +423,23 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             except Exception:
                 pass
             base = clean_url(page_url, parser.base) if parser.base else page_url
-            log(f"Страница {stats['pages']}: {page_url}  (скачано {stats['saved']}/{max_photos})")
+            log(f"Страница {stats['pages']}: {page_url}  (скачано {stats['saved']}/{target})")
+            for raw_url in {clean_url(base or page_url, r) for _p, r in parser.images}:
+                if raw_url:
+                    page_hits[raw_url] = page_hits.get(raw_url, 0) + 1
+            if smart:
+                junk_urls |= {clean_url(base or page_url, j) for j in parser.junk} - {None}
             # приоритет: полный размер → srcset → data-* → src
             candidates = sorted(parser.images, key=lambda row: -row[0])
             for _priority, raw in candidates:
-                if stats["saved"] >= max_photos:
+                if stats["saved"] >= target:
                     break
                 image_url = clean_url(base or page_url, raw)
                 if not image_url or image_url in tried_images:
+                    continue
+                if smart and image_url in junk_urls:
+                    tried_images.add(image_url)
+                    stats["junk"] += 1
                     continue
                 tried_images.add(image_url)
                 ext = os.path.splitext(urllib.parse.urlsplit(image_url).path)[1].lower()
@@ -317,7 +449,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                     stats["robots"] += 1
                     continue
                 result = save_image(fetcher, image_url, page_url, out_dir, manifest,
-                                    domain, min_side, min_bytes, stats)
+                                    domain, min_side, min_bytes, stats, smart)
                 if result:
                     log(f"    ✓ {result}")
             if level < depth:
@@ -332,11 +464,72 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                     queue.append((link, level + 1))
     except KeyboardInterrupt:
         log("\nОстановлено вручную — то, что скачано, сохранено.")
+    if smart:
+        _move_site_chrome(out_dir, manifest, page_hits, stats, log)
+    if best:
+        _keep_best(out_dir, manifest, max_photos, stats, log)
     stats["folder"] = str(out_dir)
     return stats
 
 
-def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_bytes, stats):
+def _move_aside(out_dir: Path, rows, folder_name: str, why: str):
+    """Уводим СВОИ скачанные файлы в служебную подпапку «_…» (NEIRO её не считает галереей)."""
+    target = out_dir / folder_name
+    target.mkdir(exist_ok=True)
+    log_path = out_dir / "harvest_filtered.jsonl"
+    for row in rows:
+        source = out_dir / row["file"]
+        if not source.is_file():
+            continue
+        destination = target / source.name
+        if destination.exists():
+            continue
+        shutil.move(str(source), str(destination))
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"file": row["file"], "url": row.get("url"), "why": why,
+                                     "moved_to": f"{folder_name}/{row['file']}"},
+                                    ensure_ascii=False) + "\n")
+
+
+def _manifest_rows(out_dir: Path):
+    rows = []
+    path = out_dir / MANIFEST
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                pass
+    return rows
+
+
+def _move_site_chrome(out_dir, manifest, page_hits, stats, log):
+    """Картинка, которая повторяется на многих страницах, — часть оформления сайта, не контент."""
+    pages = max(1, stats["pages"])
+    if pages < 4:
+        return
+    limit = max(3, int(pages * 0.3))
+    rows = [r for r in _manifest_rows(out_dir) if page_hits.get(r.get("url"), 0) >= limit]
+    if rows:
+        _move_aside(out_dir, rows, "_site_chrome", "repeats-on-many-pages")
+        stats["chrome"] = len(rows)
+        log(f"  оформление сайта (повторяется на {limit}+ страницах) убрано: {len(rows)}")
+
+
+def _keep_best(out_dir, manifest, keep, stats, log):
+    """Оставляем `keep` кадров с лучшей технической оценкой; остальные — в _below_top."""
+    present = [r for r in _manifest_rows(out_dir) if (out_dir / r["file"]).is_file()]
+    if len(present) <= keep:
+        return
+    present.sort(key=lambda r: -(r.get("quality") or 0))
+    worse = present[keep:]
+    _move_aside(out_dir, worse, "_below_top", "below-top-quality")
+    stats["below_top"] = len(worse)
+    log(f"  оставлено лучших по техкачеству: {keep}, остальные ({len(worse)}) в _below_top")
+
+
+def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_bytes, stats,
+               smart=False):
     try:
         data, kind = fetcher.image(url, page_url)
     except (urllib.error.URLError, OSError, ValueError):
@@ -351,6 +544,7 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
         return None
     width = height = None
     value = None
+    metrics = {}
     ext = ".jpg"
     if Image is not None:
         try:
@@ -361,6 +555,8 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
                 width, height = img.size
                 fmt = (img.format or "").upper()
                 value = dhash(img)
+                if smart:
+                    metrics = image_metrics(img)
             ext = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}.get(fmt)
             if ext is None:
                 stats["broken"] += 1
@@ -370,6 +566,9 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
             return None
         if min(width, height) < min_side:
             stats["small"] += 1
+            return None
+        if smart and junk_reason(metrics):
+            stats["junk"] += 1
             return None
         if manifest.near_duplicate(value):
             stats["duplicates"] += 1
@@ -387,7 +586,8 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
     os.replace(part, target)                       # файл появляется только целым
     manifest.add({"file": name, "url": url, "page": page_url, "sha256": digest,
                   "dhash": value, "w": width, "h": height, "bytes": len(data),
-                  "ts": time.time()})
+                  "ts": time.time(), **({"quality": metrics.get("quality"),
+                                          "sharp": metrics.get("sharp")} if metrics else {})})
     stats["saved"] += 1
     return f"{name} ({width}x{height})" if width else name
 
@@ -420,33 +620,61 @@ def interactive(args):
             continue
         if choice != "1":
             continue
-        url = input("Ссылка на сайт или категорию: ").strip()
-        if not url:
+        raw = input("Ссылка (или несколько через пробел): ").strip()
+        if not raw:
             continue
-        if not re.match(r"^https?://", url):
-            url = "https://" + url
+        urls = [u if re.match(r"^https?://", u) else "https://" + u for u in raw.split()]
+        url = urls[0]
         number = ask("Сколько фото скачать", 100, int)
         depth = ask("Глубина обхода (0 — только эта страница, 1 — + ссылки, 2 — ещё глубже)", 1, int)
         pages = ask("Максимум страниц", 60, int)
         side = ask("Минимальная сторона фото, px", 500, int)
         delay = ask("Пауза между запросами, сек (не меньше 0.5)", 1.0, float)
-        stay = input("Ходить только по этой категории (Enter) или по всему сайту (s)? ").strip().lower() != "s"
+        mode = input("Только эта категория (Enter), весь сайт (s) или «до головы» с sitemap (d)? "
+                     ).strip().lower()
+        stay, deep = mode not in ("s", "d"), mode == "d"
+        if deep:
+            depth, pages = max(depth, 4), max(pages, 500)
+        best = input("Оставить только лучшие по техкачеству? (y/Enter=нет) ").strip().lower() == "y"
         root = Path(args.root).expanduser()
-        folder = root / "Harvest" / safe_name(urllib.parse.urlsplit(url).netloc)
+        folder = root / "Harvest" / (safe_name(urllib.parse.urlsplit(url).netloc)
+                                     if len(urls) == 1 else "Collection")
         print(f"\nПапка: {folder}\nСтарт…  (остановить: Ctrl+C)\n")
-        stats = run_one(url, folder, number, depth, pages, side, delay, stay, args.allow_local)
-        print_summary(stats)
+        for one in urls:
+            print(f"=== {one} ===")
+            print_summary(run_one(one, folder, number, depth, pages, side, delay, stay,
+                                  args.allow_local, deep=deep, best=best))
 
 
-def run_one(url, folder, number, depth, pages, side, delay, stay, allow_local):
+def run_one(url, folder, number, depth, pages, side, delay, stay, allow_local,
+            smart=True, deep=False, best=False):
     try:
-        return harvest(url, folder, max_photos=number, depth=max(0, min(depth, 4)),
-                       max_pages=max(1, min(pages, 500)), min_side=max(0, side),
-                       delay=max(0.5, delay), stay_in_path=stay, allow_local=allow_local)
+        return harvest(url, folder, max_photos=number, depth=max(0, min(depth, 6)),
+                       max_pages=max(1, min(pages, 2000)), min_side=max(0, side),
+                       delay=max(0.5, delay), stay_in_path=stay, allow_local=allow_local,
+                       smart=smart, deep=deep, best=best)
     except ValueError as exc:
         print(f"Ошибка: {exc}")
-        return {"saved": 0, "folder": str(folder), "pages": 0, "small": 0,
-                "duplicates": 0, "broken": 0, "robots": 0, "errors": 1}
+        return {"saved": 0, "folder": str(folder), "pages": 0, "small": 0, "duplicates": 0,
+                "broken": 0, "robots": 0, "errors": 1, "junk": 0, "chrome": 0, "below_top": 0}
+
+
+def read_links(args) -> list[str]:
+    """Ссылки из командной строки и из файла (по одной в строке, # — комментарий)."""
+    raw = list(args.url or [])
+    if args.list:
+        for line in Path(args.list).expanduser().read_text(encoding="utf-8").splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line:
+                raw.append(line)
+    links, seen = [], set()
+    for item in raw:
+        for piece in item.split():
+            link = piece if re.match(r"^https?://", piece) else "https://" + piece
+            if link not in seen:
+                seen.add(link)
+                links.append(link)
+    return links
 
 
 def print_summary(stats):
@@ -454,6 +682,9 @@ def print_summary(stats):
     print(f"  Скачано: {stats['saved']}   Страниц: {stats['pages']}")
     print(f"  Пропущено: мелких {stats['small']}, дубликатов {stats['duplicates']}, "
           f"битых {stats['broken']}, запрещено robots.txt {stats['robots']}, ошибок {stats['errors']}")
+    print(f"  Отсеяно: логотипы/иконки/баннеры {stats.get('junk', 0)}, "
+          f"оформление сайта {stats.get('chrome', 0)}, ниже топа {stats.get('below_top', 0)} "
+          "(отсеянное лежит в подпапках «_…», ничего не удалено)")
     print(f"  Папка: {stats['folder']}")
     print("  Дальше: панель NEIRO → «🔄 Найти новые фото и папки» → выберите эту папку "
           "→ «⭐ Лучшие фото».\n")
@@ -461,28 +692,52 @@ def print_summary(stats):
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Сборщик фото с сайта для NEIRO")
-    parser.add_argument("url", nargs="?", help="ссылка на сайт или категорию")
-    parser.add_argument("--max", type=int, default=100, help="сколько фото скачать")
-    parser.add_argument("--depth", type=int, default=1, help="глубина обхода ссылок (0–4)")
-    parser.add_argument("--pages", type=int, default=60, help="максимум страниц")
+    parser.add_argument("url", nargs="*", help="одна или несколько ссылок (сайт или категория)")
+    parser.add_argument("--list", help="файл со списком ссылок (по одной в строке)")
+    parser.add_argument("--max", type=int, default=100, help="сколько фото оставить (на каждую ссылку)")
+    parser.add_argument("--depth", type=int, default=1, help="глубина обхода ссылок (0–6)")
+    parser.add_argument("--pages", type=int, default=60, help="максимум страниц (до 2000)")
     parser.add_argument("--min-side", type=int, default=500, help="минимальная сторона, px")
     parser.add_argument("--delay", type=float, default=1.0, help="пауза между запросами, сек")
     parser.add_argument("--whole-site", action="store_true",
                         help="ходить по всему сайту, а не только по этой категории")
+    parser.add_argument("--deep", action="store_true",
+                        help="обойти сайт «до головы»: sitemap.xml + глубина 4 + до 500 страниц + весь сайт")
+    parser.add_argument("--best", action="store_true",
+                        help="скачать с запасом ×3 и оставить лучшие по техкачеству (размер, резкость)")
+    parser.add_argument("--no-filter", action="store_true",
+                        help="не отсеивать логотипы/иконки/баннеры/оформление сайта")
     parser.add_argument("--root", default=os.environ.get("NEIRO_PHOTO_ROOT", DEFAULT_ROOT),
-                        help="корень галереи; результат: <root>/Harvest/<сайт>")
-    parser.add_argument("--out", help="своя папка вывода (вместо Harvest/<сайт>)")
+                        help="корень галереи; результат: <root>/Harvest/<сайт> или Harvest/Collection")
+    parser.add_argument("--out", help="своя папка вывода (одна на все ссылки)")
     parser.add_argument("--allow-local", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if not args.url:
+    links = read_links(args)
+    if not links:
         return interactive(args)
-    url = args.url if re.match(r"^https?://", args.url) else "https://" + args.url
-    folder = Path(args.out).expanduser() if args.out else \
-        Path(args.root).expanduser() / "Harvest" / safe_name(urllib.parse.urlsplit(url).netloc)
-    stats = run_one(url, folder, args.max, args.depth, args.pages, args.min_side,
-                    args.delay, not args.whole_site, args.allow_local)
-    print_summary(stats)
-    return 0 if stats["saved"] or not stats["errors"] else 1
+    depth, pages, whole = args.depth, args.pages, args.whole_site
+    if args.deep:
+        depth, pages, whole = max(depth, 4), max(pages, 500), True
+    if args.out:
+        folder = Path(args.out).expanduser()
+    elif len(links) > 1:
+        folder = Path(args.root).expanduser() / "Harvest" / "Collection"   # одна папка на все сайты
+    else:
+        folder = Path(args.root).expanduser() / "Harvest" / safe_name(urllib.parse.urlsplit(links[0]).netloc)
+    print(f"Папка для всех фото: {folder}")
+    total = {"saved": 0, "errors": 0}
+    last = {}
+    for number, url in enumerate(links, 1):
+        print(f"\n=== [{number}/{len(links)}] {url} ===")
+        stats = run_one(url, folder, args.max, depth, pages, args.min_side, args.delay,
+                        not whole, args.allow_local, smart=not args.no_filter,
+                        deep=args.deep, best=args.best)
+        print_summary(stats)
+        total["saved"] += stats["saved"]
+        total["errors"] += stats["errors"]
+    if len(links) > 1:
+        print(f"ИТОГО скачано: {total['saved']} фото в {folder}")
+    return 0 if total["saved"] or not total["errors"] else 1
 
 
 if __name__ == "__main__":
