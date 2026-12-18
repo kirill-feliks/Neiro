@@ -395,7 +395,7 @@ class VisionProfileTests(unittest.TestCase):
         self.assertEqual(profile["positive"], 24)
         self.assertEqual(profile["negative"], 0)
         self.assertTrue(profile["enabled"])
-        self.assertEqual(profile["profile_version"], 2)
+        self.assertEqual(profile["profile_version"], 3)
         positive = array("f", [1.0, 0.0] + [0.0] * 510).tobytes()
         orthogonal = array("f", [0.0, 1.0] + [0.0] * 510).tobytes()
         self.assertGreater(APP.vision_affinity(positive, profile),

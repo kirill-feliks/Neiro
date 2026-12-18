@@ -953,6 +953,64 @@ class ImportBatchTests(unittest.TestCase):
                                 for p in self.top.iterdir()})
 
 
+try:
+    import numpy as _np
+except ImportError:                      # на машине без numpy эти проверки пропускаются
+    _np = None
+
+
+@unittest.skipIf(_np is None, "нужен numpy")
+class VisionSeriesCheckTests(unittest.TestCase):
+    """Проверка визуальной модели по целым сериям: серии не делятся между обучением и проверкой."""
+
+    def unit(self, rng, v):
+        return v / _np.linalg.norm(v)
+
+    def balanced_series(self):
+        rng = _np.random.default_rng(2)
+        rows, h = [], 0
+        for _ in range(60):
+            center = self.unit(rng, rng.normal(size=512))
+            for y in [1] * 5 + [0] * 5:             # в каждой серии поровну: серия сама ничего не говорит
+                h += 1
+                rows.append((self.unit(rng, center + 0.05 * rng.normal(size=512)).astype(_np.float32),
+                             y, 1.0, h * 7919))
+        return rows
+
+    def test_split_series_look_worse_than_chance_but_grouped_check_is_honest(self):
+        rows = self.balanced_series()
+        grouped = APP._vision_cv(rows)
+        folds = APP.make_folds(rows, 5)
+        plain = []
+        for f in range(5):
+            test = [r for r, g in zip(rows, folds) if g == f]
+            train = [r for r, g in zip(rows, folds) if g != f]
+            w, b = APP._fit_vision_linear(train, seed=23 + f)
+            plain.append(APP._vision_metrics(test, w, b)["pairwise"])
+        self.assertLess(sum(plain) / 5, 0.45)               # обычная проверка «анти-учится»
+        self.assertTrue(0.40 <= grouped["pairwise"] <= 0.60, grouped["pairwise"])   # честно: нет сигнала
+        self.assertTrue(grouped["grouped"])
+
+    def test_real_signal_is_found_across_series(self):
+        rng = _np.random.default_rng(3)
+        sig = self.unit(rng, rng.normal(size=512))
+        rows, h = [], 0
+        for _ in range(60):
+            center = self.unit(rng, rng.normal(size=512))
+            for y in [1] * 5 + [0] * 5:
+                h += 1
+                v = center + 0.05 * rng.normal(size=512) + (0.06 if y else -0.06) * sig
+                rows.append((self.unit(rng, v).astype(_np.float32), y, 1.0, h * 7919))
+        self.assertGreater(APP._vision_cv(rows)["pairwise"], 0.75)
+
+    def test_groups_keep_whole_series_together(self):
+        rows = self.balanced_series()
+        groups = APP._vision_groups([r[0] for r in rows])
+        series = _np.repeat(_np.arange(60), 10)
+        split = sum(len(set(groups[series == c])) > 1 for c in range(60))
+        self.assertLessEqual(split, 5)
+
+
 class AutoTrainSchedulerTests(unittest.TestCase):
     """Автодообучение: по числу новых оценок, по одному, с догоном очереди."""
 

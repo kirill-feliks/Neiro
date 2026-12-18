@@ -1039,9 +1039,11 @@ def vision_status(app):
     else:
         m = ranker.get("metrics") or {}
         pair = m.get("pairwise")
+        plain = m.get("pairwise_plain")
         out["verdict"] = ("Зрение работает" if ranker.get("enabled") else
                           "Зрение пока не лучше случайного") + \
-                         (f": ранжирование {pair:.0%}" if pair is not None else "")
+                         (f": ранжирование {pair:.0%} (проверка по целым сериям фото)" if pair is not None else "") + \
+                         (f"; обычная проверка {plain:.0%}" if plain is not None else "")
         out["next"] = ("" if ranker.get("enabled") else
                        "Модель не прошла проверку (нужно ≥56%) и поэтому не влияет на результат.")
     return out
@@ -1155,6 +1157,58 @@ def _vision_metrics(rows, weights, bias):
             "positive_test": len(pos), "negative_test": len(neg)}
 
 
+def _vision_groups(vectors, seed=5):
+    """Серии похожих кадров (одна съёмка, одна модель/сцена) по близости эмбеддингов.
+
+    Дубли по dHash ловят только почти одинаковые файлы, а кадры одной серии отличаются.
+    Если часть серии попала в обучение, а часть в проверку, модель «помнит» серию и
+    ошибается в сторону, противоположную вашему выбору внутри серии: проверка даёт
+    меньше 50%. Группируем сферическим k-means, проверка идёт по целым сериям.
+    """
+    import numpy as np
+    x = np.asarray(vectors, dtype=np.float32)
+    n = len(x)
+    k = max(2, min(n, max(6, n // 50)))
+    rng = np.random.default_rng(seed)
+    centers = x[rng.choice(n, k, replace=False)].copy()
+    for _ in range(8):
+        assign = np.argmax(x @ centers.T, axis=1)
+        for j in range(k):
+            members = assign == j
+            if members.any():
+                center = x[members].mean(axis=0)
+                norm = float(np.linalg.norm(center))
+                if norm > 1e-9:
+                    centers[j] = center / norm
+    return np.argmax(x @ centers.T, axis=1)
+
+
+def _vision_cv(samples):
+    """Проверка визуальной модели по целым сериям: честная оценка для НОВЫХ фото."""
+    import numpy as np
+    groups = _vision_groups([row[0] for row in samples])
+    folds = [zlib.crc32(str(int(g)).encode()) % 5 for g in groups]
+    parts = []
+    for fold in sorted(set(folds)):
+        test = [row for row, f in zip(samples, folds) if f == fold]
+        train = [row for row, f in zip(samples, folds) if f != fold]
+        if (sum(r[1] == 1 for r in test) >= 2 and sum(r[1] == 0 for r in test) >= 2
+                and sum(r[1] == 1 for r in train) >= 10 and sum(r[1] == 0 for r in train) >= 10):
+            w, b = _fit_vision_linear(train, seed=23 + fold)
+            metrics = _vision_metrics(test, w, b)
+            if metrics:
+                parts.append(metrics)
+    if not parts:
+        return None
+    total = sum(m["n_test"] for m in parts)
+    out = {key: sum(m[key] * m["n_test"] for m in parts) / total
+           for key in ("accuracy", "balanced_accuracy", "pairwise")}
+    out.update(n_test=total, folds=len(parts), grouped=True,
+               positive_test=sum(m["positive_test"] for m in parts),
+               negative_test=sum(m["negative_test"] for m in parts))
+    return out
+
+
 def vision_profile(store, model_id):
     """Train/cache a personal visual classifier from manual and folder labels."""
     try:
@@ -1169,7 +1223,7 @@ def vision_profile(store, model_id):
     stamp = max((max(float(row[3] or 0), float(row[4] or 0))
                  for row in rows), default=0.0)
     cached = store.get("vision_ranker")
-    if (cached and cached.get("profile_version") == 2
+    if (cached and cached.get("profile_version") == 3
             and cached.get("model_id") == model_id
             and cached.get("stamp") == stamp and cached.get("n") == len(rows)):
         return cached
@@ -1202,7 +1256,7 @@ def vision_profile(store, model_id):
             store.put("vision_ranker", None)
             return None
         prototype /= norm
-        result = {"profile_version": 2, "enabled": True,
+        result = {"profile_version": 3, "enabled": True,
                   "model_id": model_id, "stamp": stamp, "n": len(rows),
                   "positive": positives, "negative": negatives,
                   "mode": "positive_prototype",
@@ -1215,32 +1269,35 @@ def vision_profile(store, model_id):
     if positives < 12 or negatives < 12:
         store.put("vision_ranker", None)
         return None
-    folds = make_folds(samples, 5)
-    holdout = None
-    for fold in sorted(set(folds)):
-        test = [row for row, assigned in zip(samples, folds) if assigned == fold]
-        train_rows = [row for row, assigned in zip(samples, folds) if assigned != fold]
-        tp = sum(row[1] == 1 for row in test)
-        tn = sum(row[1] == 0 for row in test)
-        rp = sum(row[1] == 1 for row in train_rows)
-        rn = sum(row[1] == 0 for row in train_rows)
-        if tp >= 2 and tn >= 2 and rp >= 10 and rn >= 10:
-            holdout = train_rows, test
+    # Честная проверка: целые серии похожих кадров уходят в проверку вместе.
+    metrics = _vision_cv(samples)
+    # Обычная проверка по дублям (серии делятся между обучением и проверкой): для сравнения
+    # и как запасной вариант, когда оценок слишком мало для проверки по сериям.
+    plain_folds = make_folds(samples, 5)
+    plain = None
+    for fold in sorted(set(plain_folds)):
+        test = [row for row, f in zip(samples, plain_folds) if f == fold]
+        train = [row for row, f in zip(samples, plain_folds) if f != fold]
+        if (sum(r[1] == 1 for r in test) >= 2 and sum(r[1] == 0 for r in test) >= 2
+                and sum(r[1] == 1 for r in train) >= 10 and sum(r[1] == 0 for r in train) >= 10):
+            pw, pb = _fit_vision_linear(train, seed=23)
+            plain = _vision_metrics(test, pw, pb)
             break
-    if holdout is None:
-        store.put("vision_ranker", None)
-        return None
-    train_rows, test_rows = holdout
-    test_weights, test_bias = _fit_vision_linear(train_rows, seed=23)
-    metrics = _vision_metrics(test_rows, test_weights, test_bias)
     if metrics is None:
+        metrics = plain
+        if metrics is not None:
+            metrics = dict(metrics, grouped=False)       # мало данных: проверка по сериям невозможна
+    elif plain is not None:
+        metrics["pairwise_plain"] = plain["pairwise"]
+    if metrics is None:
+        store.put("vision_ranker", None)
         return None
     weights, bias = _fit_vision_linear(samples, seed=29)
     # Do not let a near-random visual ranker damage the trusted classic ranker.
     # Enable only after grouped holdout beats a conservative minimum.
     enabled = (metrics["balanced_accuracy"] >= 0.54
                and metrics["pairwise"] >= 0.56)
-    result = {"profile_version": 2, "enabled": enabled,
+    result = {"profile_version": 3, "enabled": enabled,
               "model_id": model_id, "stamp": stamp, "n": len(rows),
               "positive": positives, "negative": negatives,
               "weights": weights.astype(float).tolist(), "bias": bias,
