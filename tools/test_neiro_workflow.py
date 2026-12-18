@@ -474,11 +474,15 @@ class PanelLogicTests(unittest.TestCase):
         self.assertEqual(reply["folder_counts"]["_CURATED_BEST"], 1)
         # служебные фото не попадают в счётчик родителя
         self.assertEqual(dict(panel.folder_rows)["Travel"], 14)
-        # а выбор такой папки как «где искать» понятно отклоняется, фокус не ломается
+        # такую папку теперь можно выбрать: это просмотр прямо с диска, оценки сохраняются
         panel.folder({"mode": "v_all", "name": "Travel/Море"})
-        rejected = panel.folder({"mode": "v_all", "name": "Liked"})
-        self.assertIn("обучения", rejected["msg"])
-        self.assertEqual(self.app.focus, "Travel/Море")
+        chosen = panel.folder({"mode": "teach", "name": "Liked"})
+        self.assertEqual(self.app.focus, "Liked")
+        self.assertEqual(chosen["mode"], "v_all")          # «Оценивать» для неё заменяется просмотром
+        on_disk = len([p for p in (self.root / "Liked").rglob("*") if p.suffix.lower() in APP.EXTENSIONS])
+        self.assertEqual(chosen["source"]["count"], on_disk)   # считается прямо с диска
+        self.assertIsNotNone(chosen["item"])
+        self.assertTrue(Path(panel.items[chosen["item"]["id"]]["path"]).is_file())
 
     def test_best_mode_never_repeats_rated_or_skipped_photos_even_after_restart(self):
         seen, rated_now = [], []
@@ -755,6 +759,150 @@ class TrainingSetTests(unittest.TestCase):
         first = sorted(s[3] for s in APP.load_samples(store, quick=True))
         again = sorted(s[3] for s in APP.load_samples(store, quick=True))
         self.assertEqual(first, again)
+
+
+class ServiceFolderViewTests(unittest.TestCase):
+    """Служебные/«Liked»/«_…» папки можно открыть, листать и оценивать фото из них."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        for index in range(5):
+            make_photo(self.root / "_CURATED_BEST" / "Sub" / f"p{index}.jpg", index / 5, 700 + index)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+        args = SimpleNamespace(db=str(self.app.db_path), threshold=7.0, workers=2,
+                               liked_from=None, port=0)
+        self.panel = APP.Panel(self.app, args)
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+
+    def test_service_folder_can_be_opened_browsed_and_rated(self):
+        reply = self.panel.folder({"mode": "teach", "name": "_CURATED_BEST"})
+        self.assertEqual(reply["source"]["count"], 5)
+        self.assertEqual(reply["mode"], "v_all")
+        first = self.panel.items[reply["item"]["id"]]["path"]
+        nxt = self.panel.nav({"mode": "v_all", "dir": 1})
+        self.assertNotEqual(self.panel.items[nxt["item"]["id"]]["path"], first)
+        with silence():
+            rated = self.panel.rate({"mode": "v_all", "id": nxt["item"]["id"], "score": "9"})
+        count = self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        self.assertGreaterEqual(count, 1)
+
+    def test_service_photos_never_leak_into_the_main_gallery(self):
+        self.panel.folder({"mode": "v_all", "name": "_CURATED_BEST"})
+        self.panel.folder({"mode": "v_all", "name": ""})
+        paths = [r[0] for r in self.app.store.db.execute("SELECT path FROM photos")]
+        self.assertFalse(any("_CURATED_BEST" in p for p in paths))
+        self.assertFalse(any("_CURATED_BEST" in i["path"] for i in APP.all_photo_items(self.app)))
+
+    def test_originals_in_service_folder_are_not_modified(self):
+        files = sorted((self.root / "_CURATED_BEST").rglob("*.jpg"))
+        before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+        self.panel.folder({"mode": "v_all", "name": "_CURATED_BEST"})
+        for _ in range(3):
+            self.panel.nav({"mode": "v_all", "dir": 1})
+        after = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+        self.assertEqual(before, after)
+
+
+class ReportTests(unittest.TestCase):
+    """«📊 Открыть графики»: свежий отчёт с графиками и лучшими находками."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+        self.model = train_on_gallery(self.app)
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+
+    def build(self):
+        with silence():
+            APP.score_all(self.app, self.model)            # кэш прогнозов, как после «scores»
+            APP.report(self.app, open_it=False, web=True)
+        return (self.app.home / "report.html").read_text(encoding="utf-8")
+
+    def test_report_has_all_sections_and_real_best_photos(self):
+        page = self.build()
+        for title in ("Оценок по дням", "История качества ранжирования", "Лучшие находки",
+                      "Ваши оценки", "Прогноз по неоценённым"):
+            self.assertIn(title, page)
+        self.assertGreaterEqual(page.count("<figure>"), 1)
+        self.assertIn("data:image/jpeg;base64,", page)
+        self.assertNotIn("NaN", page)
+        self.assertNotIn("inf%", page)
+
+    def test_best_finds_exclude_rated_photos_and_are_sorted(self):
+        items = list(APP.score_all(self.app, self.model, "t", cached_only=False))
+        with silence():
+            cards = APP.best_cards(self.app, items, 24)
+        shown = [float(c.split("<b>")[1].split("</b>")[0]) for c in cards]
+        self.assertEqual(shown, sorted(shown, reverse=True))
+        self.assertTrue(cards)
+
+    def test_web_report_ignores_photos_without_a_cached_forecast(self):
+        with silence():
+            APP.report(self.app, open_it=False, web=True)  # кэша прогнозов нет
+        page = (self.app.home / "report.html").read_text(encoding="utf-8")
+        self.assertEqual(page.count("<figure>"), 0)
+        self.assertIn("Пока нечего показать", page)
+
+
+class CoachTests(unittest.TestCase):
+    """Пошаговый «Тренер»: подсказка зависит от состояния и считает цикл."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+        self.args = SimpleNamespace(db=str(self.app.db_path), threshold=7.0, workers=2,
+                                    liked_from=None, port=0)
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+
+    def test_steps_follow_the_state(self):
+        panel = APP.Panel(self.app, self.args)
+        self.assertEqual(panel.coach({"total": 3, "pos": 1, "neg": 2})["step"], 1)
+        train_on_gallery(self.app)
+        panel = APP.Panel(self.app, self.args)
+        info = {"total": 40, "pos": 12, "neg": 12}
+        panel.model = None
+        self.assertEqual(panel.coach(info)["step"], 2)
+        panel.model = APP.load_model(self.app.store)
+        self.assertEqual(panel.coach(info)["step"], 3)
+        panel.app.store.put("coach", {"ts": panel._last_full_ts(), "teach": APP.COACH_TEACH, "best": 0})
+        self.assertEqual(panel.coach(info)["step"], 4)
+        panel.app.store.put("coach", {"ts": panel._last_full_ts(), "teach": APP.COACH_TEACH,
+                                      "best": APP.COACH_BEST})
+        self.assertEqual(panel.coach(info)["step"], 5)
+
+    def test_counters_reset_after_a_full_training(self):
+        panel = APP.Panel(self.app, self.args)
+        panel.coach_bump("teach")
+        panel.coach_bump("best")
+        panel.coach_bump("v_all")                       # просмотр цикл не двигает
+        self.assertEqual(panel.coach_counts()["teach"], 1)
+        self.assertEqual(panel.coach_counts()["best"], 1)
+        self.app.store.put("train_history", [{"ts": 12345, "n": 10, "acc": .8, "pairs": .7, "quick": False}])
+        self.assertEqual(panel.coach_counts()["teach"], 0)
+
+    def test_reply_contains_the_coach(self):
+        panel = APP.Panel(self.app, self.args)
+        with silence():
+            reply = panel.reply("teach")
+        self.assertIn("title", reply["coach"])
 
 
 class NoRepeatTests(unittest.TestCase):

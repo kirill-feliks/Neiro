@@ -74,6 +74,7 @@ MIN_RATINGS = 12               # минимум оценок для первой
 MAX_TRAIN = 6000               # потолок полного обучения (самые свежие оценки)
 MAX_TRAIN_QUICK = 2500         # быстрое обучение: равномерная выборка из ВСЕХ оценок
 KNN_MEMORY = 500               # сколько оценок помнит «сосед»
+COACH_TEACH, COACH_BEST = 100, 30   # шаги цикла «Тренера»: оценки в 🎓 и проверки в ⭐
 RETRAIN_EVERY = 40             # Android: реже запускаем тяжёлое обучение
 RELAX_STEP, RELAX_FLOOR = 0.25, 5.5
 BEST_DIR_NAME = "NEIRO_Best"     # сюда КОПИРУЮТСЯ лучшие фото; оригиналы не трогаются
@@ -2079,7 +2080,7 @@ small,.kpi span{color:#93a0bb}svg{width:100%;height:auto;display:block}
 text{fill:#93a0bb;font:11px system-ui,sans-serif}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
 figure{margin:0}img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:10px}
-figcaption{text-align:center;font-size:13px}
+figcaption{text-align:center;font-size:13px}figcaption small{font-size:10px;word-break:break-all}
 """
 
 
@@ -2211,6 +2212,33 @@ def thumb(path):
     return "data:image/jpeg;base64," + base64.b64encode(jpeg(path, 320)).decode()
 
 
+def best_cards(app, items, limit=24):
+    """Плитки лучших находок: по рейтингу, без брака, без дублей и уже оценённых."""
+    taken = rated_hashes(app.store)
+    cards = []
+    for item in sorted(items, key=lambda i: -i["score"]):
+        if len(cards) >= limit:
+            break
+        if is_dup(item["dhash"], taken) or not Path(item["path"]).is_file():
+            continue
+        try:
+            quality, _flags = technical_quality(unpack(item["blob"]), item["w"], item["h"])
+            if quality < MIN_BEST_QUALITY:
+                continue
+            where = Path(item["path"])
+            try:
+                where = where.relative_to(app.source)
+            except ValueError:
+                pass
+            cards.append(f'<figure><img src="{thumb(item["path"])}">'
+                         f'<figcaption><b>{item["score"]:.1f}</b> · кач. {quality:.0f}<br>'
+                         f'<small>{html.escape(str(where.parent))}</small></figcaption></figure>')
+            taken.append(item["dhash"])
+        except (OSError, ValueError, SyntaxError):
+            continue
+    return cards
+
+
 def report(app, open_it=True, web=False):
     model = load_model(app.store)
     if not model:
@@ -2226,22 +2254,21 @@ def report(app, open_it=True, web=False):
     for item in items:
         forecast[min(9, int(item["score"]))] += 1
 
-    cards, taken = [], rated_hashes(app.store)
-    for item in sorted(items, key=lambda i: -i["score"]):
-        if len(cards) >= 12:
-            break
-        if is_dup(item["dhash"], taken):
-            continue
-        try:
-            cards.append(f'<figure><img src="{thumb(item["path"])}">'
-                         f'<figcaption>{item["score"]:.1f}</figcaption></figure>')
-            taken.append(item["dhash"])
-        except (OSError, ValueError, SyntaxError):
-            continue
+    known = load_scores(app.store) if web else None
+    pool = [i for i in items if known is None or i["path"] in known]   # без прогноза — не берём
+    cards = best_cards(app, pool, 24)
+    total = db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+    plus = db.execute("SELECT COUNT(*) FROM ratings WHERE score>=?", (STRONG_PLUS,)).fetchone()[0]
+    minus = db.execute("SELECT COUNT(*) FROM ratings WHERE score<=?", (STRONG_MINUS,)).fetchone()[0]
+    history = [p for p in (app.store.get("train_history", []) or []) if not p.get("quick")]
+    days = db.execute(
+        "SELECT strftime('%d.%m', ts, 'unixepoch', 'localtime') d, COUNT(*) FROM ratings "
+        "WHERE ts>? GROUP BY d ORDER BY MIN(ts)", (time.time() - 14 * 86400,)).fetchall()
 
-    kpis = [(f'{m["pairs"]:.0%}', "ранжирование на отложенных фото"),
-            (f'{m["acc"]:.0%}', "угадывает класс"),
-            (m["n"], "оценок в обучении"), (len(items), "ещё не оценено")]
+    kpis = [(f'{m["pairs"]:.0%}', "ранжирование (последнее обучение)"),
+            (f'{m["acc"]:.0%}', "угадывает да/нет"),
+            (total, f"оценок всего · 👍 {plus} · 👎 {minus}"),
+            (len(items), "ещё не оценено")]
     parts = ["ridge", "нейросеть", "соседи"]
     sections = [
         ("Нейросеть: что влияет на решение", svg_network(data) +
@@ -2250,12 +2277,21 @@ def report(app, open_it=True, web=False):
         ("Кто принимает решение, %",
          svg_bars([round(x * 100) for x in data["blend"]], parts,
                   ["#5b8cff", "#b18cff", "#35d49a"])),
-        ("История качества ранжирования", svg_line(app.store.get("pairwise_history", []))),
+        ("История качества ранжирования (только полные обучения)",
+         svg_line([round(p["pairs"] * 100) for p in history])),
+        ("Оценок по дням", svg_bars([n for _d, n in days], [d for d, _n in days],
+                                    ["#5b8cff"] * max(1, len(days)))
+         if days else "<small>Пока нет оценок за последние 14 дней.</small>"),
         ("Ваши оценки", svg_bars(counts, range(11), ["#ff6b81"] * 4 +
                                  ["#ffc857"] * 4 + ["#35d49a"] * 3)),
         ("Прогноз по неоценённым фото",
          svg_bars(forecast, range(10), ["#5b8cff"] * 10)),
-        ("Лучшие находки", f'<div class="grid">{"".join(cards)}</div>'),
+        ("Лучшие находки (по рейтингу модели, без повторов ваших оценок)",
+         (f'<div class="grid">{"".join(cards)}</div>'
+          "<small>Число — условный прогноз вкуса, важен порядок, а не значение. "
+          "Модель ошибается: оценивайте находки в панели, и она станет точнее.</small>")
+         if cards else "<small>Пока нечего показать: дождитесь прогнозов "
+                       "(«🚀 Автопилот») или оцените больше фото.</small>"),
     ]
     page = ('<!doctype html><html lang="ru"><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -2627,7 +2663,57 @@ def _ratings_where(app, mode):
     return sql, params
 
 
+def focus_is_special(app):
+    """Выбрана папка меток/служебная («Liked», «_CURATED_BEST»…): её фото не в индексе галереи."""
+    return bool(app.focus) and is_special_folder(app.focus)
+
+
+def fs_listing(app, folder, ttl=30.0):
+    """Файлы папки прямо с диска (для папок, которые намеренно не индексируются)."""
+    cache = app.__dict__.setdefault("_fs_cache", {})
+    hit = cache.get(folder)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    rows, stack = [], [app.source / folder]
+    while stack and len(rows) < 100_000:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.name.startswith("."):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                    elif os.path.splitext(entry.name)[1].lower() in EXTENSIONS:
+                        st = entry.stat()
+                        rows.append((entry.path, st.st_size, int(st.st_mtime)))
+        except OSError:
+            continue
+    rows.sort()
+    cache[folder] = (time.time(), rows)
+    return rows
+
+
+def fs_rows(app, folder, pos, limit=12):
+    """Страница фото служебной папки: признаки считаются на лету (по 12 штук)."""
+    db, items = app.store.db, []
+    for path, size, mtime in fs_listing(app, folder)[pos:pos + limit]:
+        _item, result, error = safe_extract((path, size, mtime))
+        if not result:
+            continue                       # не открылось: пропускаем, показ не встаёт
+        feats, hsh, w, h = result
+        blob = pack(feats)
+        row = db.execute("SELECT score FROM ratings WHERE dhash=? AND feats=? "
+                         "ORDER BY ts DESC LIMIT 1", (hsh, blob)).fetchone()
+        items.append({"path": path, "key": file_key(size, mtime, path), "blob": blob,
+                      "dhash": int(hsh, 16) if hsh else 0, "w": w, "h": h,
+                      "score": 5.0, "doubt": 0.0, "rated": row[0] if row else None})
+    return items
+
+
 def browse_total(app, mode):
+    if mode == "v_all" and focus_is_special(app):
+        return len(fs_listing(app, app.focus))
     db = app.store.db
     sql, params = (_photos_where(app) if mode == "v_all" else _ratings_where(app, mode))
     return db.execute("SELECT COUNT(*) " + sql, params).fetchone()[0]
@@ -2637,6 +2723,8 @@ def browse_rows(app, mode, pos, limit=60):
     """Страница фото для режимов «Все», «Понравившиеся», «Отклонённые»."""
     db = app.store.db
     items = []
+    if mode == "v_all" and focus_is_special(app):
+        return fs_rows(app, app.focus, pos, min(limit, 12))
     if mode == "v_all":
         sql, params = _photos_where(app)
         for path, size, mtime, blob, hsh, w, h in db.execute(
@@ -2706,6 +2794,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="row"><button data-s="skip">Пропустить</button>
 <button id="undo">↩ Отменить</button></div>
 <div class="card" id="progress">
+<div id="coach" style="margin-bottom:8px"></div>
 <div id="procs" style="font-size:13px;color:#ffc857;margin-bottom:6px">Процессов нет</div>
 <div id="kpi" style="display:flex;gap:8px;flex-wrap:wrap;font-size:13px"></div>
 <svg id="ch_acc" viewBox="0 0 300 90" width="100%" style="margin-top:8px"></svg>
@@ -2861,6 +2950,11 @@ function show(d){
   const sv=Object.entries(d.source.service||{});
   if(sv.length)x+='\\nℹ служебные папки не показываются: '+sv.map(([k,v])=>k+' ('+v+')').join(', ');
   $('source_label').textContent=x;$('source_label').style.whiteSpace='pre-line'}
+ if(d.mode)mode=d.mode;
+ if(d.coach){const c=d.coach,p=Math.round(100*Math.min(c.done,c.of)/Math.max(c.of,1));
+  $('coach').innerHTML='<b>'+c.title+'</b><div style="font-size:13px;color:#aebbd4;margin:3px 0">'+c.text+
+   '</div><div style="background:#1b2336;border-radius:6px;height:8px"><div style="width:'+p+'%;height:8px;border-radius:6px;background:#14c38e"></div></div>'+
+   '<small>'+c.done+' / '+c.of+'</small>'}
  if(d.best_scope)$('best_scope').value=d.best_scope;
  if(typeof d.best_auto==='boolean'){$('best_auto').checked=d.best_auto}
  if(d.focus!==undefined)d_focus_last=d.focus;
@@ -2877,7 +2971,7 @@ function show(d){
   // не оцениваются как галерея. Раньше они просто пропадали из списка.
   if((d.special_folders||[]).length){const g=document.createElement('optgroup');
    g.label='Служебные — не оцениваются (для обучения)';
-   d.special_folders.forEach(([n,c])=>{const o=new Option(n+' — '+c+' фото',n);o.disabled=true;g.appendChild(o)});
+   d.special_folders.forEach(([n,c])=>{const o=new Option(n+' — '+c+' фото',n);g.appendChild(o)});
    $('focus').appendChild(g)}
   fill($('train_from'),'Выберите папку для обучения',d.folders,$('train_from').value,d.folder_counts,d.liked_folder_name);
   $('liked_path').textContent='Папка лайков: '+(d.liked_folder_path||'')}
@@ -3182,6 +3276,11 @@ class Panel:
                     self.queue = []
             except (TypeError, ValueError):
                 pass
+        if focus_is_special(self.app) and mode in ("teach", "fix", "best", "liked"):
+            # Фото служебных папок не входят в индекс галереи: для них есть просмотр с оценкой.
+            mode = "v_all"
+            msg = msg or ("Это папка меток/служебная: показываю просмотр. Оценки сохраняются, "
+                          "поиск «Оценивать/Лучшие» работает по основной галерее.")
         # новая модель готова: следующая очередь уже по её прогнозам
         if mode != self.mode:
             self.mode, self.queue, self.fresh = mode, [], False
@@ -3273,7 +3372,8 @@ class Panel:
         if self.model and info.get("pairs") is not None and info["pairs"] < 0.70:
             warn = (f"Модель пока слабая (ранжирование {info['pairs']:.0%}, 50% = случайно): "
                     "прогнозы ориентировочные, это не «объективная красота».")
-        return {"stats": stats, "msg": msg, "item": item, "train": info, "warn": warn,
+        return {"mode": mode, "stats": stats, "msg": msg, "item": item, "train": info, "warn": warn,
+                "coach": self.coach(info),
                 "state": self.state_label(), "best_scope": self.best_scope,
                 "best_auto": self.best_auto,
                 "source": {"label": self.app.focus or "Вся галерея",
@@ -3320,6 +3420,58 @@ class Panel:
         if mode in BROWSE_MODES:
             text = f"{self.browse_pos + 1}/{self.browse_total} · " + text
         return f"{text} · {shown}"
+
+    def _last_full_ts(self):
+        full = [p for p in (self.app.store.get("train_history", []) or []) if not p.get("quick")]
+        return full[-1]["ts"] if full else 0
+
+    def coach_bump(self, mode):
+        """Считаем оценки текущего цикла (сбрасываются полным обучением)."""
+        key = {"teach": "teach", "fix": "best", "best": "best"}.get(mode)
+        if not key:
+            return
+        data = self.coach_counts()
+        data[key] += 1
+        self.app.store.put("coach", data)
+
+    def coach_counts(self):
+        data = self.app.store.get("coach") or {}
+        ts = self._last_full_ts()
+        if data.get("ts") != ts:
+            data = {"ts": ts, "teach": 0, "best": 0}
+        return {"ts": data["ts"], "teach": int(data.get("teach", 0)), "best": int(data.get("best", 0))}
+
+    def coach(self, info):
+        """Пошаговый план: что делать дальше. Правила простые и проверяемые."""
+        total, pos, neg = info.get("total", 0), info.get("pos", 0), info.get("neg", 0)
+        counts = self.coach_counts()
+        full = [p for p in (self.app.store.get("train_history", []) or []) if not p.get("quick")]
+        if total < 30 or pos < 5 or neg < 5:
+            return {"step": 1, "title": "Шаг 1 · Первые оценки",
+                    "text": f"Оцените ещё фото в «🎓 Оценивать» (сейчас {total}, нужно хотя бы 30, "
+                            "и лайки, и дизлайки).", "done": min(total, 30), "of": 30}
+        if not self.model:
+            return {"step": 2, "title": "Шаг 2 · Первое обучение",
+                    "text": "Нажмите «🚀 Автопилот»: модель обучится на ваших оценках.", "done": 0, "of": 1}
+        if counts["teach"] < COACH_TEACH:
+            return {"step": 3, "title": "Шаг 3 · Оценивайте (🎓)",
+                    "text": "Оценивайте неоценённые фото: спорные для модели — самые полезные. "
+                            "Лайк/дизлайк и числа ближе к краям.",
+                    "done": counts["teach"], "of": COACH_TEACH}
+        if counts["best"] < COACH_BEST:
+            return {"step": 4, "title": "Шаг 4 · Проверьте лучшие (⭐)",
+                    "text": "Откройте «⭐ Лучшие фото» и поправьте модель: ошибки ставьте 0–3, "
+                            "удачные 8–10.", "done": counts["best"], "of": COACH_BEST}
+        text = ("Цикл готов. Откройте «⚙ Дополнительно» → «🧠 Обучить» (полное, лучше на зарядке), "
+                "затем «🤖 Самообучение» (оно оставит изменения, только если улучшат проверку).")
+        if len(full) >= 2:
+            delta = round((full[-1]["pairs"] - full[-2]["pairs"]) * 100)
+            text += (f" Последнее полное обучение: {delta:+d} п.п." if delta
+                     else " Последнее полное обучение: без изменений.")
+            if full[-1]["pairs"] >= 0.75:
+                text += (" Модель достаточно хороша, чтобы подбирать фото с парсера "
+                         "(python neiro_harvest.py … --best).")
+        return {"step": 5, "title": "Шаг 5 · Обучить и сравнить", "text": text, "done": 1, "of": 1}
 
     def train_info(self):
         """Состояние обучения: оценки, последнее обучение, нужно ли переобучить."""
@@ -3472,9 +3624,7 @@ class Panel:
         if name and not self.valid_folder(name):
             return self.reply(data["mode"], "Такой папки нет.")
         if name and is_special_folder(name):
-            return self.reply(data["mode"],
-                              "Это папка меток или служебная папка, а не галерея для оценки. "
-                              "Её можно выбрать в списке «Выберите папку для обучения».")
+            data = dict(data, mode="v_all")       # у таких папок доступен просмотр и оценка
         self.app.focus = name
         self.app.store.put("focus", name)
         self.reset_browse()
@@ -3555,6 +3705,7 @@ class Panel:
         self.rated += 1
         self.reviewed += 1
         self.dirty = True
+        self.coach_bump(data["mode"])
         if self.rated % RETRAIN_EVERY == 0 and not self.busy():
             self.start("train")               # Android: обновляем модель реже, в фоне
         return self.reply(data["mode"])
@@ -3700,6 +3851,11 @@ def serve(app, args):
                 elif route == "/report":
                     # Отчёт тяжёлый: формируем его отдельно, не блокируя кнопки.
                     target = app.home / "report.html"
+                    try:
+                        with lock:                 # свежий отчёт при каждом открытии, а не старый файл
+                            report(app, open_it=False, web=True)
+                    except Exception as exc:
+                        print(yellow(f"Отчёт: {type(exc).__name__}: {exc}"))
                     if not target.is_file():
                         return self.send(
                             "<meta charset=utf-8><h2>Сначала обучите "
