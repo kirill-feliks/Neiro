@@ -705,6 +705,13 @@ class MissingFilesTests(unittest.TestCase):
         listing = (self.app.db_path.parent / "broken_files.txt").read_text(encoding="utf-8")
         self.assertIn("broken.jpg", listing)
 
+    def test_service_folders_are_listed_for_the_picker_but_not_as_gallery(self):
+        reply = self.panel.reply("v_all")
+        special = {name for name, _count in reply["special_folders"]}
+        self.assertIn("_CURATED_BEST", special)
+        self.assertNotIn("_CURATED_BEST", reply["focus_folders"])
+        self.assertTrue(all(APP.is_special_folder(n) for n in special))
+
     def test_service_folders_are_reported_not_silently_hidden(self):
         source = self.panel.reply("v_all")["source"]
         self.assertEqual(source["service"].get("_CURATED_BEST"), 1)

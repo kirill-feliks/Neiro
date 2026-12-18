@@ -2873,6 +2873,12 @@ function show(d){
  for(const id of ['v_all','v_liked','v_disliked'])$(id).className=mode==id?'on':'';
  if(d.folders){fill($('focus'),'🔎 Искать во всех папках',d.focus_folders||d.folders,
    pendingRequests>1?$('focus').value:d.focus);
+  // Служебные папки (Liked, Disliked, «_…», NEIRO_Best) видны, но не выбираются: их фото
+  // не оцениваются как галерея. Раньше они просто пропадали из списка.
+  if((d.special_folders||[]).length){const g=document.createElement('optgroup');
+   g.label='Служебные — не оцениваются (для обучения)';
+   d.special_folders.forEach(([n,c])=>{const o=new Option(n+' — '+c+' фото',n);o.disabled=true;g.appendChild(o)});
+   $('focus').appendChild(g)}
   fill($('train_from'),'Выберите папку для обучения',d.folders,$('train_from').value,d.folder_counts,d.liked_folder_name);
   $('liked_path').textContent='Папка лайков: '+(d.liked_folder_path||'')}
  if(Number.isFinite(Number(d.min_score))){minScore=Number(d.min_score);$('min_score').value=String(minScore);$('min_score_value').textContent=minScore.toFixed(1)}
@@ -3276,6 +3282,7 @@ class Panel:
                            "service": dict(getattr(self, "service_files", {}) or {})},
                 "reviewed": self.reviewed,
                 "folders": self.folders(), "focus_folders": self.focus_folders(),
+                "special_folders": [(n, c) for n, c in self.folder_rows if is_special_folder(n)],
                 "folder_counts": {name: count for name, count in self.folder_rows},
                 "liked_folder_name": self.app.public_liked.name,
                 "liked_folder_path": str(self.app.public_liked),
