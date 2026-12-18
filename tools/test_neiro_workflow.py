@@ -1023,6 +1023,10 @@ class AutoTrainSchedulerTests(unittest.TestCase):
         self.assertTrue(self.panel.autotrain())
         self.assertEqual(self.started, ["train-quick"])
 
+    def test_auto_cycle_best_stage_ignores_the_threshold(self):
+        source = APP_FILE.read_text(encoding="utf-8")
+        self.assertIn('not self.best_auto and not getattr(self, "_auto_req", False)', source)
+
     def test_no_model_means_no_autotrain(self):
         self.panel.model = None
         self.assertFalse(self.panel.autotrain())

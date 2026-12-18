@@ -3470,7 +3470,8 @@ class Panel:
                     "left": len(fresh),
                     "max": max((i["score"] for i in fresh), default=None),
                     "above": len([i for i in fresh if i["score"] >= self.min_score])}
-                if not self.best_auto:
+                # В авто-цикле порог не нужен: этап «лучшие» всегда берёт топ по рейтингу
+                if not self.best_auto and not getattr(self, "_auto_req", False):
                     ranked = [i for i in ranked if i["score"] >= self.min_score]
             for item in ranked:
                 if item["key"] in skipped_keys:
