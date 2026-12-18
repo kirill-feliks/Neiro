@@ -1108,6 +1108,32 @@ def data_diagnosis(app):
     lines.append(f"Противоречия: одинаковых фото с разными оценками {identical}; почти одинаковых пар {len(pairs)}, "
                  f"из них с противоположными оценками {conflicts} ({share:.0f}%). "
                  "Чем больше противоречий, тем ниже потолок точности.")
+    # что отличает лайки от дизлайков среди простых признаков (AUC 0,5 = нет различия)
+    feats = db.execute("SELECT feats,score FROM ratings WHERE ver=? AND feats IS NOT NULL "
+                       "ORDER BY ts DESC LIMIT 6000", (FEATURE_VERSION,)).fetchall()
+    data = [(unpack(blob), klass(score)) for blob, score in feats if klass(score) is not None]
+    positives = sum(k for _f, k in data)
+    if positives >= 30 and len(data) - positives >= 30:
+        npos, nneg = positives, len(data) - positives
+        seen_names, results = {}, []
+        for index, name in enumerate(NAMES):
+            seen_names[name] = seen_names.get(name, 0) + 1
+            label = name if NAMES.count(name) == 1 else f"{name} №{seen_names[name]}"
+            column = sorted((row[0][index], row[1]) for row in data)
+            rank_sum, i = 0.0, 0
+            while i < len(column):
+                j = i
+                while j + 1 < len(column) and column[j + 1][0] == column[i][0]:
+                    j += 1
+                average = (i + j) / 2 + 1
+                rank_sum += average * sum(k for _v, k in column[i:j + 1])
+                i = j + 1
+            auc = (rank_sum - npos * (npos + 1) / 2) / (npos * nneg)
+            results.append((abs(auc - 0.5), auc, label))
+        results.sort(reverse=True)
+        lines.append("Что отличает ваши лайки (простые признаки, 0,50 = нет различия):")
+        for _gap, auc, label in results[:8]:
+            lines.append(f"  {label}: {'у лайков выше' if auc > 0.5 else 'у лайков ниже'} ({auc:.2f})")
     # визуальные признаки
     try:
         import numpy as np

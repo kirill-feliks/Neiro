@@ -370,6 +370,24 @@ class VisionProfileTests(unittest.TestCase):
         self.assertEqual(self.store.get("diag_report")["text"], report)
         self.assertIn("Визуальных признаков для проверки пока мало", report)
 
+    def test_data_diagnosis_finds_the_feature_that_separates_likes(self):
+        from types import SimpleNamespace
+        import random
+        rnd = random.Random(7)
+        with self.store.db:
+            for i in range(120):
+                like = i % 2 == 0
+                feats = [rnd.random() for _ in APP.NAMES]
+                feats[APP.IDX_SHARP] = 0.7 + 0.3 * rnd.random() if like else 0.3 * rnd.random()
+                self.store.db.execute(
+                    "INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (f"f{i}", f"{rnd.getrandbits(64):016x}", f"/safe-test/f{i}.jpg", 9.0 if like else 1.0,
+                     APP.pack(feats), 1, float(i), None, "manual", APP.FEATURE_VERSION))
+        report = APP.data_diagnosis(SimpleNamespace(store=self.store))
+        self.assertIn("Что отличает ваши лайки", report)
+        first = report.split("Что отличает ваши лайки")[1].splitlines()[1]
+        self.assertIn("резкость: у лайков выше", first)
+
     def test_data_diagnosis_reports_visual_health(self):
         from types import SimpleNamespace
         for i in range(240):
