@@ -5,3 +5,7 @@
 - No sycophantic openers or closing fluff.
 - No emojis or em-dashes.
 - Do not guess APIs, versions, flags, commit SHAs, or package names. Verify by reading code or docs before asserting.
+- - Do only what is asked. No unrequested edits or refactors.
+- Output code changes and a 1-2 line summary only.
+- Never dump full logs; show only the exact error.
+- 
