@@ -792,7 +792,7 @@ class Model:
         if self._emb_w is None and not self._emb_np():
             return None
         vec = EMB_VECS.get(dhash)
-        if vec is None:
+        if vec is None or vec.shape[0] != self._emb_w.shape[0]:      # векторы другой нейросети: ждём «Обучить»
             return None
         np = self._np
         z = np.clip((vec - self._emb_mean) / self._emb_std, -4, 4)
@@ -1057,12 +1057,15 @@ def import_embeddings(store, path):
         model = str(data["model"]) if "model" in data else ""
     if vecs.ndim != 2 or len(hashes) != len(vecs) or not len(hashes):
         raise ValueError("Файл векторов повреждён или пустой.")
-    known = store.db.execute("SELECT vec FROM photo_vectors LIMIT 1").fetchone()
-    if known and len(known[0]) != vecs.shape[1] * 2:
-        raise ValueError("Размер векторов не совпадает с уже загруженными. Используйте ту же модель для всех фото.")
+    known = store.db.execute("SELECT vec, model FROM photo_vectors LIMIT 1").fetchone()
+    replaced = bool(known) and (len(known[0]) != vecs.shape[1] * 2 or (model and known[1] and known[1] != model))
     rows = [(h.lower(), v.tobytes(), model) for h, v in zip(hashes, vecs)
             if len(h) == 16 and all(c in "0123456789abcdefABCDEF" for c in h)]
+    if not rows:
+        raise ValueError("В файле нет ни одного годного отпечатка фото.")
     with store.db:
+        if replaced:          # другая нейросеть: старые векторы с новыми не смешиваются (их можно пересчитать)
+            store.db.execute("DELETE FROM photo_vectors")
         store.db.executemany("INSERT OR REPLACE INTO photo_vectors VALUES(?,?,?)", rows)
     _EMB_COUNT[0] = -1
     return len(rows)
@@ -3664,20 +3667,18 @@ def _run_job_locked(app, args, act, store, count, before, message):
             message += (f" В папке ещё {result['left']} не учтённых фото: нажмите ту же кнопку "
                         "ещё раз, чтобы добавить следующую порцию (по {} штук).".format(IMPORT_BATCH))
     elif act == "emb-import":
-        found = None
-        for candidate in (Path(args.folder) if args.folder else None,
-                          Path.home() / "neiro_embeddings.npz", app.source / "neiro_embeddings.npz",
-                          app.source.parent / "neiro_embeddings.npz"):
-            if candidate and candidate.is_file():
-                found = candidate
-                break
+        found = Path(args.folder) if args.folder and Path(args.folder).is_file() else None
+        if found is None:             # самый свежий neiro_embeddings*.npz в домашней папке или рядом с фото
+            pool = [f for place in (Path.home(), app.source, app.source.parent)
+                    for f in place.glob("neiro_embeddings*.npz") if f.is_file()]
+            found = max(pool, key=lambda f: f.stat().st_mtime) if pool else None
         if not found:
             message = ("Файл neiro_embeddings.npz не найден. Положите его в домашнюю папку Termux "
                        "или в папку с фото и нажмите кнопку снова.")
         else:
             set_status("Читаю векторы фото…")
             added = import_embeddings(store, found)
-            message = (f"Векторы фото загружены: {added}. Теперь нажмите «Обучить» — "
+            message = (f"Векторы фото загружены из {found.name}: {added}. Теперь нажмите «Обучить» — "
                        "модель начнёт использовать их.")
     elif act == "diag":
         set_status("Проверяю данные и визуальные признаки…")

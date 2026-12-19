@@ -2131,10 +2131,10 @@ class PhotoVectorTests(unittest.TestCase):
                 self.assertEqual(APP.import_embeddings(store, file), len(keys))
                 self.assertEqual(APP.import_embeddings(store, file), len(keys))      # повтор безопасен
                 self.assertEqual(store.db.execute("SELECT COUNT(*) FROM photo_vectors").fetchone()[0], len(keys))
-                bad = Path(tmp) / "b.npz"
-                np.savez_compressed(bad, hashes=np.array(["0" * 16]), vecs=np.zeros((1, 7), dtype=np.float16))
+                empty = Path(tmp) / "b.npz"
+                np.savez_compressed(empty, hashes=np.array(["zz"]), vecs=np.zeros((1, 32), dtype=np.float16))
                 with self.assertRaises(ValueError):
-                    APP.import_embeddings(store, bad)
+                    APP.import_embeddings(store, empty)
                 model = APP.train(store, verbose=False, samples=samples)
                 self.assertIn("emb", model.d)
                 APP.EMB_VECS.clear()
@@ -2143,6 +2143,30 @@ class PhotoVectorTests(unittest.TestCase):
                 probe = [0.5] * len(APP.NAMES)
                 h = samples[0][3]
                 self.assertAlmostEqual(model.predict(probe, h)[0], again.predict(probe, h)[0], places=2)
+            finally:
+                store.db.close()
+
+    def test_bigger_network_replaces_old_vectors_and_old_model_ignores_them(self):
+        import numpy as np
+        samples, vecs = self.world(count=400)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = APP.Store(Path(tmp) / "v.db")
+            try:
+                keys = sorted(vecs)
+                small = Path(tmp) / "s.npz"
+                np.savez_compressed(small, hashes=np.array([f"{h:016x}" for h in keys]),
+                                    vecs=np.stack([vecs[h] for h in keys]).astype(np.float16), model=np.array("B"))
+                APP.import_embeddings(store, small)
+                model = APP.train(store, verbose=False, samples=samples)
+                self.assertIn("emb", model.d)
+                big = Path(tmp) / "l.npz"
+                np.savez_compressed(big, hashes=np.array([f"{h:016x}" for h in keys[:100]]),
+                                    vecs=np.ones((100, 48), dtype=np.float16), model=np.array("L"))
+                self.assertEqual(APP.import_embeddings(store, big), 100)
+                self.assertEqual(store.db.execute("SELECT COUNT(*) FROM photo_vectors").fetchone()[0], 100)
+                APP.emb_vectors(store)
+                probe = [0.5] * len(APP.NAMES)
+                self.assertEqual(model.predict(probe, keys[0])[0], model.predict(probe)[0])   # не падает
             finally:
                 store.db.close()
 
