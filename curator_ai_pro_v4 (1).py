@@ -705,7 +705,7 @@ class GBoost:
 
     def _apply(self, B, tree):
         import numpy as np
-        feat, thr, leaf = tree
+        feat, thr, leaf = (np.asarray(part) for part in tree)
         node = np.zeros(len(B), dtype=np.int32)
         for _ in range(self.depth):
             f = feat[node]
@@ -744,7 +744,7 @@ class GBoost:
         return total
 
     def state(self):
-        return {"depth": self.depth, "base": self.base,
+        return {"depth": self.depth, "base": self.base, "ref": {k: v for k, v in (getattr(self, "ref", None) or {}).items() if k != "_np"} or None,
                 "edges": [[round(float(v), 6) for v in e] for e in self.edges],
                 "forest": [[[int(v) for v in f], [int(v) for v in t], [round(float(v), 6) for v in l]]
                            for f, t, l in self.forest]}
@@ -753,6 +753,7 @@ class GBoost:
     def from_state(cls, state):
         model = cls(depth=state["depth"])
         model.base, model.edges = state["base"], state["edges"]
+        model.ref = state.get("ref")
         model.forest = [(f, t, l) for f, t, l in state["forest"]]
         return model
 
@@ -764,6 +765,17 @@ class Model:
         self.d = data
         self.nets = [Net(state=s) for s in data["nets"]]
         self.gb = GBoost.from_state(data["gb"]) if data.get("gb") else None
+        self._np = None
+        if self.gb is not None and self.gb.ref:
+            try:
+                import numpy as np
+                self._np = np
+                self.gb.ref["_np"] = (np.asarray(self.gb.ref["like"], dtype=np.float64),
+                                      np.asarray(self.gb.ref["dislike"], dtype=np.float64))
+                self._mean = np.asarray(self.gb.ref["mean"])
+                self._std = np.asarray(self.gb.ref["std"])
+            except ImportError:
+                self._np = None
 
     def scale(self, feats):
         return [clamp((v - m) / s, -4.0, 4.0)
@@ -779,11 +791,19 @@ class Model:
         knn = knn_predict(weigh(z, d["rel"], d["top"]), d["memory"])
         parts = [ridge, sum(nets) / len(nets) if nets else ridge, knn]
         opinions = [ridge, knn, *nets]
-        if self.gb is not None:
-            trees = clamp(d["gb_cal"][0] * self.gb.logit(feats) + d["gb_cal"][1])
+        if self.gb is not None and (self._np is not None or not self.gb.ref):
+            row = list(feats)
+            if self.gb.ref:                                   # сходство с вашими лайками и дизлайками
+                row += sim_features(self.gb.ref, [feats])[0].tolist()
+            trees = clamp(d["gb_cal"][0] * self.gb.logit(row) + d["gb_cal"][1])
             parts.append(trees)
             opinions.append(trees)
-        score = dot(d["blend"], parts)
+            score = dot(d["blend"], parts)
+        elif self.gb is not None:                             # numpy нет: деревья пропускаем, доли остальных пересчитываем
+            base = sum(d["blend"][:3]) or 1.0
+            score = dot([b / base for b in d["blend"][:3]], parts)
+        else:
+            score = dot(d["blend"], parts)
         avg = sum(opinions) / len(opinions)
         doubt = math.sqrt(sum((o - avg) ** 2 for o in opinions) / len(opinions))
         return clamp(score), doubt
@@ -831,6 +851,8 @@ def load_samples(store, quick=False):
             weight *= clamp(math.sqrt(len(rows) / (2 * side)), 0.7, 2.0)
         if origin == "import":
             weight *= 0.7          # оценка из папки грубее вашей личной
+        elif origin == "grid":
+            weight *= 0.6          # «не отметил в сетке» слабее осознанного дизлайка
         samples.append((unpack(blob), float(score), weight, int(hsh, 16)))
     random.Random(0).shuffle(samples)     # в памяти «соседей» нужны все классы
     return samples
@@ -860,19 +882,79 @@ def top_features(rel, count=32):
 GB_TREES = 400                      # деревьев при полном обучении (быстрое — 100)
 
 
+SIM_REF_CAP = 1000                  # сколько лайков и дизлайков хранить как «память» для признаков сходства
+SIM_COLUMNS = 5
+
+
+def _sim_norm(ref, rows):
+    """Стандартизованные признаки → единичные векторы (numpy)."""
+    import numpy as np
+    z = np.clip((np.asarray(rows, dtype=np.float64) - np.asarray(ref["mean"])) / np.asarray(ref["std"]), -4, 4)
+    norm = np.linalg.norm(z, axis=1, keepdims=True)
+    return z / np.maximum(norm, 1e-9)
+
+
+def _sim_columns(query, likes, dislikes):
+    """5 признаков: ближайший лайк, средний из 5 ближайших лайков, то же для дизлайков и разница."""
+    import numpy as np
+    sl = np.sort(query @ likes.T, axis=1)
+    sd = np.sort(query @ dislikes.T, axis=1)
+    top_l, top_d = sl[:, -5:].mean(1), sd[:, -5:].mean(1)
+    return np.c_[sl[:, -1], top_l, sd[:, -1], top_d, top_l - top_d]
+
+
+def sim_features(ref, rows):
+    """Сходство фото с вашими лайками и дизлайками (память модели). Нужен numpy."""
+    import numpy as np
+    cache = ref.get("_np")
+    if cache is None:
+        cache = ref["_np"] = (np.asarray(ref["like"], dtype=np.float64), np.asarray(ref["dislike"], dtype=np.float64))
+    return _sim_columns(_sim_norm(ref, rows), *cache)
+
+
 def gb_fit(feats, y, wt, indexes, trees):
-    """Обучить деревья на выбранных оценках: «нравится» (≥5,5) против явных «не нравится» (≤3,5)."""
+    """Обучить деревья на выбранных оценках: «нравится» (≥5,5) против явных «не нравится» (≤3,5).
+
+    Кроме числовых признаков деревья получают сходство с вашими лайками и дизлайками. Для обучающих фото оно
+    считается по другой половине оценок (фото не сравнивается само с собой): так проверка остаётся честной.
+    """
+    import numpy as np
     idx = [i for i in indexes if y[i] >= LIKE_LINE or y[i] <= STRONG_MINUS]
     pos = sum(wt[i] for i in idx if y[i] >= LIKE_LINE)
     neg = sum(wt[i] for i in idx if y[i] < LIKE_LINE)
     if sum(y[i] >= LIKE_LINE for i in idx) < 20 or sum(y[i] < LIKE_LINE for i in idx) < 20:
         return None
     scale = neg / pos                                  # классы уравновешены по весу
+    rows = np.asarray([feats[i] for i in idx], dtype=np.float64)
+    labels = np.asarray([1 if y[i] >= LIKE_LINE else 0 for i in idx])
+    ref = {"mean": rows.mean(0).tolist(), "std": np.maximum(rows.std(0), 1e-6).tolist()}
+    unit = _sim_norm(ref, rows)
+    half = np.arange(len(idx)) % 2 == 0
+    extra = np.zeros((len(idx), SIM_COLUMNS))
+    for mine, other in ((half, ~half), (~half, half)):
+        likes, dislikes = unit[other & (labels == 1)], unit[other & (labels == 0)]
+        if len(likes) < 5 or len(dislikes) < 5:
+            return None
+        extra[mine] = _sim_columns(unit[mine], likes, dislikes)
+    keep_l, keep_d = np.flatnonzero(labels == 1), np.flatnonzero(labels == 0)
+    keep_l = keep_l[:: max(1, -(-len(keep_l) // SIM_REF_CAP))]
+    keep_d = keep_d[:: max(1, -(-len(keep_d) // SIM_REF_CAP))]
+    ref["like"] = np.round(unit[keep_l], 3).tolist()
+    ref["dislike"] = np.round(unit[keep_d], 3).tolist()
     # полное обучение: деревья глубже и мельче шаг (на ваших данных +0,9 пункта); быстрое — компактнее
     params = dict(depth=5, rate=0.04, leaf=30) if trees >= 300 else dict(depth=4, rate=0.1, leaf=40)
-    return GBoost(trees=trees, **params).fit(
-        [feats[i] for i in idx], [1.0 if y[i] >= LIKE_LINE else 0.0 for i in idx],
+    model = GBoost(trees=trees, **params).fit(
+        np.c_[rows, extra], labels.astype(float),
         [wt[i] * (scale if y[i] >= LIKE_LINE else 1.0) for i in idx])
+    model.ref = ref
+    return model
+
+
+def gb_logits(model, rows):
+    """Пакетный прогноз деревьев с признаками сходства."""
+    import numpy as np
+    rows = np.asarray(rows, dtype=np.float64)
+    return model.logits(np.c_[rows, sim_features(model.ref, rows)])
 
 
 def gb_cross_check(feats, y, wt, folds, used, trees):
@@ -884,7 +966,7 @@ def gb_cross_check(feats, y, wt, folds, used, trees):
         model = gb_fit(feats, y, wt, train_idx, trees)
         if model is None:
             return None, None
-        for i, value in zip(test_idx, model.logits([feats[i] for i in test_idx])):
+        for i, value in zip(test_idx, gb_logits(model, [feats[i] for i in test_idx])):
             logits[i] = float(value)
     # логит → шкала 0..10 прямой подгонкой (два числа), чтобы смешивать с остальными участниками
     total = sum(wt)
@@ -3598,12 +3680,19 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 .card{padding:10px 12px;background:#141a29;border:1px solid #2b3652;border-radius:12px;margin:8px 0}
 .kpi{background:#1b2336;border-radius:8px;padding:4px 8px}.kpi b{color:#fff}
 #job{color:#ffc857;margin:6px 2px}#info,#msg{color:#93a0bb;margin:6px 2px;min-height:20px}a{color:#5b8cff}
+#grid{display:none;position:fixed;inset:0;background:#0b0f19;z-index:50;overflow:auto;padding:10px}
+#grid .g{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+#grid .g div{position:relative;border:3px solid transparent;border-radius:10px;overflow:hidden;background:#141a29}
+#grid .g div.on{border-color:#35d49a}#grid .g img{width:100%;height:30vh;object-fit:cover;border-radius:0;display:block}
+#grid .g div.on::after{content:"❤";position:absolute;right:6px;top:4px;font-size:22px}
+#grid .bar{position:sticky;bottom:0;background:#0b0f19;padding:8px 0;display:grid;grid-template-columns:1fr 1fr;gap:8px}
 </style><main>
 <div class="row one"><b>ИСТОЧНИК</b>
 <div id="source_label" style="color:#93a0bb">загрузка…</div></div>
 <div class="row one"><select id="focus"></select></div>
 <div class="row one"><button id="auto_mode" class="yes">🔁 Авто-цикл: вы оцениваете, остальное сама</button></div>
 <div class="row one"><button id="autotrain_btn">🤖 Автообучение…</button></div>
+<div class="row one"><button id="grid_btn">🔲 Быстрая сетка: тап по тем, что нравятся</button></div>
 <div class="row"><button id="teach">🎓 Оценивать</button>
 <button id="best_mode">⭐ Лучшие фото</button></div>
 <div class="row one threshold">
@@ -3611,8 +3700,15 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <input id="min_score" type="range" min="0" max="10" step="0.5" value="8">
 <label style="display:block;margin-top:6px"><input type="checkbox" id="best_auto" checked>
  Авто: показывать лучшие из оставшихся (порог не нужен)</label>
+<label style="display:block;margin-top:6px">Жёсткий отбор в «Лучших»:
+<select id="best_top" style="width:auto;padding:6px"><option value="0">выкл (весь рейтинг)</option>
+<option value="1">только топ 1%</option><option value="2">только топ 2%</option>
+<option value="5">только топ 5%</option><option value="10">только топ 10%</option></select></label>
 <small>Модель редко ставит высокие числа, поэтому «Авто» надёжнее. Порог работает, только если «Авто» выключено.</small>
 </div>
+<div id="grid"><div id="grid_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="grid_cells"></div>
+<div class="bar"><button id="grid_undo">↩ Отменить пачку</button><button id="grid_close">✖ Закрыть</button>
+<button id="grid_ok" class="yes" style="grid-column:1/3">✔ Готово: не отмеченные = 👎 · следующая пачка</button></div></div>
 <div id="job"></div><div id="msg"></div>
 <img id="pic" alt="Фото появится здесь" style="display:none"><div id="info">Загрузка фотографии…</div>
 <div id="liked_path" style="color:#93a0bb;font-size:12px;margin:6px 2px"></div>
@@ -3822,6 +3918,7 @@ function show(d){
    '<small>'+c.done+' / '+c.of+'</small>'}
  if(d.best_scope)$('best_scope').value=d.best_scope;
  if(typeof d.best_auto==='boolean'){$('best_auto').checked=d.best_auto}
+ if(Number.isFinite(Number(d.best_top)))$('best_top').value=String(d.best_top)
  if(d.focus!==undefined)d_focus_last=d.focus;
  if(d.train){const t=d.train;let x='Оценок: '+t.total+' (👍 '+t.pos+' · 👎 '+t.neg+')';
   if(t.ts)x+='\\nПоследнее обучение: '+t.ts+(t.quick?' (быстрое)':'')+' · на '+t.n+' оценках · угадывает да/нет '+Math.round(t.acc*100)+'% · ранжирование '+Math.round(t.pairs*100)+'%';
@@ -3877,6 +3974,22 @@ function renderTags(list){
   const taste=(t[3]!==null&&t[3]!==undefined)?'  '+(t[5]?'❤':'')+t[3]+'% ('+t[4]+' оц.)':'';
   row.appendChild(cb);row.appendChild(document.createTextNode(' '+(i+1)+'. '+t[0]+(t[2]?' ('+t[2]+')':'')+taste));box.appendChild(row)});
  $('h_tagbox').style.display=list.length?'block':'none';tagCount()}
+let gridShown=[];
+function gridDraw(r){gridShown=r.items.map(x=>x.id);const box=$('grid_cells');box.textContent='';
+ r.items.forEach(x=>{const d=document.createElement('div');d.dataset.id=x.id;
+  const im=document.createElement('img');im.src='/img?t='+T+'&id='+x.id+'&s=360';im.loading='lazy';d.appendChild(im);
+  d.onclick=()=>{d.classList.toggle('on');gridCount()};box.appendChild(d)});
+ $('grid_info').textContent=(r.msg||'Тапните фото, которые вам нравятся. Остальные считаются «не нравится» (вес ниже обычного).')+' Оценок за сессию: '+r.rated;
+ gridCount()}
+function gridCount(){const n=document.querySelectorAll('#grid .g div.on').length;
+ $('grid_ok').textContent='✔ Готово (нравится: '+n+') · следующая пачка'}
+async function gridGo(path,body){$('grid_info').textContent='Секунду…';
+ try{gridDraw(await api(path,body))}catch(e){$('grid_info').textContent='Ошибка связи. Повторите.'}}
+$('grid_btn').onclick=()=>{$('grid').style.display='block';gridGo('/grid',{n:12})};
+$('grid_close').onclick=()=>{$('grid').style.display='none';call('/next',{mode:'teach'})};
+$('grid_ok').onclick=()=>{const liked=[...document.querySelectorAll('#grid .g div.on')].map(d=>+d.dataset.id);
+ gridGo('/gridsave',{shown:gridShown,liked:liked,n:12})};
+$('grid_undo').onclick=()=>gridGo('/gridundo',{n:12});
 $('autotrain_btn').onclick=()=>call('/act',{mode,act:'autotrain-toggle'});
 $('h_find').onclick=()=>call('/act',{mode,act:'tags-find',links:$('h_links').value});
 $('h_tag_all').onclick=()=>{tagChecks().forEach(c=>c.checked=true);tagCount()};
@@ -3890,6 +4003,7 @@ $('h_go_tags').onclick=()=>{const urls=tagChecks().filter(c=>c.checked).map(c=>c
  call('/act',{mode,act:'harvest',links:urls.join(' '),exact:true,count:Number($('h_count').value),per_tag:Number($('h_per').value)})};
 $('h_start').onclick=()=>call('/act',{mode,act:'harvest',links:$('h_links').value,count:Number($('h_count').value),tags:Number($('h_tags').value),per_tag:Number($('h_per').value)});
 $('h_stop').onclick=()=>call('/act',{mode,act:'harvest-stop'});
+$('best_top').onchange=()=>call('/next',{mode:'best',best_top:Number($('best_top').value)});
 $('best_auto').onchange=()=>call('/next',{mode:'best',best_auto:$('best_auto').checked});
 $('best_scope').onchange=()=>call('/next',{mode:'best',best_scope:$('best_scope').value});
 $('liked_search').onclick=()=>{
@@ -3963,6 +4077,7 @@ class Panel:
                        and score_data.get("sv") == SCORE_VERSION else {})
         self.harvest = None
         self.best_scope = app.store.get("best_scope", "folder")
+        self.best_top = int(app.store.get("best_top", 0) or 0)
         self.best_auto = bool(app.store.get("best_auto", True))   # топ без жёсткого порога
         self.browse_pos, self.browse_total, self.reviewed = 0, 0, 0
         self.job_act, self.scores_attempt, self.scores_incomplete = "", None, False
@@ -3970,6 +4085,7 @@ class Panel:
         self.autotrain_on = bool(app.store.get("autotrain_on", True))   # кнопка «Автообучение» в панели
         self.tag_list, self.tags_rev = [], 0
         self._tag_cache = None
+        self.grid_items, self.grid_serial, self.grid_done = {}, 1000000, []
         try:
             self.tag_info()                          # поправки за теги (если они проверены) — до первых прогнозов
         except Exception:
@@ -4343,6 +4459,8 @@ class Panel:
                 # Прогнозы модели сжаты к середине шкалы: «8/10» она почти не ставит,
                 # а лучшие из уже показанных расходуются. Значимо ПОРЯДОК, не число.
                 # Авто-режим показывает лучшие из оставшихся; порог — только если он выключен.
+                if self.best_top:       # жёсткий отбор: только верх рейтинга, по всему списку (до исключения показанных)
+                    ranked = ranked[:max(60, len(ranked) * self.best_top // 100)]
                 fresh = [i for i in ranked if i["path"] not in self.seen_best
                          and i["path"] not in rated_paths and i["key"] not in skipped_keys]
                 self.best_stats = {
@@ -4500,7 +4618,7 @@ class Panel:
                 "coach": self.coach(info),
                 "auto": self.auto_info(mode) if auto else None,
                 "state": self.state_label(), "best_scope": self.best_scope,
-                "best_auto": self.best_auto,
+                "best_auto": self.best_auto, "best_top": self.best_top,
                 "source": {"label": self.app.focus or "Вся галерея",
                            "count": browse_total(self.app, "v_all"),
                            "broken": self.broken_count(),
@@ -4788,6 +4906,21 @@ class Panel:
             self.app.store.put("best_auto", self.best_auto)
             self.queue = []
 
+    BEST_TOP_CHOICES = (0, 1, 2, 5, 10)
+
+    def set_best_top(self, data):
+        """«Жёсткий отбор»: показывать только верхние N% рейтинга (0 = выключено)."""
+        if "best_top" not in data:
+            return
+        try:
+            value = int(data["best_top"])
+        except (TypeError, ValueError):
+            return
+        if value in self.BEST_TOP_CHOICES and value != self.best_top:
+            self.best_top = value
+            self.app.store.put("best_top", value)
+            self.queue = []
+
     def set_best_scope(self, data):
         scope = data.get("best_scope")
         if scope in ("folder", "gallery") and scope != self.best_scope:
@@ -4983,6 +5116,65 @@ class Panel:
         self.autotrain()                      # быстрое дообучение в фоне, когда накопилось достаточно
         return self.reply(data["mode"])
 
+    GRID_LIKE, GRID_DISLIKE = 9.0, 1.0
+
+    def grid(self, data):
+        """Пачка фото для быстрой разметки. Берётся из той же очереди, что и «Оценивать» (спорные первыми)."""
+        try:
+            count = max(6, min(int(data.get("n", 12)), 24))
+        except (TypeError, ValueError):
+            count = 12
+        if self.mode != "teach":
+            self.mode, self.queue, self.browse_pos = "teach", [], 0
+        self.collect()
+        if len(self.queue) < count:
+            self.refill()
+        batch = self.queue[:count]
+        self.grid_items = {}
+        out = []
+        for item in batch:
+            self.grid_serial += 1
+            self.grid_items[self.grid_serial] = item
+            out.append({"id": self.grid_serial, "score": round(float(item.get("score", 0.0)), 1)})
+        msg = "" if out else "Нет новых фото для разметки: просканируйте папку или соберите фото парсером."
+        return {"items": out, "msg": msg, "rated": self.rated, "undo": len(self.grid_done)}
+
+    def grid_save(self, data):
+        """Тап = нравится (9). Остальные фото пачки = не нравится (1) с пониженным весом, без копирования файлов."""
+        shown = {int(i) for i in data.get("shown", []) if str(i).lstrip("-").isdigit()}
+        liked = {int(i) for i in data.get("liked", []) if str(i).lstrip("-").isdigit()}
+        done = []
+        for gid in sorted(shown):
+            item = self.grid_items.get(gid)
+            if item is None or item not in self.queue:
+                continue
+            if gid in liked:
+                record = apply_rating(self.app, item, self.GRID_LIKE, self.session, self.model)
+            else:
+                item["_prior"] = prior_ratings(self.app.store.db, item)
+                add_rating(self.app.store, item, item["path"], self.GRID_DISLIKE, self.session,
+                           item["score"] if self.model else None, "grid")
+                record = (item, None, False)
+            done.append(record)
+            self.queue.remove(item)
+        self.grid_items = {}
+        if done:
+            self.grid_done = done
+            self.rated += len(done)
+            self.dirty = True
+            self.autotrain()
+        return self.grid({"n": data.get("n", 12)})
+
+    def grid_undo(self, data):
+        """Отменить последнюю пачку целиком."""
+        records, self.grid_done = self.grid_done, []
+        for record in reversed(records):
+            undo(self.app, record)
+            self.queue.insert(0, record[0])
+            self.rated -= 1
+        self.grid_items = {}
+        return self.grid({"n": data.get("n", 12)})
+
     @auto_aware
     def undo(self, data):
         if not self.history:
@@ -5126,14 +5318,16 @@ def serve(app, args):
                 elif route == "/img":
                     # Не держим общий lock во время чтения/перекодирования JPEG.
                     with lock:
-                        item = panel.items.get(int(q.get("id", 0)))
+                        wanted = int(q.get("id", 0))
+                        item = panel.items.get(wanted) or panel.grid_items.get(wanted)
                         path = item["path"] if item else None
+                    side = 360 if q.get("s") == "360" else 1000          # миниатюры сетки меньше
                     if not path:
                         return self.send_error(404)
                     try:
                         if not Path(path).is_file():
                             return self.send_error(404, "Photo file not found")   # ASCII: заголовок HTTP не принимает кириллицу
-                        payload = cached_jpeg(app.db_path.parent / "thumbs", path, 1000)
+                        payload = cached_jpeg(app.db_path.parent / "thumbs", path, side)
                         self.send(payload, "image/jpeg")
                     except Exception as exc:
                         print(yellow(f"Превью не удалось: {type(exc).__name__}: {exc}"))
@@ -5176,11 +5370,13 @@ def serve(app, args):
             def next_photo(d):
                 panel.set_best_scope(d)
                 panel.set_best_auto(d)
+                panel.set_best_top(d)
                 return panel.reply(d["mode"], min_score=d.get("min_score"))
             actions = {"/next": next_photo, "/nav": panel.nav,
                        "/rate": panel.rate, "/undo": panel.undo,
                        "/act": panel.act, "/status": panel.status,
-                       "/folder": panel.folder}
+                       "/folder": panel.folder,
+                       "/grid": panel.grid, "/gridsave": panel.grid_save, "/gridundo": panel.grid_undo}
             if not ok or route not in actions:
                 return self.send_error(403)
             try:

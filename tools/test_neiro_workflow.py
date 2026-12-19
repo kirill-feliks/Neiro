@@ -403,6 +403,54 @@ class PanelLogicTests(unittest.TestCase):
         self.app.store.db.close()
         self.tmp.cleanup()
 
+    def test_grid_batch_saves_likes_and_weaker_dislikes_and_can_be_undone(self):
+        batch = self.panel.grid({"n": 6})
+        self.assertGreaterEqual(len(batch["items"]), 6)
+        ids = [x["id"] for x in batch["items"]]
+        before = self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        with silence():
+            nxt = self.panel.grid_save({"shown": ids, "liked": ids[:2], "n": 6})
+        rows = self.app.store.db.execute(
+            "SELECT score, origin FROM ratings ORDER BY ts DESC LIMIT 6").fetchall()
+        self.assertEqual(sorted(r[0] for r in rows), [1.0] * 4 + [9.0] * 2)
+        self.assertEqual({r[1] for r in rows if r[0] == 1.0}, {"grid"})
+        self.assertEqual(self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], before + 6)
+        self.assertTrue(set(x["id"] for x in nxt["items"]).isdisjoint(ids))   # пачка не повторяется
+        with silence():
+            self.panel.grid_undo({"n": 6})
+        self.assertEqual(self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], before)
+
+    def test_grid_dislike_has_lower_training_weight_and_files_are_untouched(self):
+        batch = self.panel.grid({"n": 6})
+        ids = [x["id"] for x in batch["items"]]
+        paths = [self.panel.grid_items[i]["path"] for i in ids]
+        with silence():
+            self.panel.grid_save({"shown": ids, "liked": [], "n": 6})
+        self.assertTrue(all(Path(p).is_file() for p in paths))            # оригиналы на месте
+        self.assertFalse(any(self.app.disliked.rglob("*") if self.app.disliked.exists() else []))
+        grid = self.app.store.db.execute("SELECT COUNT(*) FROM ratings WHERE origin='grid'").fetchone()[0]
+        self.assertEqual(grid, 6)
+
+    def test_strict_selection_keeps_only_top_share_and_is_remembered(self):
+        self.panel.best_auto = True
+        everything = []
+        for _ in range(400):
+            r = self.panel.reply("best")
+            if not r["item"]:
+                break
+            everything.append(self.panel.queue[0]["score"])
+            self.panel.seen_best.add(self.panel.queue[0]["path"])
+            self.panel.queue.pop(0)
+        self.panel.seen_best.clear()
+        self.panel.queue = []
+        self.panel.set_best_top({"best_top": 5})
+        self.assertEqual(self.panel.best_top, 5)
+        self.panel.reply("best")
+        self.assertLessEqual(len(self.panel.queue), max(60, len(everything) * 5 // 100 + 1))
+        self.assertEqual(APP.Panel(self.app, self.args).best_top, 5)
+        self.panel.set_best_top({"best_top": 33})          # недопустимое значение игнорируется
+        self.assertEqual(self.panel.best_top, 5)
+
     def test_threshold_changes_best_results_and_is_persisted(self):
         self.panel.best_auto = False                         # ручной порог
         low = self.panel.reply("best", min_score=0)
@@ -2063,6 +2111,28 @@ class GradientTreesTests(unittest.TestCase):
         restored = APP.Model(json.loads(json.dumps(old.d)))
         probe = [0.9] + [0.5] * (len(APP.NAMES) - 1)
         self.assertAlmostEqual(old.predict(probe)[0], restored.predict(probe)[0], places=6)
+
+    def test_similarity_memory_is_saved_and_used_by_trees(self):
+        rnd = random.Random(5)
+        n = len(APP.NAMES)
+        feats, y, wt = [], [], []
+        for _ in range(300):
+            like = rnd.random() < 0.5
+            feats.append([rnd.gauss(1.0 if like else -1.0, 1.0) if j < 3 else rnd.gauss(0, 1) for j in range(n)])
+            y.append(9.0 if like else 1.0)
+            wt.append(1.0)
+        model = APP.gb_fit(feats, y, wt, list(range(300)), 60)
+        self.assertIsNotNone(model)
+        self.assertEqual(len(model.ref["like"][0]), n)
+        self.assertLessEqual(len(model.ref["like"]), APP.SIM_REF_CAP)
+        restored = APP.GBoost.from_state(json.loads(json.dumps(model.state())))
+        rows = feats[:20]
+        a = APP.gb_logits(model, rows)
+        b = APP.gb_logits(restored, rows)
+        self.assertTrue(all(abs(x - z) < 1e-3 for x, z in zip(a, b)))
+        liked = [v for v, lab in zip(APP.gb_logits(model, feats), y) if lab > 5]
+        disliked = [v for v, lab in zip(APP.gb_logits(model, feats), y) if lab < 5]
+        self.assertGreater(sum(liked) / len(liked), sum(disliked) / len(disliked))
 
     def test_pure_noise_does_not_break_training_or_give_wild_scores(self):
         rnd = random.Random(7)
