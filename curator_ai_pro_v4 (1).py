@@ -215,6 +215,8 @@ CREATE TABLE IF NOT EXISTS vision_embeddings(
 CREATE INDEX IF NOT EXISTS vision_model_idx ON vision_embeddings(model_id);
 CREATE INDEX IF NOT EXISTS photos_dhash ON photos(dhash);
 CREATE INDEX IF NOT EXISTS ratings_dhash ON ratings(dhash);
+CREATE TABLE IF NOT EXISTS photo_vectors(
+    dhash TEXT PRIMARY KEY, vec BLOB, model TEXT);
 CREATE TABLE IF NOT EXISTS photo_tags(
     dhash TEXT, tag TEXT, PRIMARY KEY(dhash, tag));
 CREATE INDEX IF NOT EXISTS photo_tags_tag ON photo_tags(tag);
@@ -766,6 +768,7 @@ class Model:
         self.nets = [Net(state=s) for s in data["nets"]]
         self.gb = GBoost.from_state(data["gb"]) if data.get("gb") else None
         self._np = None
+        self._emb_w = self._emb_mean = self._emb_std = None
         if self.gb is not None and self.gb.ref:
             try:
                 import numpy as np
@@ -781,8 +784,43 @@ class Model:
         return [clamp((v - m) / s, -4.0, 4.0)
                 for v, m, s in zip(feats, self.d["mean"], self.d["std"])]
 
-    def predict(self, feats):
+    def emb_score(self, dhash):
+        """Мнение «нейросети, которая видит содержимое фото» (или None: векторов нет)."""
+        emb = self.d.get("emb")
+        if not emb or dhash is None:
+            return None
+        if self._emb_w is None and not self._emb_np():
+            return None
+        vec = EMB_VECS.get(dhash)
+        if vec is None:
+            return None
+        np = self._np
+        z = np.clip((vec - self._emb_mean) / self._emb_std, -4, 4)
+        return clamp(float(z @ self._emb_w) + emb["bias"])
+
+    def _emb_np(self):
+        try:
+            import numpy as np
+        except ImportError:
+            return False
+        emb = self.d["emb"]
+        self._np = np
+        self._emb_w = np.asarray(emb["w"], dtype=np.float32)
+        self._emb_mean = np.asarray(emb["mean"], dtype=np.float32)
+        self._emb_std = np.asarray(emb["std"], dtype=np.float32)
+        return True
+
+    def predict(self, feats, dhash=None):
         """Возвращает (оценка 0..10, неуверенность)."""
+        score, doubt = self._predict_base(feats)
+        share = (self.d.get("emb") or {}).get("share", 0.0)
+        if share:
+            opinion = self.emb_score(dhash)
+            if opinion is not None:
+                score = clamp((1 - share) * score + share * opinion)
+        return score, doubt
+
+    def _predict_base(self, feats):
         d = self.d
         z = self.scale(feats)
         ridge = d["bias"] + dot(d["ridge"], z)
@@ -821,6 +859,11 @@ class Model:
 
 def load_model(store):
     data = store.get("model")
+    if data and data.get("emb"):
+        try:
+            emb_vectors(store)
+        except Exception:
+            pass
     return Model(data) if data and data.get("ver") == FEATURE_VERSION else None
 
 
@@ -982,6 +1025,120 @@ def gb_cross_check(feats, y, wt, folds, used, trees):
     return cal, [clamp(cal[0] * x + cal[1]) for x in logits]
 
 
+EMB_VECS: dict = {}              # отпечаток фото (int) → вектор из нейросети (numpy float32)
+_EMB_COUNT = [-1]
+
+
+def emb_vectors(store):
+    """Загрузить векторы фото из базы (кэш обновляется, когда их число изменилось). Нужен numpy."""
+    try:
+        import numpy as np
+    except ImportError:
+        EMB_VECS.clear()
+        return EMB_VECS
+    count = store.db.execute("SELECT COUNT(*) FROM photo_vectors").fetchone()[0]
+    if count == _EMB_COUNT[0] and (EMB_VECS or not count):
+        return EMB_VECS
+    EMB_VECS.clear()
+    for hsh, blob in store.db.execute("SELECT dhash, vec FROM photo_vectors"):
+        try:
+            EMB_VECS[int(hsh, 16)] = np.frombuffer(blob, dtype=np.float16).astype(np.float32)
+        except (ValueError, TypeError):
+            continue
+    _EMB_COUNT[0] = count
+    return EMB_VECS
+
+
+def import_embeddings(store, path):
+    """Прочитать файл векторов (npz, его делает tools/embed_photos.py). Только добавляет, ничего не удаляет."""
+    import numpy as np
+    with np.load(path, allow_pickle=False) as data:
+        hashes, vecs = [str(h) for h in data["hashes"]], np.asarray(data["vecs"], dtype=np.float16)
+        model = str(data["model"]) if "model" in data else ""
+    if vecs.ndim != 2 or len(hashes) != len(vecs) or not len(hashes):
+        raise ValueError("Файл векторов повреждён или пустой.")
+    known = store.db.execute("SELECT vec FROM photo_vectors LIMIT 1").fetchone()
+    if known and len(known[0]) != vecs.shape[1] * 2:
+        raise ValueError("Размер векторов не совпадает с уже загруженными. Используйте ту же модель для всех фото.")
+    rows = [(h.lower(), v.tobytes(), model) for h, v in zip(hashes, vecs)
+            if len(h) == 16 and all(c in "0123456789abcdefABCDEF" for c in h)]
+    with store.db:
+        store.db.executemany("INSERT OR REPLACE INTO photo_vectors VALUES(?,?,?)", rows)
+    _EMB_COUNT[0] = -1
+    return len(rows)
+
+
+def _ridge_np(X, y, w, lam):
+    """Взвешенный ridge: (коэффициенты, свободный член). X уже стандартизован."""
+    import numpy as np
+    sw = w.sum()
+    xm = (w[:, None] * X).sum(0) / sw
+    ym = (w * y).sum() / sw
+    Xc = X - xm
+    a = Xc.T @ (w[:, None] * Xc)
+    a[np.diag_indices_from(a)] += lam
+    coef = np.linalg.solve(a, Xc.T @ (w * (y - ym)))
+    return coef, float(ym - xm @ coef)
+
+
+def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False):
+    """Участник «нейросеть видит фото»: ridge на векторах. Возвращает (состояние, доля, прогнозы вслепую) или None."""
+    import numpy as np
+    if not EMB_VECS:
+        return None
+    have = [i for i, smp in enumerate(samples) if smp[3] in EMB_VECS]
+    if len(have) < max(300, len(samples) // 3):
+        return None
+    liked = sum(y[i] >= LIKE_LINE for i in have)
+    if liked < 40 or len(have) - liked < 40:
+        return None
+    X = np.stack([EMB_VECS[samples[i][3]] for i in have]).astype(np.float64)
+    mean, std = X.mean(0), np.maximum(X.std(0), 1e-6)
+    Z = np.clip((X - mean) / std, -4, 4)
+    yy = np.asarray([y[i] for i in have], dtype=np.float64)
+    ww = np.asarray([wt[i] for i in have], dtype=np.float64)
+    fold = np.asarray([folds[i] for i in have])
+    best = None
+    for lam in ((800.0,) if quick else (200.0, 800.0, 3000.0, 10000.0)):
+        pred = np.full(len(have), (ww * yy).sum() / ww.sum())
+        for f in used:
+            tr = fold != f
+            if not tr.any() or tr.all():
+                continue
+            coef, bias = _ridge_np(Z[tr], yy[tr], ww[tr], lam)
+            pred[~tr] = np.clip(Z[~tr] @ coef + bias, 0, 10)
+        err = float((ww * (pred - yy) ** 2).sum())
+        if best is None or err < best[0]:
+            best = (err, lam, pred)
+    _err, lam, oof_have = best
+    # сами по себе векторы должны отличать лайки от дизлайков вслепую, иначе они не нужны
+    order = np.argsort(oof_have, kind="stable")
+    ranks = np.empty(len(order))
+    ranks[order] = np.arange(1, len(order) + 1)
+    positive = yy >= LIKE_LINE
+    auc = (ranks[positive].sum() - positive.sum() * (positive.sum() + 1) / 2) / (positive.sum() * (~positive).sum())
+    if auc < 0.56:
+        return None
+    oof = {i: float(p) for i, p in zip(have, oof_have)}
+    # доля участника: перебор по прогнозам вслепую (там, где вектор есть)
+    chosen = (float("inf"), 0.0)
+    for share in (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8):
+        err = sum(wt[i] * (((1 - share) * final[i] + share * oof[i]) - y[i]) ** 2 for i in have)
+        if err < chosen[0] - 1e-9:
+            chosen = (err, share)
+    share = chosen[1]
+    base_err = sum(wt[i] * (final[i] - y[i]) ** 2 for i in have)
+    if share <= 0 or chosen[0] > 0.98 * base_err:           # выигрыш меньше 2%: не усложняем
+        return None
+    coef, bias = _ridge_np(Z, yy, ww, lam)
+    blind = [clamp((1 - share) * final[i] + share * oof[i]) if i in oof else final[i]
+             for i in range(len(final))]
+    state = {"w": [round(float(v), 6) for v in coef], "bias": round(bias, 6),
+             "mean": [round(float(v), 6) for v in mean], "std": [round(float(v), 6) for v in std],
+             "share": share, "lam": lam, "n": len(have)}
+    return state, share, blind
+
+
 def calibration_table(final, y):
     """Как прогноз превращается в шанс понравиться: [[порог прогноза, доля лайков среди фото не ниже порога], …].
 
@@ -1135,6 +1292,21 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
     if len(best_blend) == 4 and best_blend[3] == 0:
         best_blend, gb_cal = best_blend[:3], None      # деревья не пригодились — не храним
 
+    emb_state = None
+    try:
+        if store is not None:
+            emb_vectors(store)
+        found = emb_fit(samples, y, wt, folds, used, quick, final) if k >= 2 else None
+        if found:
+            emb_state, _share, final = found
+            if verbose:
+                print(f"  векторы фото: доля в прогнозе {emb_state['share']:.0%} "
+                      f"(на {emb_state['n']} фото)", flush=True)
+    except Exception as exc:                      # векторы — бонус: обучение из-за них не падает
+        emb_state = None
+        if verbose:
+            print(yellow(f"  векторы фото пропущены: {str(exc)[:80]}"))
+
     # метрики только по предсказаниям «вслепую»
     mae = sum(abs(p - t) for p, t in zip(final, y)) / len(y)
     avg = sum(y) / len(y)
@@ -1167,12 +1339,14 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
             final = [dot(best_blend, col) for col in zip(*oof[:3])]
     metrics = {"n": len(y), "mae": mae, "base": base, "acc": accuracy,
                "pairs": pairs, "seconds": time.time() - started,
-               "trees": round(best_blend[3], 2) if len(best_blend) == 4 else 0.0}
+               "trees": round(best_blend[3], 2) if len(best_blend) == 4 else 0.0,
+               "emb": emb_state["share"] if emb_state else 0.0}
     data = {"ver": FEATURE_VERSION, "mean": mean, "std": std, "ridge": ridge,
             "bias": bias, "rel": rel, "top": top, "nets": nets,
             "blend": best_blend, "metrics": metrics, "count": len(y),
             "calib": calibration_table(final, y),
             **({"gb": gb_state, "gb_cal": gb_cal} if gb_state else {}),
+            **({"emb": emb_state} if emb_state else {}),
             "stamp": time.time(),
             "memory": [(weigh(z[i], rel, top), y[i], wt[i])
                        for i in range(min(len(y), KNN_MEMORY))]}
@@ -2307,7 +2481,7 @@ def technical_quality(feats, w=0, h=0):
 def apply_model(model, item):
     """Прогноз ЛИЧНОГО вкуса. Техническое качество считается отдельно."""
     feats = unpack(item["blob"])
-    score, item["doubt"] = model.predict(feats)
+    score, item["doubt"] = model.predict(feats, item.get("dhash"))
     if TAG_ADJUST and item.get("dhash") is not None:
         score += TAG_ADJUST.get(item["dhash"], 0.0)       # подсказка от тегов (если они прошли проверку)
     item["score"] = clamp(score)
@@ -3489,6 +3663,22 @@ def _run_job_locked(app, args, act, store, count, before, message):
         if result and result["left"]:
             message += (f" В папке ещё {result['left']} не учтённых фото: нажмите ту же кнопку "
                         "ещё раз, чтобы добавить следующую порцию (по {} штук).".format(IMPORT_BATCH))
+    elif act == "emb-import":
+        found = None
+        for candidate in (Path(args.folder) if args.folder else None,
+                          Path.home() / "neiro_embeddings.npz", app.source / "neiro_embeddings.npz",
+                          app.source.parent / "neiro_embeddings.npz"):
+            if candidate and candidate.is_file():
+                found = candidate
+                break
+        if not found:
+            message = ("Файл neiro_embeddings.npz не найден. Положите его в домашнюю папку Termux "
+                       "или в папку с фото и нажмите кнопку снова.")
+        else:
+            set_status("Читаю векторы фото…")
+            added = import_embeddings(store, found)
+            message = (f"Векторы фото загружены: {added}. Теперь нажмите «Обучить» — "
+                       "модель начнёт использовать их.")
     elif act == "diag":
         set_status("Проверяю данные и визуальные признаки…")
         message = "Проверка данных готова: отчёт под строкой «👁».\n" + data_diagnosis(app)
@@ -3693,6 +3883,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="row one"><button id="auto_mode" class="yes">🔁 Авто-цикл: вы оцениваете, остальное сама</button></div>
 <div class="row one"><button id="autotrain_btn">🤖 Автообучение…</button></div>
 <div class="row one"><button id="grid_btn">🔲 Быстрая сетка: тап по тем, что нравятся</button></div>
+<div class="row one"><button data-act="emb-import">🧠 Подключить векторы фото (файл с компьютера)</button></div>
 <div class="row"><button id="teach">🎓 Оценивать</button>
 <button id="best_mode">⭐ Лучшие фото</button></div>
 <div class="row one threshold">
@@ -4338,7 +4529,7 @@ class Panel:
                 pass
             text = text or "Работаю"
         names = {"scan": "поиск новых фото", "import": "учёба на папках", "train": "обучение", "train-quick": "быстрое дообучение",
-                 "self": "самообучение", "diag": "проверка данных", "vision": "визуальный индекс", "pick": "отбор лучших",
+                 "self": "самообучение", "diag": "проверка данных", "emb-import": "векторы фото", "vision": "визуальный индекс", "pick": "отбор лучших",
                  "save-best": "сохранение лучших", "scores": "прогнозы", "liked-search": "поиск по лайкам"}
         waiting = [names.get(a, a) for a, _extra in self.waiting]
         return {"job": text, "done": self.done, "state": self.state_label(),

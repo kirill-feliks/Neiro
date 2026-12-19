@@ -2002,7 +2002,7 @@ class PhotoTagsPanelTests(unittest.TestCase):
 
     def test_forecast_gets_the_small_tag_shift_only_when_enabled(self):
         class Flat:
-            def predict(self, feats):
+            def predict(self, feats, dhash=None):
                 return 5.0, 0.5
 
         item = {"blob": APP.pack([0.0] * len(APP.NAMES)), "dhash": 0xABC}
@@ -2057,6 +2057,109 @@ class ExportTrainingDataTests(unittest.TestCase):
             self.assertNotIn("secret", text)
             self.assertNotIn("photo.jpg", text)
             self.assertEqual(len(text.splitlines()[0].split(",")), 8 + len(APP.NAMES))
+
+
+class PhotoVectorTests(unittest.TestCase):
+    """Векторы из готовой нейросети: импорт, участие в прогнозе, безопасное отключение."""
+
+    def setUp(self):
+        APP.EMB_VECS.clear()
+        APP._EMB_COUNT[0] = -1
+
+    def tearDown(self):
+        APP.EMB_VECS.clear()
+        APP._EMB_COUNT[0] = -1
+
+    @staticmethod
+    def world(count=500, dim=32, seed=3):
+        import numpy as np
+        rnd = random.Random(seed)
+        taste = np.array([rnd.gauss(0, 1) for _ in range(dim)])
+        samples, vecs = [], {}
+        for _ in range(count):
+            vec = np.array([rnd.gauss(0, 1) for _ in range(dim)], dtype=np.float32)
+            like = float(vec @ taste) + rnd.gauss(0, 1.5) > 0       # вкус виден только в векторе
+            hsh = rnd.getrandbits(64)
+            vecs[hsh] = vec / np.linalg.norm(vec)
+            samples.append(([rnd.random() for _ in APP.NAMES], 9.0 if like else 1.0, 1.0, hsh))
+        return samples, vecs
+
+    def test_vectors_join_the_forecast_when_they_help_and_rank_photos(self):
+        samples, vecs = self.world()
+        APP.EMB_VECS.update(vecs)
+        model = APP.train(None, verbose=False, samples=samples, save=False)
+        self.assertIn("emb", model.d)
+        self.assertGreaterEqual(model.d["emb"]["share"], 0.5)
+        probe = [0.5] * len(APP.NAMES)
+        scored = sorted(((model.predict(probe, h)[0], samples[i][1]) for i, h in
+                         enumerate(s[3] for s in samples)), key=lambda x: -x[0])
+        top = scored[:100]
+        self.assertGreater(sum(t >= 5.5 for _s, t in top) / 100, 0.8)
+
+    def test_photo_without_vector_uses_the_base_forecast(self):
+        samples, vecs = self.world()
+        APP.EMB_VECS.update(vecs)
+        model = APP.train(None, verbose=False, samples=samples, save=False)
+        probe = [0.5] * len(APP.NAMES)
+        self.assertEqual(model.predict(probe, 12345)[0], model.predict(probe)[0])
+
+    def test_no_vectors_means_old_behaviour(self):
+        samples, _vecs = self.world()
+        model = APP.train(None, verbose=False, samples=samples, save=False)
+        self.assertNotIn("emb", model.d)
+
+    def test_useless_vectors_are_not_used(self):
+        import numpy as np
+        samples, _ = self.world()
+        rnd = np.random.default_rng(1)
+        APP.EMB_VECS.update({s[3]: rnd.normal(size=32).astype(np.float32) for s in samples})
+        model = APP.train(None, verbose=False, samples=samples, save=False)
+        share = model.d.get("emb", {}).get("share", 0.0)
+        self.assertLessEqual(share, 0.2)
+
+    def test_import_roundtrip_dimension_guard_and_persistence(self):
+        import numpy as np
+        samples, vecs = self.world(count=400)
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "e.npz"
+            keys = sorted(vecs)
+            np.savez_compressed(file, hashes=np.array([f"{h:016x}" for h in keys]),
+                                vecs=np.stack([vecs[h] for h in keys]).astype(np.float16),
+                                model=np.array("test"))
+            store = APP.Store(Path(tmp) / "v.db")
+            try:
+                self.assertEqual(APP.import_embeddings(store, file), len(keys))
+                self.assertEqual(APP.import_embeddings(store, file), len(keys))      # повтор безопасен
+                self.assertEqual(store.db.execute("SELECT COUNT(*) FROM photo_vectors").fetchone()[0], len(keys))
+                bad = Path(tmp) / "b.npz"
+                np.savez_compressed(bad, hashes=np.array(["0" * 16]), vecs=np.zeros((1, 7), dtype=np.float16))
+                with self.assertRaises(ValueError):
+                    APP.import_embeddings(store, bad)
+                model = APP.train(store, verbose=False, samples=samples)
+                self.assertIn("emb", model.d)
+                APP.EMB_VECS.clear()
+                APP._EMB_COUNT[0] = -1
+                again = APP.load_model(store)
+                probe = [0.5] * len(APP.NAMES)
+                h = samples[0][3]
+                self.assertAlmostEqual(model.predict(probe, h)[0], again.predict(probe, h)[0], places=2)
+            finally:
+                store.db.close()
+
+    def test_panel_has_the_import_button_and_the_script_hash_matches(self):
+        self.assertIn('data-act="emb-import"', APP.PANEL)
+        spec = importlib.util.spec_from_file_location("embed_photos", ROOT / "tools" / "embed_photos.py")
+        script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(script)
+        with tempfile.TemporaryDirectory() as tmp:
+            for seed in (1, 4, 8):
+                path = Path(tmp) / f"p{seed}.jpg"
+                img = Image.new("RGB", (300, 200))
+                rnd = random.Random(seed)
+                img.putdata([(rnd.randint(0, 255),) * 3 for _ in range(300 * 200)])
+                img.save(path)
+                self.assertEqual(script.photo_hash(path)[0], int(APP.extract(str(path))[1], 16))
+
 
 
 class GradientTreesTests(unittest.TestCase):
