@@ -80,6 +80,8 @@ class PageParser(HTMLParser):
         self._base: str | None = None
         self.junk: set[str] = set()                  # url, помеченные как логотип/иконка/реклама
         self.thumb_links: list[str] = []             # ссылки, внутри которых картинка: «клик по фото → страница галереи»
+        self.preview_imgs: set[str] = set()          # картинки-превью внутри таких ссылок (сами по себе не нужны)
+        self._anchor_imgs: list[str] = []
         self.link_items: list[tuple[str, str]] = []  # (href, текст ссылки): названия тегов
         self.keywords: list[str] = []                # <meta name="keywords"> страницы
         self._anchor_text: list[str] = []
@@ -106,6 +108,7 @@ class PageParser(HTMLParser):
             self._base = a["href"]
         elif tag == "a" and a.get("href"):
             self._anchor, self._anchor_has_img = a["href"], False
+            self._anchor_imgs = []
             self._anchor_text = []
             self.links.append(a["href"])
         elif tag in ("img", "source"):
@@ -119,6 +122,8 @@ class PageParser(HTMLParser):
                     self.junk.add(a[name])
             srcset = a.get("srcset") or a.get("data-srcset") or ""
             best = self._best_from_srcset(srcset) if srcset else None
+            if self._anchor is not None:
+                self._anchor_imgs += [a[name] for name in SRC_ATTRS if a.get(name)] + ([best] if best else [])
             if best:
                 self.images.append((3, best))
             for name in SRC_ATTRS:
@@ -145,6 +150,7 @@ class PageParser(HTMLParser):
                 self.images.append((4, self._anchor))      # ссылка на полный размер
             elif self._anchor and self._anchor_has_img:
                 self.thumb_links.append(self._anchor)
+                self.preview_imgs.update(self._anchor_imgs)
             self._anchor = None
 
     @property
@@ -496,6 +502,7 @@ TAG_SEGMENTS = {"tag", "tags", "category", "categories", "cat", "genre", "niche"
                 "model", "models", "pornstar", "actress", "label", "theme", "style", "keyword"}
 DRY_GALLERY_PAGES = 2        # столько страниц/кадров галереи без единого нового фото — и она считается скачанной
 MAX_PAGE_TAGS = 40
+SITE_LANES = 3               # выбранные теги одного сайта обходятся в столько потоков одновременно
 TAG_DRY_GALLERIES = 5        # столько галерей тега подряд без новых фото — тег считается исчерпанным, идём к следующему
 DRY_TAG_DAYS = 14            # исчерпанный тег в следующих запусках пропускается столько дней
 
@@ -714,8 +721,23 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                     page_source_tag = own
             if smart:
                 junk_urls |= {clean_url(base or page_url, j) for j in parser.junk} - {None}
+            if not tags and page_url == start:
+                here_host = urllib.parse.urlsplit(page_url).netloc.lower()
+                clicks = {clean_url(base or page_url, r) for r in parser.thumb_links}
+                clicks = {c for c in clicks if c and urllib.parse.urlsplit(c).netloc.lower() == here_host
+                          and not same_scope(c, start, True)}
+                if len(clicks) >= 6:
+                    # страница-список превью (категория, модель, поиск): открываем каждое превью и берём фото оттуда
+                    tags, exact_tag, depth, per_tag = True, True, max(depth, 4), 0
+                    page_source_tag = slug_tag(start)
+                    log(f"  Это страница с превью ({len(clicks)} шт.): открываю каждое и скачиваю фото изнутри.")
             # приоритет: полный размер → srcset → data-* → src
             candidates = sorted(parser.images, key=lambda row: -row[0])
+            if tags and page_url not in post_urls and page_url not in viewer_urls and parser.thumb_links:
+                candidates = [c for c in candidates if c[0] >= 4]        # список превью: сами превью не качаем
+            elif tags and page_url in post_urls and gallery_root.get(page_url) and parser.thumb_links:
+                # галерея: превью кадров заменяются страницами кадров с крупной версией
+                candidates = [c for c in candidates if c[1] not in parser.preview_imgs or c[0] >= 4]
             attempts = 0
             for _priority, raw in candidates:
                 if stats["saved"] >= target:
@@ -1169,8 +1191,15 @@ def main(argv=None) -> int:
     if args.deep:
         depth, pages, whole = max(depth, 4), max(pages, 500), True
     by_site: dict[str, list[tuple[int, str]]] = {}
+    lanes: dict[str, int] = {}
     for number, url in enumerate(links, 1):
-        by_site.setdefault(urllib.parse.urlsplit(url).netloc.lower(), []).append((number, url))
+        host = urllib.parse.urlsplit(url).netloc.lower()
+        key = host
+        if args.exact_tags and not args.out and not args.sequential:
+            # несколько выбранных тегов одного сайта: до SITE_LANES потоков на сайт, у каждого своя пауза
+            lane = lanes[host] = (lanes.get(host, -1) + 1) % SITE_LANES
+            key = f"{host}#{lane}" if lane else host
+        by_site.setdefault(key, []).append((number, url))
     parallel = len(by_site) > 1 and not args.out and not args.sequential
     if args.out:
         folder = Path(args.out).expanduser()
@@ -1187,7 +1216,9 @@ def main(argv=None) -> int:
     lock = threading.Lock()
 
     def work(site, items):
-        site_folder = (Path(args.root).expanduser() / "Harvest" / safe_name(site)) if parallel else folder
+        site_folder = (Path(args.root).expanduser() / "Harvest" / safe_name(site.split("#")[0])) if parallel else folder
+        if "#" in site:                       # второй/третий поток сайта: своя подпапка (свой журнал, без гонок)
+            site_folder = site_folder / f"part{int(site.split('#')[1]) + 1}"
         mark = f"[{site}] " if parallel else ""
 
         def say(text=""):
@@ -1215,7 +1246,7 @@ def main(argv=None) -> int:
                 total["errors"] += stats["errors"]
 
     if parallel:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(by_site))) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(by_site))) as pool:
             for future in [pool.submit(work, site, items) for site, items in by_site.items()]:
                 future.result()
     else:

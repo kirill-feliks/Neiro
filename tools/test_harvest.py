@@ -652,6 +652,64 @@ class ExhaustedTagTests(unittest.TestCase):
             server.server_close()
 
 
+
+def build_preview_site(previews=8):
+    """Категория с КРУПНЫМИ превью (900 px): их нельзя качать, нужно открыть каждое и взять фото изнутри."""
+    def page(body):
+        return ("text/html", f"<html><body>{body}</body></html>".encode())
+    files = {"/robots.txt": ("text/plain", b"User-agent: *\nAllow: /\n")}
+    files["/models/anna"] = page("".join(f'<a href="/set/s{i}"><img src="/prev/s{i}.jpg"></a>' for i in range(previews)))
+    for i in range(previews):
+        files[f"/prev/s{i}.jpg"] = ("image/jpeg", noise_image(8000 + i, size=(900, 700)))
+        files[f"/set/s{i}"] = page("".join(f'<a href="/set/s{i}/{k}"><img src="/sp/s{i}_{k}.jpg"></a>' for k in range(2)))
+        for k in range(2):
+            files[f"/sp/s{i}_{k}.jpg"] = ("image/jpeg", noise_image(8500 + i * 10 + k, size=(900, 700)))
+            files[f"/set/s{i}/{k}"] = page(f'<img src="/full/s{i}_{k}.jpg">')
+            files[f"/full/s{i}_{k}.jpg"] = ("image/jpeg", noise_image(9000 + i * 10 + k, size=(1400, 1000)))
+    hits = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            hits.append(self.path)
+            item = files.get(self.path.split("?")[0])
+            if not item:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", item[0])
+            self.send_header("Content-Length", str(len(item[1])))
+            self.end_headers()
+            self.wfile.write(item[1])
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, hits
+
+
+class PreviewClickTests(unittest.TestCase):
+    def test_any_preview_page_is_opened_and_only_full_photos_are_saved(self):
+        server, hits = build_preview_site()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "out"
+                lines = []
+                stats = H.harvest(base + "/models/anna", out, max_photos=100, delay=0, min_side=300,
+                                  min_bytes=1000, allow_local=True, depth=1, max_pages=300,
+                                  log=lines.append, stall_pages=0)
+                rows = [json.loads(x) for x in (out / H.MANIFEST).read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(stats["saved"], 16)
+                self.assertTrue(all("/full/" in r["url"] for r in rows), [r["url"] for r in rows][:5])
+                self.assertFalse(any(h.startswith("/prev/") or h.startswith("/sp/") for h in hits))
+                self.assertTrue(any("превью" in str(x) for x in lines))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
 class HelperTests(unittest.TestCase):
     """Фильтр мусора, запасные адреса и разбор HTML без сети."""
 
