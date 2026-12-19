@@ -83,6 +83,8 @@ def main(argv=None) -> int:
     ap.add_argument("--model", default="ViT-B-32", help="имя модели open_clip или dummy")
     ap.add_argument("--pretrained", default="laion2b_s34b_b79k")
     ap.add_argument("--batch", type=int, default=32)
+    ap.add_argument("--hash-names", action="store_true",
+                    help="имена файлов уже отпечатки (архив из tools/make_thumbs.py)")
     ap.add_argument("--limit", type=int, default=0, help="только первые N фото (для проверки)")
     args = ap.parse_args(argv)
 
@@ -128,7 +130,12 @@ def main(argv=None) -> int:
 
     for number, path in enumerate(files, 1):
         try:
-            value, img = photo_hash(path)
+            if args.hash_names and len(path.stem) == 16:
+                value = int(path.stem, 16)
+                with Image.open(path) as im:
+                    img = im.convert("RGB")
+            else:
+                value, img = photo_hash(path)
         except Exception:
             bad += 1
             continue

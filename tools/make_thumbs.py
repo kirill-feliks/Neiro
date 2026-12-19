@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Маленькие копии фото для подсчёта векторов в Google Colab (запускать на телефоне в Termux).
+
+Берёт фото, уже известные NEIRO (таблица photos), и делает уменьшенные копии 336 px с именем
+<отпечаток>.jpg в один zip. Оригиналы только читаются. В архив не попадают пути и имена файлов.
+20 тысяч фото ≈ 300–500 МБ вместо десятков гигабайт.
+
+Запуск:  python tools/make_thumbs.py            (база ~/.curator/curator.db)
+Архив:   /storage/emulated/0/neiro_thumbs.zip   (видно в «Файлах» и в приложении Google Диск)
+Повторный запуск дописывает только новые фото.
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import sqlite3
+import sys
+import zipfile
+from pathlib import Path
+
+from PIL import Image, ImageOps
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Уменьшенные копии фото для Colab")
+    ap.add_argument("--db", default="~/.curator/curator.db")
+    ap.add_argument("--out", default="/storage/emulated/0/neiro_thumbs.zip")
+    ap.add_argument("--side", type=int, default=336)
+    args = ap.parse_args(argv)
+    db_path = Path(args.db).expanduser()
+    if not db_path.is_file():
+        print(f"База не найдена: {db_path}")
+        return 2
+    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    rows = db.execute("SELECT path, dhash FROM photos WHERE dhash IS NOT NULL").fetchall()
+    db.close()
+    out = Path(args.out).expanduser()
+    done = set()
+    if out.exists():
+        with zipfile.ZipFile(out) as old:
+            done = {Path(n).stem for n in old.namelist()}
+    todo = {}
+    for path, hsh in rows:
+        if hsh and hsh not in done and hsh not in todo:
+            todo[hsh] = path
+    print(f"Фото в базе: {len(rows)}, уже в архиве: {len(done)}, добавлю: {len(todo)}", flush=True)
+    bad = 0
+    with zipfile.ZipFile(out, "a", compression=zipfile.ZIP_STORED) as z:
+        for number, (hsh, path) in enumerate(todo.items(), 1):
+            try:
+                with Image.open(path) as img:
+                    img.draft("RGB", (args.side * 2, args.side * 2))
+                    img = ImageOps.exif_transpose(img).convert("RGB")
+                    img.thumbnail((args.side, args.side))
+                    buf = io.BytesIO()
+                    img.save(buf, "JPEG", quality=88)
+                z.writestr(f"{hsh}.jpg", buf.getvalue())
+            except Exception:
+                bad += 1
+            if number % 500 == 0:
+                print(f"  {number}/{len(todo)}", flush=True)
+    print(f"Готово: {out} ({out.stat().st_size // 1_000_000} МБ). Не прочитано: {bad}.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
