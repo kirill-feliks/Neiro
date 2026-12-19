@@ -1043,7 +1043,7 @@ def interactive(args):
                                   args.allow_local, deep=deep, best=best))
 
 
-TAG_PATH_RE = re.compile(r"/(tags?|categories|category|cats?|topics?|collections?)(/|$)", re.I)
+TAG_PATH_RE = re.compile(r"/(tags?|categories|category|cats?|topics?|collections?|niches?|genres?|themes?|keywords?)(/|$)", re.I)
 
 
 def looks_like_tag_index(url: str) -> bool:

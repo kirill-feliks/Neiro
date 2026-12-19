@@ -4243,7 +4243,7 @@ class Panel:
                 value = 0
             command += [flag, str(value)]           # 0 = без ограничения
         if data.get("exact"):
-            command.append("--exact-tags")          # ссылки — выбранные теги: чужие теги не обходить
+            command += ["--exact-tags", "--tags"]   # выбранные теги: открывать галерею по превью, чужие теги не обходить
         if data.get("deep", True) and not data.get("exact"):
             command.append("--deep")
         log = open(log_path, "w", encoding="utf-8")

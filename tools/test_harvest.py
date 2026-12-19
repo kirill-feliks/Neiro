@@ -391,6 +391,11 @@ class TagModeTests(unittest.TestCase):
         self.assertNotIn("/tag/b", self.hits)
         self.assertNotIn("b1_1.jpg", manifest)
 
+    def test_other_tag_section_names_are_detected(self):
+        for link in ("https://x.com/niche/blonde/", "https://x.com/genres/", "https://x.com/themes/a"):
+            self.assertTrue(H.looks_like_tag_index(link), link)
+        self.assertFalse(H.looks_like_tag_index("https://x.com/gallery/some-photos"))
+
     def test_tag_index_is_detected_from_the_link(self):
         self.assertTrue(H.looks_like_tag_index("https://www.example.com/tag/"))
         self.assertTrue(H.looks_like_tag_index("https://example.com/categories/x"))
