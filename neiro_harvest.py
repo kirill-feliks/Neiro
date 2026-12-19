@@ -27,6 +27,8 @@
 from __future__ import annotations
 
 import argparse
+import threading
+import concurrent.futures
 import hashlib
 import math
 import shutil
@@ -492,7 +494,10 @@ def list_tags(start_url: str, *, delay=1.0, max_pages=40, allow_local=False, log
 # Ссылки вида /tag/blonde, /category/outdoor, /model/anna на странице фото — это её теги.
 TAG_SEGMENTS = {"tag", "tags", "category", "categories", "cat", "genre", "niche", "topic",
                 "model", "models", "pornstar", "actress", "label", "theme", "style", "keyword"}
+DRY_GALLERY_PAGES = 2        # столько страниц/кадров галереи без единого нового фото — и она считается скачанной
 MAX_PAGE_TAGS = 40
+TAG_DRY_GALLERIES = 5        # столько галерей тега подряд без новых фото — тег считается исчерпанным, идём к следующему
+DRY_TAG_DAYS = 14            # исчерпанный тег в следующих запусках пропускается столько дней
 
 
 def clean_tag(text: str) -> str:
@@ -570,7 +575,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             min_side=500, min_bytes=30_000, delay=1.0, stay_in_path=True,
             allow_local=False, log=print, fetcher: Fetcher | None = None,
             smart=False, deep=False, best=False, tags=False, per_tag=6, max_tags=30,
-            exact_tag=False) -> dict:
+            exact_tag=False, stall_pages=80) -> dict:
     """Скачать до max_photos картинок. Возвращает счётчики.
 
     tags=True — режим «теги → галереи»: стартовая страница это список тегов/категорий.
@@ -619,9 +624,51 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     junk_urls: set[str] = set()
     target = max_photos * 3 if best else max_photos     # с запасом: потом оставим лучшие
     domain = safe_name(urllib.parse.urlsplit(start).netloc)
+    dry_galleries: set[str] = set()           # галереи, где первая страница не дала НИ ОДНОГО нового фото
+    gallery_progress: dict[str, list[int]] = {}   # галерея → [страниц/кадров открыто, сохранено]
+    dry_tags_file = out_dir / "dry_tags.json"
+    dry_tags: dict[str, float] = {}           # тег → когда признан исчерпанным (память между запусками)
+    try:
+        dry_tags = {k: float(v) for k, v in json.loads(dry_tags_file.read_text(encoding="utf-8")).items()
+                    if time.time() - float(v) < DRY_TAG_DAYS * 86400}
+    except (OSError, ValueError, TypeError, AttributeError):
+        dry_tags = {}
+    if exact_tag and slug_tag(start) in dry_tags:
+        log(f"  Тег «{slug_tag(start)}» был исчерпан раньше; вы выбрали его снова, проверяю заново.")
+        dry_tags.pop(slug_tag(start), None)
+    gallery_tag: dict[str, str] = {}          # галерея → тег, из которого она открыта
+    tag_dry_run: dict[str, int] = {}          # тег → сколько галерей подряд ничего не дали
+    def note_dry_gallery(root_of: str):
+        tag_key = gallery_tag.get(root_of, "")
+        if not tag_key or root_of in counted_dry:
+            return
+        counted_dry.add(root_of)
+        tag_dry_run[tag_key] = tag_dry_run.get(tag_key, 0) + 1
+        if tag_dry_run[tag_key] >= TAG_DRY_GALLERIES and tag_key not in dry_tags:
+            dry_tags[tag_key] = time.time()
+            log(f"    (тег «{tag_key}» исчерпан: {TAG_DRY_GALLERIES} галерей подряд без новых фото. "
+                "Перехожу к другому тегу.)")
+            try:
+                dry_tags_file.write_text(json.dumps(dry_tags), encoding="utf-8")
+            except OSError:
+                pass
+
+    counted_dry: set[str] = set()
+    idle_pages = 0                            # подряд страниц без новых фото (сайт «исчерпан» → переходим дальше)
     try:
         while queue and stats["saved"] < target and stats["pages"] < max_pages:
+            if stall_pages and idle_pages >= stall_pages:
+                log(f"  {stall_pages} страниц подряд без новых фото — тут всё уже скачано, перехожу дальше.")
+                break
             page_url, level = queue.popleft()
+            queue_before = len(queue)
+            if gallery_root.get(page_url) in dry_galleries and (page_url in post_urls or page_url in viewer_urls):
+                continue                                # галерея уже скачана раньше: не открываем её страницы
+            if tags and page_url != start:
+                tag_key = gallery_tag.get(gallery_root.get(page_url, "")) or (
+                    slug_tag(page_url) if page_url not in post_urls and page_url not in viewer_urls else "")
+                if tag_key and tag_key in dry_tags:
+                    continue                            # тег исчерпан (в этом или недавнем запуске)
             if not fetcher.allowed(page_url):
                 stats["robots"] += 1
                 log(f"  robots.txt запрещает: {page_url}")
@@ -653,6 +700,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                 pass
             base = clean_url(page_url, parser.base) if parser.base else page_url
             log(f"Страница {stats['pages']}: {page_url}  (скачано {stats['saved']}/{target})")
+            saved_before = stats["saved"]
             for raw_url in {clean_url(base or page_url, r) for _p, r in parser.images}:
                 if raw_url:
                     page_hits[raw_url] = page_hits.get(raw_url, 0) + 1
@@ -694,6 +742,19 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                                     tags=cur_tags, source_tags=cur_src)
                 if result:
                     log(f"    ✓ {result}")
+            idle_pages = 0 if stats["saved"] > saved_before else idle_pages + 1
+            root_of = gallery_root.get(page_url)
+            if tags and root_of and (page_url in post_urls or page_url in viewer_urls):
+                done = gallery_progress.setdefault(root_of, [0, 0])
+                done[0] += 1
+                done[1] += stats["saved"] - saved_before
+                if done[0] >= DRY_GALLERY_PAGES and done[1] == 0 and root_of not in dry_galleries:
+                    dry_galleries.add(root_of)         # первые страницы/кадры галереи ничего нового не дали
+                    log("    (в этой галерее нет новых фото, иду к следующей)")
+                    note_dry_gallery(root_of)
+            if tags and root_of and (page_url in post_urls or page_url in viewer_urls) \
+                    and stats["saved"] > saved_before and gallery_tag.get(root_of):
+                tag_dry_run[gallery_tag[root_of]] = 0   # нашлись новые фото: тег ещё жив
             if tags and level < depth:
                 here = urllib.parse.urlsplit(page_url)
                 if page_url in post_urls:
@@ -730,6 +791,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                                     and parts.path.startswith(root) and parts.path != root):
                                 seen_pages.add(link)
                                 viewer_urls.add(link)
+                                gallery_root[link] = root
                                 inherited[link] = (cur_tags, cur_src)
                                 queue.appendleft((link, level + 1))
                 elif page_url in viewer_urls:
@@ -754,6 +816,8 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                         seen_pages.add(link)
                         post_urls.add(link)
                         gallery_root[link] = parts.path.rstrip("/") + "/"
+                        if page_source_tag:
+                            gallery_tag[gallery_root[link]] = page_source_tag
                         inherited[link] = ([], [page_source_tag] if page_source_tag else [])
                         fresh.append((link, level + 1))
                     for item in reversed(fresh):       # порядок сайта сохраняем
@@ -782,6 +846,12 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                         continue
                     seen_pages.add(link)
                     queue.append((link, level + 1))
+            # Галерея из одной страницы без новых фото и без продолжения: она тоже «пустая» для тега.
+            if (tags and page_url in post_urls and gallery_root.get(page_url)
+                    and stats["saved"] == saved_before and len(queue) <= queue_before):
+                root_now = gallery_root[page_url]
+                if gallery_progress.get(root_now, [0, 0])[1] == 0:
+                    note_dry_gallery(root_now)
     except KeyboardInterrupt:
         log("\nОстановлено вручную — то, что скачано, сохранено.")
     if smart:
@@ -982,14 +1052,15 @@ def looks_like_tag_index(url: str) -> bool:
 
 
 def run_one(url, folder, number, depth, pages, side, delay, stay, allow_local,
-            smart=True, deep=False, best=False, tags=False, per_tag=6, max_tags=30, exact_tag=False):
+            smart=True, deep=False, best=False, tags=False, per_tag=6, max_tags=30, exact_tag=False,
+            log=print, stall_pages=80):
     try:
         return harvest(url, folder, max_photos=number, depth=max(0, min(depth, 6)),
                        max_pages=max(1, min(pages, 2000)), min_side=max(0, side),
                        delay=max(0.5, delay), stay_in_path=stay, allow_local=allow_local,
                        smart=smart, deep=deep, best=best, tags=tags,
                        per_tag=max(0, min(per_tag, 1000)), max_tags=max(0, min(max_tags, 5000)),
-                       exact_tag=exact_tag)
+                       exact_tag=exact_tag, log=log, stall_pages=stall_pages)
     except ValueError as exc:
         print(f"Ошибка: {exc}")
         return {"saved": 0, "folder": str(folder), "pages": 0, "small": 0, "duplicates": 0,
@@ -1067,6 +1138,10 @@ def main(argv=None) -> int:
     parser.add_argument("--root", default=os.environ.get("NEIRO_PHOTO_ROOT", DEFAULT_ROOT),
                         help="корень галереи; результат: <root>/Harvest/<сайт> или Harvest/Collection")
     parser.add_argument("--out", help="своя папка вывода (одна на все ссылки)")
+    parser.add_argument("--sequential", action="store_true",
+                        help="несколько сайтов по очереди в одну папку (по умолчанию — одновременно, у каждого своя папка)")
+    parser.add_argument("--stall-pages", type=int, default=80,
+                        help="сколько страниц подряд без новых фото терпеть, прежде чем идти дальше (0 = без лимита)")
     parser.add_argument("--tags", action="store_true",
                         help="режим «теги → галереи»: ссылка это список тегов/категорий; заходит в теги, "
                              "открывает галереи по клику на превью и берёт все крупные кадры")
@@ -1093,33 +1168,61 @@ def main(argv=None) -> int:
     depth, pages, whole = args.depth, args.pages, args.whole_site
     if args.deep:
         depth, pages, whole = max(depth, 4), max(pages, 500), True
+    by_site: dict[str, list[tuple[int, str]]] = {}
+    for number, url in enumerate(links, 1):
+        by_site.setdefault(urllib.parse.urlsplit(url).netloc.lower(), []).append((number, url))
+    parallel = len(by_site) > 1 and not args.out and not args.sequential
     if args.out:
         folder = Path(args.out).expanduser()
-    elif len({urllib.parse.urlsplit(u).netloc.lower() for u in links}) > 1:
+    elif len(by_site) > 1 and not parallel:
         folder = Path(args.root).expanduser() / "Harvest" / "Collection"   # одна папка на все сайты
     else:
         folder = Path(args.root).expanduser() / "Harvest" / safe_name(urllib.parse.urlsplit(links[0]).netloc)
-    print(f"Папка для всех фото: {folder}")
+    if parallel:
+        print(f"Сайтов: {len(by_site)}. Обхожу их одновременно, у каждого своя папка в {Path(args.root).expanduser() / 'Harvest'} "
+              "(пауза между запросами к каждому сайту сохраняется).")
+    else:
+        print(f"Папка для всех фото: {folder}")
     total = {"saved": 0, "errors": 0}
-    last = {}
-    for number, url in enumerate(links, 1):
-        print(f"\n=== [{number}/{len(links)}] {url} ===")
-        tags = args.tags or (not args.no_tags and looks_like_tag_index(url))
-        if tags:
-            print("Режим «теги → галереи»: захожу в теги, открываю галереи по превью "
-                  f"({'все теги' if not args.max_tags else 'до %d тегов' % args.max_tags}, "
-                  f"{'все галереи' if not args.per_tag else 'по %d галерей' % args.per_tag} с каждого тега).")
-        side = args.min_side if args.min_side is not None else (800 if tags else 500)
-        stats = run_one(url, folder, args.max, depth, max(pages, 2000) if tags else pages,
-                        side, args.delay, True if tags else not whole, args.allow_local,
-                        smart=not args.no_filter, deep=args.deep and not tags, best=args.best,
-                        tags=tags, per_tag=args.per_tag, max_tags=args.max_tags,
-                        exact_tag=args.exact_tags)
-        print_summary(stats)
-        total["saved"] += stats["saved"]
-        total["errors"] += stats["errors"]
+    lock = threading.Lock()
+
+    def work(site, items):
+        site_folder = (Path(args.root).expanduser() / "Harvest" / safe_name(site)) if parallel else folder
+        mark = f"[{site}] " if parallel else ""
+
+        def say(text=""):
+            with lock:
+                print(mark + str(text), flush=True)
+        for number, url in items:
+            say(f"\n=== [{number}/{len(links)}] {url} ===")
+            tags = args.tags or (not args.no_tags and looks_like_tag_index(url))
+            if tags:
+                say("Режим «теги → галереи»: захожу в теги, открываю галереи по превью "
+                    f"({'все теги' if not args.max_tags else 'до %d тегов' % args.max_tags}, "
+                    f"{'все галереи' if not args.per_tag else 'по %d галерей' % args.per_tag} с каждого тега).")
+            side = args.min_side if args.min_side is not None else (800 if tags else 500)
+            stats = run_one(url, site_folder, args.max, depth, max(pages, 2000) if tags else pages,
+                            side, args.delay, True if tags else not whole, args.allow_local,
+                            smart=not args.no_filter, deep=args.deep and not tags, best=args.best,
+                            tags=tags, per_tag=args.per_tag, max_tags=args.max_tags,
+                            exact_tag=args.exact_tags, log=say, stall_pages=args.stall_pages)
+            with lock:
+                if not parallel:
+                    print_summary(stats)
+                else:
+                    print(f"{mark}итого: скачано {stats['saved']}, страниц {stats['pages']}, ошибок {stats['errors']}")
+                total["saved"] += stats["saved"]
+                total["errors"] += stats["errors"]
+
+    if parallel:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(by_site))) as pool:
+            for future in [pool.submit(work, site, items) for site, items in by_site.items()]:
+                future.result()
+    else:
+        for site, items in by_site.items():
+            work(site, items)
     if len(links) > 1:
-        print(f"ИТОГО скачано: {total['saved']} фото в {folder}")
+        print(f"ИТОГО скачано: {total['saved']} фото")
     return 0 if total["saved"] or not total["errors"] else 1
 
 

@@ -546,10 +546,105 @@ class ViewerPageTests(unittest.TestCase):
         self.assertEqual(stats["saved"], 3)
         self.assertTrue(all(side >= 300 for side in sizes))       # ни одного превью
 
+    def test_second_run_skips_finished_galleries_quickly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "Harvest" / "site"
+            def go():
+                return H.harvest(self.base + "/tag/", out, max_photos=200, delay=0, min_side=300,
+                                 min_bytes=1000, allow_local=True, log=lambda *_: None,
+                                 tags=True, per_tag=0, max_tags=0, max_pages=100)
+            first = go()
+            again = go()
+        self.assertGreater(first["saved"], 0)
+        self.assertEqual(again["saved"], 0)
+        self.assertLessEqual(again["pages"], first["pages"])
+
+    def test_stall_limit_stops_a_site_with_nothing_new(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "Harvest" / "site"
+            kwargs = dict(max_photos=200, delay=0, min_side=300, min_bytes=1000, allow_local=True,
+                          log=lambda *_: None, tags=True, per_tag=0, max_tags=0, max_pages=100)
+            H.harvest(self.base + "/tag/", out, **kwargs)
+            lines = []
+            kwargs["log"] = lines.append
+            stats = H.harvest(self.base + "/tag/", out, stall_pages=2, **kwargs)
+        self.assertEqual(stats["saved"], 0)
+        self.assertLessEqual(stats["pages"], 3)
+        self.assertTrue(any("перехожу дальше" in str(x) for x in lines))
+
     def test_similar_galleries_are_not_followed(self):
         self.run_it()
         self.assertNotIn("/g/other/photo/1", self.hits)
         self.assertNotIn("/full/o1.jpg", self.hits)
+
+
+
+def build_exhausted_tag_site(galleries=8):
+    def page(body):
+        return ("text/html", f"<html><body>{body}</body></html>".encode())
+    files = {"/robots.txt": ("text/plain", b"User-agent: *\nAllow: /\n"),
+             "/tag/": page('<a href="/tag/old">old</a><a href="/tag/fresh">fresh</a>')}
+    files["/tag/old"] = page("".join(f'<a href="/g/o{i}"><img src="/t/o{i}.jpg"></a>' for i in range(galleries)))
+    files["/tag/fresh"] = page('<a href="/g/f0"><img src="/t/f0.jpg"></a>')
+    for i in range(galleries):
+        files[f"/g/o{i}"] = page(f'<img src="/full/o{i}.jpg">')
+        files[f"/full/o{i}.jpg"] = ("image/jpeg", noise_image(5000 + i))
+        files[f"/t/o{i}.jpg"] = ("image/jpeg", noise_image(6000 + i, size=(90, 90)))
+    files["/g/f0"] = page('<img src="/full/f0.jpg">')
+    files["/full/f0.jpg"] = ("image/jpeg", noise_image(7000))
+    files["/t/f0.jpg"] = ("image/jpeg", noise_image(7001, size=(90, 90)))
+    hits = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            hits.append(self.path)
+            item = files.get(self.path.split("?")[0])
+            if not item:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", item[0])
+            self.send_header("Content-Length", str(len(item[1])))
+            self.end_headers()
+            self.wfile.write(item[1])
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, hits, files
+
+
+class ExhaustedTagTests(unittest.TestCase):
+    def test_exhausted_tag_is_dropped_remembered_and_next_tag_still_works(self):
+        server, hits, files = build_exhausted_tag_site()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "Harvest" / "site"
+                kwargs = dict(max_photos=200, delay=0, min_side=300, min_bytes=1000, allow_local=True,
+                              tags=True, per_tag=0, max_tags=0, max_pages=200, stall_pages=0)
+                first = H.harvest(base + "/tag/", out, log=lambda *_: None, **kwargs)
+                self.assertEqual(first["saved"], 9)
+                self.assertFalse((out / "dry_tags.json").exists())
+                # второй запуск: все галереи тега «old» уже скачаны → тег исчерпан после 5 пустых галерей
+                hits.clear()
+                lines = []
+                again = H.harvest(base + "/tag/", out, log=lines.append, **kwargs)
+                self.assertEqual(again["saved"], 0)
+                opened = [h for h in hits if h.startswith("/g/o")]
+                self.assertLessEqual(len(opened), H.TAG_DRY_GALLERIES + 1)      # остальные галереи не открывались
+                self.assertTrue(any("исчерпан" in str(x) for x in lines))
+                remembered = json.loads((out / "dry_tags.json").read_text(encoding="utf-8"))
+                self.assertIn("old", remembered)
+                # третий запуск: исчерпанный тег пропускается сразу
+                hits.clear()
+                H.harvest(base + "/tag/", out, log=lambda *_: None, **kwargs)
+                self.assertEqual([h for h in hits if h.startswith("/g/o")], [])
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 class HelperTests(unittest.TestCase):
