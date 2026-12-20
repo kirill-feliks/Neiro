@@ -4181,9 +4181,12 @@ $('focus').onchange=()=>{if(mode==='liked')mode='teach';
  call('/folder',{mode,name:$('focus').value}).then(()=>{if(d_focus_last!==undefined)$('focus').value=d_focus_last})};
 let tagsRev=0,tagsData=[];
 function tagChecks(){return Array.from(document.querySelectorAll('#h_taglist input[type=checkbox]'))}
-function tagCount(){const n=tagChecks().filter(c=>c.checked).length;$('h_tag_n').textContent='Выбрано тегов: '+n+' из '+tagsData.length}
+function tagSave(){   // отметки живут в браузере: переживают перезагрузку страницы и перерисовку списка
+ try{localStorage.setItem('neiro_tag_ticks',JSON.stringify(tagChecks().filter(c=>c.checked).map(c=>c.dataset.url)))}catch(e){}}
+function tagCount(){tagSave();const n=tagChecks().filter(c=>c.checked).length;$('h_tag_n').textContent='Выбрано тегов: '+n+' из '+tagsData.length}
 function renderTags(list){
- const box=$('h_taglist');const keep=new Set(tagChecks().filter(c=>c.checked).map(c=>c.dataset.url));
+ const box=$('h_taglist');let keep=new Set(tagChecks().filter(c=>c.checked).map(c=>c.dataset.url));
+ if(!keep.size){try{keep=new Set(JSON.parse(localStorage.getItem('neiro_tag_ticks')||'[]'))}catch(e){}}
  const scroll=box.scrollTop;   // перерисовка (например, после 🤍) не должна сбрасывать отметки и прокрутку
  tagsData=list;box.textContent='';
  list.forEach((t,i)=>{const row=document.createElement('label');row.style.display='block';row.style.padding='3px 0';
@@ -4192,7 +4195,7 @@ function renderTags(list){
   const taste=(t[3]!==null&&t[3]!==undefined)?'  '+(t[5]?'❤':'')+t[3]+'% ('+t[4]+' оц.)':'';
   cb.dataset.mine=t[6]?'1':'';cb.checked=keep.has(t[1]);
   const heart=document.createElement('span');heart.textContent=t[6]?' 💖':' 🤍';heart.style.cursor='pointer';heart.style.padding='0 6px';
-  heart.onclick=e=>{e.preventDefault();e.stopPropagation();heart.textContent=heart.textContent.includes('💖')?' 🤍':' 💖';call('/act',{mode,act:'tag-like',i})};
+  heart.onclick=e=>{e.preventDefault();e.stopPropagation();const on=!heart.textContent.includes('💖');heart.textContent=on?' 💖':' 🤍';cb.dataset.mine=on?'1':'';call('/act',{mode,act:'tag-like',i})};
   row.appendChild(cb);row.appendChild(heart);row.appendChild(document.createTextNode(' '+(i+1)+'. '+t[0]+(t[2]?' ('+t[2]+')':'')+taste));box.appendChild(row)});
  $('h_tagbox').style.display=list.length?'block':'none';box.scrollTop=scroll;tagCount()}
 let gridShown=[];
@@ -5085,8 +5088,7 @@ class Panel:
             mine.add(key)
             text = f"💖 Тег «{name}» в любимых (всего {len(mine)}). Кнопка «💖 Мои» выберет их для сбора."
         self.app.store.put("liked_tags", sorted(mine))
-        self.tags_rev += 1                        # перерисовать список
-        return text
+        return text                               # список не перерисовываем: сердечко меняется на месте
 
     def photo_tag_line(self, dhash):
         """Теги текущего фото; рядом — ваша доля лайков на этом теге, если она уже известна."""
