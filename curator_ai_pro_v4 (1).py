@@ -4183,16 +4183,18 @@ let tagsRev=0,tagsData=[];
 function tagChecks(){return Array.from(document.querySelectorAll('#h_taglist input[type=checkbox]'))}
 function tagCount(){const n=tagChecks().filter(c=>c.checked).length;$('h_tag_n').textContent='Выбрано тегов: '+n+' из '+tagsData.length}
 function renderTags(list){
- tagsData=list;const box=$('h_taglist');box.textContent='';
+ const box=$('h_taglist');const keep=new Set(tagChecks().filter(c=>c.checked).map(c=>c.dataset.url));
+ const scroll=box.scrollTop;   // перерисовка (например, после 🤍) не должна сбрасывать отметки и прокрутку
+ tagsData=list;box.textContent='';
  list.forEach((t,i)=>{const row=document.createElement('label');row.style.display='block';row.style.padding='3px 0';
   const cb=document.createElement('input');cb.type='checkbox';cb.dataset.url=t[1];cb.dataset.i=i;cb.onchange=tagCount;
   cb.dataset.liked=t[5]?'1':'';
   const taste=(t[3]!==null&&t[3]!==undefined)?'  '+(t[5]?'❤':'')+t[3]+'% ('+t[4]+' оц.)':'';
-  cb.dataset.mine=t[6]?'1':'';
+  cb.dataset.mine=t[6]?'1':'';cb.checked=keep.has(t[1]);
   const heart=document.createElement('span');heart.textContent=t[6]?' 💖':' 🤍';heart.style.cursor='pointer';heart.style.padding='0 6px';
   heart.onclick=e=>{e.preventDefault();e.stopPropagation();heart.textContent=heart.textContent.includes('💖')?' 🤍':' 💖';call('/act',{mode,act:'tag-like',i})};
   row.appendChild(cb);row.appendChild(heart);row.appendChild(document.createTextNode(' '+(i+1)+'. '+t[0]+(t[2]?' ('+t[2]+')':'')+taste));box.appendChild(row)});
- $('h_tagbox').style.display=list.length?'block':'none';tagCount()}
+ $('h_tagbox').style.display=list.length?'block':'none';box.scrollTop=scroll;tagCount()}
 let gridShown=[];
 function gridDraw(r){gridShown=r.items.map(x=>x.id);const box=$('grid_cells');box.textContent='';
  r.items.forEach(x=>{const d=document.createElement('div');d.dataset.id=x.id;
