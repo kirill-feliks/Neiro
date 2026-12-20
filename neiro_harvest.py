@@ -674,6 +674,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     самого сайта (обычно популярное выше); «топ» определяет он и фильтр качества, не вкус.
     """
     fetcher = fetcher or Fetcher(delay, allow_local, workers=workers)
+    run_started = time.time()
     start = clean_url(start_url, start_url)
     if not start:
         raise ValueError("Нужна ссылка вида https://сайт/путь")
@@ -1009,7 +1010,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     if smart:
         _move_site_chrome(out_dir, manifest, page_hits, stats, log)
     if best:
-        _keep_best(out_dir, manifest, max_photos, stats, log)
+        _keep_best(out_dir, manifest, max_photos, stats, log, since=run_started)
     stats["folder"] = str(out_dir)
     return stats
 
@@ -1058,9 +1059,11 @@ def _move_site_chrome(out_dir, manifest, page_hits, stats, log):
         log(f"  оформление сайта (повторяется на {limit}+ страницах) убрано: {len(rows)}")
 
 
-def _keep_best(out_dir, manifest, keep, stats, log):
-    """Оставляем `keep` кадров с лучшей технической оценкой; остальные — в _below_top."""
-    present = [r for r in _manifest_rows(out_dir) if (out_dir / r["file"]).is_file()]
+def _keep_best(out_dir, manifest, keep, stats, log, since=0.0):
+    """Оставляем `keep` кадров ЭТОГО запуска с лучшей технической оценкой; остальные — в _below_top.
+    Фото прошлых запусков не трогаются."""
+    present = [r for r in _manifest_rows(out_dir)
+               if (out_dir / r["file"]).is_file() and float(r.get("ts") or 0) >= since]
     if len(present) <= keep:
         return
     present.sort(key=lambda r: -(r.get("quality") or 0))

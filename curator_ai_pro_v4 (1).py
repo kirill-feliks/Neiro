@@ -795,7 +795,7 @@ class Model:
         if vec is None or vec.shape[0] != self._emb_w.shape[0]:      # векторы другой нейросети: ждём «Обучить»
             return None
         np = self._np
-        z = np.clip((vec - self._emb_mean) / self._emb_std, -4, 4)
+        z = np.clip((vec.astype(np.float32) - self._emb_mean) / self._emb_std, -4, 4)
         return clamp(float(z @ self._emb_w) + emb["bias"])
 
     def _emb_np(self):
@@ -1043,7 +1043,7 @@ def emb_vectors(store):
     EMB_VECS.clear()
     for hsh, blob in store.db.execute("SELECT dhash, vec FROM photo_vectors"):
         try:
-            EMB_VECS[int(hsh, 16)] = np.frombuffer(blob, dtype=np.float16).astype(np.float32)
+            EMB_VECS[int(hsh, 16)] = np.frombuffer(blob, dtype=np.float16)   # float16: 100 тыс. фото ≈ 150 МБ памяти
         except (ValueError, TypeError):
             continue
     _EMB_COUNT[0] = count
@@ -4451,7 +4451,8 @@ class Panel:
             pass
         links_file = folder / "harvest_links.txt"         # тысячи ссылок: через файл, не через командную строку
         links_file.write_text("\n".join(links) + "\n", encoding="utf-8")
-        command = [sys.executable, "-u", str(script), "--list", str(links_file), "--max", str(number), "--best",
+        # Ровно столько НОВЫХ фото с каждой ссылки (без «скачать втрое и спрятать худшие»: отбирает ваша модель)
+        command = [sys.executable, "-u", str(script), "--list", str(links_file), "--max", str(number),
                    "--root", str(self.app.source), "--known", str(known_file),
                    "--speed", speed, "--stats", str(live_path)]
         for key, flag in (("tags", "--max-tags"), ("per_tag", "--per-tag")):
@@ -4778,13 +4779,13 @@ class Panel:
                     continue
                 if not taken.near(item["dhash"]) and Path(item["path"]).is_file():
                     vec = EMB_VECS.get(item.get("dhash")) if self.mode == "best" else None
-                    if vec is not None and any(float(vec @ other) > SERIES_SIMILAR for other in picked):
+                    if vec is not None and any(float(vec.astype("float32") @ other) > SERIES_SIMILAR for other in picked):
                         deferred.append(item)     # почти тот же кадр из той же серии: позже, не подряд
                         continue
                     self.queue.append(item)
                     taken.add(item["dhash"])
                     if vec is not None:
-                        picked.append(vec)
+                        picked.append(vec.astype("float32"))
                     if len(self.queue) == 60:
                         break
             for item in deferred:                 # если разнообразных не хватило, серия всё же показывается

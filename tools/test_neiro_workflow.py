@@ -1557,7 +1557,7 @@ class HarvestPanelTests(unittest.TestCase):
         self.assertIn("--stats", command)
         self.assertEqual(command[command.index("--max-tags") + 1], "0")      # по умолчанию все теги
         self.assertEqual(command[command.index("--per-tag") + 1], "0")       # и все галереи
-        self.assertIn("--best", command)
+        self.assertNotIn("--best", command)               # отбирает модель, а не техкачество
         self.assertEqual(command[command.index("--root") + 1], str(self.root))
         known = Path(command[command.index("--known") + 1]).read_text().split()
         self.assertGreater(len(known), 0)                                    # отпечатки галереи переданы

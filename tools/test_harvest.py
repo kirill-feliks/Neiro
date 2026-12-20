@@ -782,6 +782,23 @@ class PreviewClickTests(unittest.TestCase):
             server.server_close()
 
 
+
+class KeepBestTests(unittest.TestCase):
+    def test_only_this_runs_photos_are_pruned_older_ones_stay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            rows = []
+            for i in range(6):
+                name = f"p{i}.jpg"
+                (out / name).write_bytes(b"x")
+                rows.append({"file": name, "url": f"u{i}", "sha256": str(i), "quality": i,
+                             "ts": 100.0 if i < 3 else 200.0})
+            (out / H.MANIFEST).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            stats = {}
+            H._keep_best(out, None, 1, stats, lambda *_: None, since=150.0)
+            self.assertTrue(all((out / f"p{i}.jpg").is_file() for i in range(3)))   # старые на месте
+            self.assertEqual(sorted(p.name for p in (out / "_below_top").iterdir()), ["p3.jpg", "p4.jpg"])
+
 class HelperTests(unittest.TestCase):
     """Фильтр мусора, запасные адреса и разбор HTML без сети."""
 
