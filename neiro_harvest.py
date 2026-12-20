@@ -559,6 +559,7 @@ TAG_SEGMENTS = {"tag", "tags", "category", "categories", "cat", "genre", "niche"
                 "model", "models", "pornstar", "actress", "label", "theme", "style", "keyword"}
 DRY_GALLERY_PAGES = 2        # столько страниц/кадров галереи без единого нового фото — и она считается скачанной
 MAX_PAGE_TAGS = 40
+MAX_LANES_TOTAL = 14         # всего потоков одновременно (разные сайты); на один сайт — не больше «lanes» режима
 SITE_LANES = 3               # выбранные теги одного сайта обходятся в столько потоков одновременно
 # Режимы скорости: пауза между запросами к сайту, параллельные загрузки внутри потока, потоков на сайт.
 SPEEDS = {"polite": {"delay": 1.0, "workers": 1, "lanes": 3},
@@ -1420,7 +1421,7 @@ def main(argv=None) -> int:
                 total["errors"] += stats["errors"]
 
     if parallel:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(by_site))) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(MAX_LANES_TOTAL, len(by_site))) as pool:
             for future in [pool.submit(work, site, items) for site, items in by_site.items()]:
                 future.result()
     else:
