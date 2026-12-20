@@ -1708,6 +1708,24 @@ def _logit(p):
     return math.log(p / (1 - p))
 
 
+class _PidProc:
+    """Парсер, запущенный прошлой панелью: управляем им по номеру процесса (как subprocess.Popen)."""
+
+    def __init__(self, pid):
+        self.pid, self.returncode = int(pid), None
+
+    def poll(self):
+        if self.returncode is None and not _harvest_module().pid_alive(self.pid):
+            self.returncode = 0
+        return self.returncode
+
+    def terminate(self):
+        try:
+            os.kill(self.pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
 def _harvest_module():
     """neiro_harvest.py лежит рядом с панелью; импортируем по пути файла, не завися от текущей папки."""
     import importlib.util
@@ -3928,7 +3946,8 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <small>Слева: сколько тегов обойти, справа: сколько галерей с каждого тега. 0 = все (для ссылок со списком тегов, например /tag/).</small>
 <div class="row"><button id="h_find">🔎 Найти теги</button></div>
 <div id="h_tagbox" style="display:none;margin:6px 0">
-<div class="row"><button id="h_tag_all">Все</button><button id="h_tag_none">Снять</button><button id="h_tag_top">Топ-20</button><button id="h_tag_taste">❤ По вкусу</button></div>
+<div class="row"><button id="h_tag_all">Все</button><button id="h_tag_none">Снять</button><button id="h_tag_top">Топ-20</button><button id="h_tag_taste">❤ По вкусу</button><button id="h_tag_mine">💖 Мои</button></div>
+<small>Нажмите 🤍 рядом с тегом, чтобы добавить его в любимые: они запоминаются и в следующий раз выбираются кнопкой «💖 Мои».</small>
 <div id="h_taglist" style="max-height:240px;overflow:auto;border:1px solid #2b3652;border-radius:10px;padding:6px;font-size:14px"></div>
 <div class="row"><button id="h_go_tags" class="yes">🌐 Собрать выбранные</button></div>
 <small id="h_tag_n"></small></div>
@@ -4169,7 +4188,10 @@ function renderTags(list){
   const cb=document.createElement('input');cb.type='checkbox';cb.dataset.url=t[1];cb.dataset.i=i;cb.onchange=tagCount;
   cb.dataset.liked=t[5]?'1':'';
   const taste=(t[3]!==null&&t[3]!==undefined)?'  '+(t[5]?'❤':'')+t[3]+'% ('+t[4]+' оц.)':'';
-  row.appendChild(cb);row.appendChild(document.createTextNode(' '+(i+1)+'. '+t[0]+(t[2]?' ('+t[2]+')':'')+taste));box.appendChild(row)});
+  cb.dataset.mine=t[6]?'1':'';
+  const heart=document.createElement('span');heart.textContent=t[6]?' 💖':' 🤍';heart.style.cursor='pointer';heart.style.padding='0 6px';
+  heart.onclick=e=>{e.preventDefault();e.stopPropagation();heart.textContent=heart.textContent.includes('💖')?' 🤍':' 💖';call('/act',{mode,act:'tag-like',i})};
+  row.appendChild(cb);row.appendChild(heart);row.appendChild(document.createTextNode(' '+(i+1)+'. '+t[0]+(t[2]?' ('+t[2]+')':'')+taste));box.appendChild(row)});
  $('h_tagbox').style.display=list.length?'block':'none';tagCount()}
 let gridShown=[];
 function gridDraw(r){gridShown=r.items.map(x=>x.id);const box=$('grid_cells');box.textContent='';
@@ -4194,6 +4216,9 @@ $('h_tag_none').onclick=()=>{tagChecks().forEach(c=>c.checked=false);tagCount()}
 $('h_tag_top').onclick=()=>{tagChecks().forEach((c,i)=>c.checked=i<20);tagCount()};
 $('h_tag_taste').onclick=()=>{const boxes=tagChecks();boxes.forEach(c=>c.checked=c.dataset.liked==='1');
  if(!boxes.some(c=>c.checked))$('h_tag_n').textContent='Пока нет тегов, которые вам нравятся: оцените фото из парсера (теги сохраняются сами).';
+ else tagCount()};
+$('h_tag_mine').onclick=()=>{const boxes=tagChecks();boxes.forEach(c=>c.checked=c.dataset.mine==='1');
+ if(!boxes.some(c=>c.checked))$('h_tag_n').textContent='Любимых тегов пока нет: нажмите 🤍 рядом с тегами, которые вам нравятся.';
  else tagCount()};
 $('h_go_tags').onclick=()=>{const idx=tagChecks().filter(c=>c.checked).map(c=>Number(c.dataset.i));
  if(!idx.length){$('h_tag_n').textContent='Отметьте хотя бы один тег.';return}
@@ -4410,7 +4435,25 @@ class Panel:
 
     def harvest_running(self):
         proc = (self.harvest or {}).get("proc")
-        return proc is not None and proc.poll() is None
+        if proc is not None and proc.poll() is None:
+            return True
+        if self.harvest is None:
+            return self._adopt_harvest()
+        return False
+
+    def _adopt_harvest(self):
+        """Парсер переживает перезапуск панели (pkill панели его не трогает). Находим его по harvest.pid,
+        показываем его табло и даём остановить — вместо того чтобы запустить второй сбор рядом."""
+        folder = Path(self.app.db_path).parent
+        try:
+            pid = int((folder / "harvest.pid").read_text(encoding="utf-8").split()[0])
+        except (OSError, ValueError, IndexError):
+            return False
+        if not _harvest_module().pid_alive(pid):
+            return False
+        self.harvest = {"proc": _PidProc(pid), "log": folder / "logs" / "harvest.log", "count": 0,
+                        "links": 0, "live": folder / "harvest_live.json", "samples": [], "after": False}
+        return True
 
     def harvest_start(self, data):
         if self.harvest_running():
@@ -4500,8 +4543,35 @@ class Panel:
     def harvest_stop(self):
         if self.harvest_running():
             self.harvest["proc"].terminate()
+            self._kill_stray_harvesters()
             return "Сбор остановлен. Уже скачанное сохранено."
+        if self._kill_stray_harvesters():
+            return "Остановил сбор, оставшийся от прошлого запуска панели. Уже скачанное сохранено."
         return "Сбор сейчас не идёт."
+
+    def _kill_stray_harvesters(self):
+        """Остановить парсеры, запущенные этой же папкой данных, но потерянные панелью (только Linux /proc)."""
+        mine = str(Path(self.app.db_path).parent / "harvest_live.json")
+        killed = 0
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return 0
+        for entry in entries:
+            if not entry.isdigit() or int(entry) == os.getpid():
+                continue
+            try:
+                cmd = Path(f"/proc/{entry}/cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            args = [c.decode("utf-8", "replace") for c in cmd]
+            if any(a.endswith("neiro_harvest.py") for a in args) and mine in args:
+                try:
+                    os.kill(int(entry), signal.SIGTERM)
+                    killed += 1
+                except OSError:
+                    pass
+        return killed
 
     def harvest_tail(self):
         try:
@@ -4536,7 +4606,7 @@ class Panel:
 
     def harvest_state(self):
         """Статус сбора; по окончании сам запускает скан, чтобы новая папка появилась в списке."""
-        if not self.harvest:
+        if not self.harvest and not self.harvest_running():   # подхватить сбор прошлой панели
             text = " ".join(x for x in (self.harvest_last, self.thumbs_state()) if x)
             return {"running": False, "text": text}
         if self.harvest_running():
@@ -4596,6 +4666,9 @@ class Panel:
         dups = sum(v.get("duplicates", 0) for v in sites.values())
         now = time.time()
         samples = self.harvest.setdefault("samples", [])
+        if self.harvest.get("run") != live.get("started") or (samples and saved < samples[-1][1]):
+            samples.clear()                      # другой запуск / сброс счётчика: старые точки не смешиваем
+            self.harvest["run"] = live.get("started")
         samples.append((now, saved))
         while len(samples) > 2 and now - samples[0][0] > 120:
             samples.pop(0)
@@ -4604,6 +4677,7 @@ class Panel:
             rate = (samples[-1][1] - samples[0][1]) / (samples[-1][0] - samples[0][0]) * 60
         elif now - live.get("started", now) > 5:
             rate = saved / (now - live["started"]) * 60
+        rate = max(0.0, rate)
         target = int(live.get("target") or 0)
         text = f"Скачано {saved}"
         if target:
@@ -4971,14 +5045,46 @@ class Panel:
             norm = lambda text: str(text).casefold().strip()
         stats = self.tag_info() or {}
         rates, base = stats.get("rates", {}), stats.get("base")
+        mine = self.liked_tags()
         rows = []
         for t in self.tag_list:
             name = t.get("name", "")
             taste = rates.get(norm(name))
             rows.append([name, t.get("url", ""), t.get("count"),
                          round(taste[0] * 100) if taste else None, taste[1] if taste else 0,
-                         1 if taste and base is not None and taste[0] > base + 0.03 else 0])
+                         1 if taste and base is not None and taste[0] > base + 0.03 else 0,
+                         1 if norm(name) in mine else 0])
         return rows
+
+    def liked_tags(self):
+        """Теги, которые вы сами отметили 💖 (по названию: работает и после нового «Найти теги», и на других сайтах)."""
+        try:
+            return set(self.app.store.get("liked_tags", []) or [])
+        except Exception:
+            return set()
+
+    def tag_like(self, data):
+        try:
+            norm = _harvest_module().clean_tag
+        except Exception:
+            norm = lambda text: str(text).casefold().strip()
+        try:
+            name = str(self.tag_list[int(data.get("i"))].get("name", ""))
+        except (TypeError, ValueError, IndexError):
+            return "Тег не найден. Нажмите «Найти теги» ещё раз."
+        key = norm(name)
+        if not key:
+            return "У тега нет названия."
+        mine = self.liked_tags()
+        if key in mine:
+            mine.discard(key)
+            text = f"Тег «{name}» убран из любимых."
+        else:
+            mine.add(key)
+            text = f"💖 Тег «{name}» в любимых (всего {len(mine)}). Кнопка «💖 Мои» выберет их для сбора."
+        self.app.store.put("liked_tags", sorted(mine))
+        self.tags_rev += 1                        # перерисовать список
+        return text
 
     def photo_tag_line(self, dhash):
         """Теги текущего фото; рядом — ваша доля лайков на этом теге, если она уже известна."""
@@ -5560,6 +5666,8 @@ class Panel:
             return self.reply(data["mode"], self.tags_find(data))
         if data["act"] == "harvest-stop":
             return self.reply(data["mode"], self.harvest_stop())
+        if data["act"] == "tag-like":
+            return self.reply(data["mode"], self.tag_like(data))
         if data["act"] == "new-round":
             n = forget_shown(self.app.store)
             self.queue = []

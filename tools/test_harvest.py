@@ -740,6 +740,75 @@ class SpeedModeTests(unittest.TestCase):
         self.assertGreaterEqual(fetcher.delay, 3)
 
 
+class SharedRunTests(unittest.TestCase):
+    """Один запуск — одна память на все потоки; второй сбор рядом не запускается."""
+
+    def test_shared_registry_claims_each_gallery_and_photo_once(self):
+        shared = H.RunShared()
+        self.assertTrue(shared.claim_gallery("A.test", "/g/1/"))
+        self.assertFalse(shared.claim_gallery("a.test", "/g/1"))
+        self.assertTrue(shared.claim_hash("x"))
+        self.assertFalse(shared.claim_hash("x"))
+        self.assertTrue(shared.claim_dhash(0b1111))
+        self.assertFalse(shared.claim_dhash(0b1110))       # почти то же фото
+        self.assertTrue(shared.claim_dhash((1 << 63) | 0xFFFF0000))
+
+    def test_two_lanes_of_one_site_do_not_download_the_same_gallery_twice(self):
+        server, _hits = build_preview_site(previews=6)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = H.main([base + "/models/anna", base + "/models/anna?sort=new", "--allow-local",
+                                   "--speed", "fast", "--delay", "0.2", "--root", tmp, "--max", "50",
+                                   "--min-side", "300", "--stats", str(Path(tmp) / "live.json")])
+                self.assertEqual(code, 0)
+                files = [f for f in (Path(tmp) / "Harvest").rglob("*.jpg")]
+                self.assertEqual(len(files), 12)            # раньше каждая «полоса» качала свою копию
+                self.assertFalse((Path(tmp) / "harvest.pid").exists())   # по окончании pid убран
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_second_harvest_refuses_to_start_while_first_is_alive(self):
+        import subprocess
+        import sys
+        fake = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "neiro_harvest.py"])
+        for _ in range(100):                      # дождаться exec: до него в cmdline ещё родитель
+            if H.pid_alive(fake.pid):
+                break
+            time.sleep(0.05)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "harvest.pid").write_text(str(fake.pid), encoding="utf-8")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = H.main(["http://127.0.0.1:9/x", "--allow-local", "--root", tmp,
+                                   "--stats", str(Path(tmp) / "harvest_live.json")])
+                self.assertEqual(code, 3)
+                self.assertIn("Уже идёт другой сбор", out.getvalue())
+                self.assertFalse(H.pid_alive(999999999))
+        finally:
+            fake.kill()
+            fake.wait()
+
+    def test_small_target_on_exact_tag_gives_up_sooner(self):
+        server, hits = build_preview_site(previews=6)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                H.harvest(base + "/models/anna", Path(tmp) / "o", max_photos=100, delay=0.01, min_side=300,
+                          min_bytes=1000, allow_local=True, max_pages=300, log=lambda *_: None)
+                pages = []
+                H.harvest(base + "/models/anna", Path(tmp) / "o", max_photos=25, delay=0.01, min_side=300,
+                          min_bytes=1000, allow_local=True, max_pages=2000, exact_tag=True, tags=True,
+                          log=pages.append)
+                self.assertLess(len(pages), 200)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
 class PreviewClickTests(unittest.TestCase):
     def test_second_run_skips_downloaded_galleries_without_opening_them(self):
         server, hits = build_preview_site(previews=7)

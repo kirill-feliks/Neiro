@@ -1535,6 +1535,55 @@ class HarvestPanelTests(unittest.TestCase):
         self.app.store.db.close()
         self.tmp.cleanup()
 
+    def test_harvest_left_by_old_panel_is_adopted_not_doubled_and_can_be_stopped(self):
+        import sys as _sys
+        fake = APP.subprocess.Popen([_sys.executable, "-c", "import time; time.sleep(30)", "neiro_harvest.py"])
+        for _ in range(100):                      # дождаться exec: до него в cmdline ещё родитель
+            if APP._harvest_module().pid_alive(fake.pid):
+                break
+            time.sleep(0.05)
+        try:
+            folder = Path(self.app.db_path).parent
+            (folder / "harvest.pid").write_text(str(fake.pid), encoding="utf-8")
+            (folder / "harvest_live.json").write_text(json.dumps(
+                {"started": time.time() - 60, "target": 100, "sites": {"a": {"saved": 30}}}), encoding="utf-8")
+            with mock.patch.object(APP.subprocess, "Popen") as popen:
+                self.assertIn("уже идёт", self.panel.harvest_start({"links": "https://a.example/x"}))
+            popen.assert_not_called()
+            state = self.panel.harvest_state()
+            self.assertTrue(state["running"])
+            self.assertIn("Скачано 30 из 100", state["text"])
+            self.assertIn("остановлен", self.panel.harvest_stop())
+            fake.wait(timeout=10)
+        finally:
+            if fake.poll() is None:
+                fake.kill()
+                fake.wait()
+
+    def test_speed_never_negative_when_counter_restarts(self):
+        folder = Path(self.app.db_path).parent
+        live = folder / "harvest_live.json"
+        self.panel.harvest = {"proc": mock.Mock(), "live": live, "samples": []}
+        now = time.time()
+        live.write_text(json.dumps({"started": now - 100, "sites": {"a": {"saved": 5000}}}), encoding="utf-8")
+        self.panel.harvest["samples"] = [(now - 30, 5000)]
+        self.panel.harvest["run"] = now - 100
+        live.write_text(json.dumps({"started": now - 10, "sites": {"a": {"saved": 10}}}), encoding="utf-8")
+        text = self.panel.harvest_live()
+        self.assertNotIn("-", text.split("фото/мин")[0].split("·")[-1])
+
+    def test_liked_tags_are_remembered_by_name(self):
+        self.panel.tag_list = [{"name": "Redhead", "url": "https://a.example/tag/redhead"},
+                               {"name": "Other", "url": "https://a.example/tag/other"}]
+        self.assertIn("любимых", self.panel.tag_like({"i": 0}))
+        rows = self.panel.tag_rows()
+        self.assertEqual([r[6] for r in rows], [1, 0])
+        self.panel.tag_list = [{"name": "redhead", "url": "https://b.example/c/redhead"}]   # другой сайт
+        self.assertEqual(self.panel.tag_rows()[0][6], 1)
+        self.panel.tag_like({"i": 0})
+        self.assertEqual(self.panel.tag_rows()[0][6], 0)
+        self.assertIn("не найден", self.panel.tag_like({"i": 9}))
+
     def test_bad_input_is_rejected_without_starting_anything(self):
         with mock.patch.object(APP.subprocess, "Popen") as popen:
             self.assertIn("ссылку", self.panel.harvest_start({"links": "ftp://x  file:///etc/passwd", "count": 5}))
@@ -1602,8 +1651,8 @@ class HarvestPanelTests(unittest.TestCase):
         self.assertIn("Найдено тегов: 2", state["text"])
         full = self.panel.status({"tags_rev": 0})
         # после ссылки и числа идут: ваша доля лайков (пока неизвестна), число оценок, флаг «нравится»
-        self.assertEqual(full["tags"], [["X", "https://a.example/tag/x", 5, None, 0, 0],
-                                        ["Y", "https://a.example/tag/y", None, None, 0, 0]])
+        self.assertEqual(full["tags"], [["X", "https://a.example/tag/x", 5, None, 0, 0, 0],
+                                        ["Y", "https://a.example/tag/y", None, None, 0, 0, 0]])
         again = self.panel.status({"tags_rev": full["tags_rev"]})
         self.assertIsNone(again["tags"])                     # список не гоняем по сети, пока он тот же
 
@@ -2091,7 +2140,7 @@ class PhotoTagsPanelTests(unittest.TestCase):
         self.galleries(signal=True)
         stats = APP.tag_stats(self.app)
         shown = self.add(9001, ["sun", "gray", "mystery"])
-        fake = SimpleNamespace(app=self.app, tag_info=lambda: stats)
+        fake = SimpleNamespace(app=self.app, tag_info=lambda: stats, liked_tags=lambda: set())
         line = APP.Panel.photo_tag_line(fake, int(shown, 16))
         self.assertTrue(line.startswith("теги: "))
         self.assertIn("❤sun", line)

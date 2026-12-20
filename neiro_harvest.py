@@ -478,6 +478,64 @@ class Manifest:
         return any(bin(value ^ other).count("1") <= limit for other in self.dhashes)
 
 
+class RunShared:
+    """Общая память всех потоков одного запуска: какие галереи уже открыты, какие фото уже взяты.
+
+    Без неё разные теги одного сайта открывали одну и ту же галерею в разных потоках
+    (дубли, лишний трафик, низкая скорость новых фото)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.galleries: set[tuple[str, str]] = set()
+        self.urls: set[str] = set()
+        self.hashes: set[str] = set()
+        self.dhashes: list[int] = []
+
+    def claim_gallery(self, host: str, path: str) -> bool:
+        """True — галерея наша (никто её ещё не открывал); False — её уже открыл другой поток."""
+        key = (host.lower(), path.rstrip("/"))
+        with self.lock:
+            if key in self.galleries:
+                return False
+            self.galleries.add(key)
+            return True
+
+    def claim_url(self, url: str) -> bool:
+        with self.lock:
+            if url in self.urls:
+                return False
+            self.urls.add(url)
+            return True
+
+    def claim_hash(self, digest: str) -> bool:
+        with self.lock:
+            if digest in self.hashes:
+                return False
+            self.hashes.add(digest)
+            return True
+
+    def claim_dhash(self, value: int, limit: int = 4) -> bool:
+        with self.lock:
+            if any(bin(value ^ other).count("1") <= limit for other in self.dhashes):
+                return False
+            self.dhashes.append(value)
+            return True
+
+
+def pid_alive(pid: int, marker: str = "neiro_harvest") -> bool:
+    """Жив ли процесс pid и это ли наш парсер (pid после перезагрузки мог достаться другой программе)."""
+    try:
+        pid = int(pid)
+        os.kill(pid, 0)
+    except (OSError, ValueError, TypeError):
+        return False
+    try:
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+    except OSError:
+        return True                            # нет /proc (не Linux): считаем живым
+    return marker in cmd
+
+
 # ───────────────────────────── список тегов ─────────────────────────────
 _COUNT_RE = re.compile(r"^(.*?)[\s(\[]*(\d[\d\s.,]*)\s*([kк])?[)\]]*$", re.I)
 _NEXT_WORDS = {"next", "prev", "previous", "»", "«", "›", "‹", "→", "←", "следующая", "назад", "вперёд"}
@@ -665,7 +723,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             min_side=500, min_bytes=30_000, delay=1.0, stay_in_path=True,
             allow_local=False, log=print, fetcher: Fetcher | None = None,
             smart=False, deep=False, best=False, tags=False, per_tag=6, max_tags=30,
-            exact_tag=False, stall_pages=80, workers=1, progress=None) -> dict:
+            exact_tag=False, stall_pages=80, workers=1, progress=None, shared=None) -> dict:
     """Скачать до max_photos картинок. Возвращает счётчики.
 
     tags=True — режим «теги → галереи»: стартовая страница это список тегов/категорий.
@@ -743,8 +801,10 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                         page = page.rsplit("/", 1)[0]
         except OSError:
             continue
-    if exact_tag:
-        stall_pages = max(stall_pages, 400) if stall_pages else 0   # выбранный тег листаем до конца
+    if exact_tag and stall_pages:
+        # выбранный тег листаем глубоко, но терпение по размеру задачи: ради 25 фото
+        # не листать 400 пустых страниц (это и были «17 минут на тег»)
+        stall_pages = max(stall_pages, min(400, max(60, max_photos * 3)))
     gallery_tag: dict[str, str] = {}          # галерея → тег, из которого она открыта
     tag_dry_run: dict[str, int] = {}          # тег → сколько галерей подряд ничего не дали
     def note_dry_gallery(root_of: str):
@@ -876,13 +936,16 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                 ext = os.path.splitext(urllib.parse.urlsplit(image_url).path)[1].lower()
                 if ext and ext not in IMAGE_EXT:
                     continue
+                if shared is not None and not shared.claim_url(image_url):
+                    stats["duplicates"] += 1
+                    continue                      # эту картинку уже взял другой поток
                 if not fetcher.allowed(image_url):
                     stats["robots"] += 1
                     continue
                 attempts += 1
                 result = save_image(fetcher, image_url, page_url, out_dir, manifest,
                                     domain, min_side, min_bytes, stats, smart,
-                                    tags=cur_tags, source_tags=cur_src)
+                                    tags=cur_tags, source_tags=cur_src, shared=shared)
                 if result:
                     log(f"    ✓ {result}")
             idle_pages = 0 if stats["saved"] > saved_before else idle_pages + 1
@@ -961,6 +1024,9 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                         if parts.path.rstrip("/") in done_galleries:
                             stats["known_galleries"] = stats.get("known_galleries", 0) + 1
                             continue                   # эту галерею уже качали раньше: не открываем, листаем дальше
+                        if shared is not None and not shared.claim_gallery(parts.netloc, parts.path):
+                            stats["known_galleries"] = stats.get("known_galleries", 0) + 1
+                            continue                   # её прямо сейчас качает другой поток (из другого тега)
                         taken += 1
                         post_urls.add(link)
                         gallery_root[link] = parts.path.rstrip("/") + "/"
@@ -1075,7 +1141,7 @@ def _keep_best(out_dir, manifest, keep, stats, log, since=0.0):
 
 
 def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_bytes, stats,
-               smart=False, tags=None, source_tags=None):
+               smart=False, tags=None, source_tags=None, shared=None):
     try:
         data, kind = fetcher.image(url, page_url)
     except (urllib.error.URLError, OSError, ValueError):
@@ -1085,7 +1151,7 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
         stats["small"] += 1
         return None
     digest = hashlib.sha256(data).hexdigest()
-    if digest in manifest.hashes:
+    if digest in manifest.hashes or (shared is not None and digest in shared.hashes):
         stats["duplicates"] += 1
         return None
     width = height = None
@@ -1129,6 +1195,10 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
         ext = guessed if guessed in IMAGE_EXT else ".jpg"
         if "image" not in kind.lower():
             stats["broken"] += 1
+            return None
+    if shared is not None:                         # последняя проверка: то же фото у другого потока
+        if not shared.claim_hash(digest) or (value is not None and not shared.claim_dhash(value)):
+            stats["duplicates"] += 1
             return None
     name = f"{domain}_{manifest.count + 1:05d}_{digest[:8]}{ext}"
     target = out_dir / name
@@ -1209,7 +1279,7 @@ def looks_like_tag_index(url: str) -> bool:
 
 def run_one(url, folder, number, depth, pages, side, delay, stay, allow_local,
             smart=True, deep=False, best=False, tags=False, per_tag=6, max_tags=30, exact_tag=False,
-            log=print, stall_pages=80, workers=1, progress=None):
+            log=print, stall_pages=80, workers=1, progress=None, shared=None):
     try:
         return harvest(url, folder, max_photos=number, depth=max(0, min(depth, 6)),
                        max_pages=max(1, min(pages, 2000)), min_side=max(0, side),
@@ -1217,7 +1287,7 @@ def run_one(url, folder, number, depth, pages, side, delay, stay, allow_local,
                        smart=smart, deep=deep, best=best, tags=tags,
                        per_tag=max(0, min(per_tag, 1000)), max_tags=max(0, min(max_tags, 5000)),
                        exact_tag=exact_tag, log=log, stall_pages=stall_pages,
-                       workers=workers, progress=progress)
+                       workers=workers, progress=progress, shared=shared)
     except ValueError as exc:
         print(f"Ошибка: {exc}")
         return {"saved": 0, "folder": str(folder), "pages": 0, "small": 0, "duplicates": 0,
@@ -1353,10 +1423,25 @@ def main(argv=None) -> int:
               "(пауза между запросами к каждому сайту сохраняется).")
     else:
         print(f"Папка для всех фото: {folder}")
+    pid_file = Path(args.stats).with_name("harvest.pid") if args.stats else None
+    if pid_file is not None:
+        try:
+            other = int(pid_file.read_text(encoding="utf-8").split()[0])
+        except (OSError, ValueError, IndexError):
+            other = 0
+        if other and other != os.getpid() and pid_alive(other):
+            print(f"Уже идёт другой сбор (процесс {other}). Два сбора сразу мешают друг другу: "
+                  "остановите его в панели («⏹ Остановить сбор») и запустите снова.")
+            return 3
+        try:
+            pid_file.write_text(str(os.getpid()), encoding="utf-8")
+        except OSError:
+            pid_file = None
+    shared = RunShared()                       # одна память на все потоки этого запуска
     total = {"saved": 0, "errors": 0}
     lock = threading.Lock()
     live = {"started": time.time(), "speed": args.speed, "target": args.max * len(links),
-            "links": len(links), "sites": {}, "done": False}
+            "links": len(links), "sites": {}, "done": False, "pid": os.getpid()}
 
     def write_live():
         if not args.stats:
@@ -1411,7 +1496,7 @@ def main(argv=None) -> int:
                             smart=not args.no_filter, deep=args.deep and not tags, best=args.best,
                             tags=tags, per_tag=args.per_tag, max_tags=args.max_tags,
                             exact_tag=args.exact_tags, log=say, stall_pages=args.stall_pages,
-                            workers=speed["workers"], progress=on_progress)
+                            workers=speed["workers"], progress=on_progress, shared=shared)
             with lock:
                 if not parallel:
                     print_summary(stats)
@@ -1420,13 +1505,21 @@ def main(argv=None) -> int:
                 total["saved"] += stats["saved"]
                 total["errors"] += stats["errors"]
 
-    if parallel:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(MAX_LANES_TOTAL, len(by_site))) as pool:
-            for future in [pool.submit(work, site, items) for site, items in by_site.items()]:
-                future.result()
-    else:
-        for site, items in by_site.items():
-            work(site, items)
+    try:
+        if parallel:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(MAX_LANES_TOTAL, len(by_site))) as pool:
+                for future in [pool.submit(work, site, items) for site, items in by_site.items()]:
+                    future.result()
+        else:
+            for site, items in by_site.items():
+                work(site, items)
+    finally:
+        if pid_file is not None:
+            try:
+                if pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                    pid_file.unlink()
+            except OSError:
+                pass
     stop_writer.set()
     live["done"] = True
     write_live()
