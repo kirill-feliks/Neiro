@@ -562,8 +562,8 @@ MAX_PAGE_TAGS = 40
 SITE_LANES = 3               # выбранные теги одного сайта обходятся в столько потоков одновременно
 # Режимы скорости: пауза между запросами к сайту, параллельные загрузки внутри потока, потоков на сайт.
 SPEEDS = {"polite": {"delay": 1.0, "workers": 1, "lanes": 3},
-          "fast": {"delay": 0.5, "workers": 4, "lanes": 3},
-          "max": {"delay": 0.25, "workers": 8, "lanes": 4}}
+          "fast": {"delay": 0.5, "workers": 4, "lanes": 4},
+          "max": {"delay": 0.25, "workers": 8, "lanes": 6}}
 TAG_DRY_GALLERIES = 5        # столько галерей тега подряд без новых фото — тег считается исчерпанным, идём к следующему
 DRY_TAG_DAYS = 14            # исчерпанный тег в следующих запусках пропускается столько дней
 
@@ -839,8 +839,9 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             candidates = sorted(parser.images, key=lambda row: -row[0])
             if tags and page_url not in post_urls and page_url not in viewer_urls and parser.thumb_links:
                 candidates = [c for c in candidates if c[0] >= 4]        # список превью: сами превью не качаем
-            elif tags and page_url in post_urls and gallery_root.get(page_url) and parser.thumb_links:
-                # галерея: превью кадров заменяются страницами кадров с крупной версией
+            elif parser.preview_imgs:
+                # картинка внутри ссылки на другую страницу — это превью (кадра, похожей галереи, «ещё»):
+                # само превью не качаем, крупная версия берётся со страницы, куда ведёт ссылка
                 candidates = [c for c in candidates if c[1] not in parser.preview_imgs or c[0] >= 4]
             if fetcher.workers > 1:            # фото этой страницы качаются параллельно
                 limit = 2 if page_url in viewer_urls else fetcher.workers * 2

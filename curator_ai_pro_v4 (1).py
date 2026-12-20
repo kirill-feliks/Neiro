@@ -4166,7 +4166,7 @@ function tagCount(){const n=tagChecks().filter(c=>c.checked).length;$('h_tag_n')
 function renderTags(list){
  tagsData=list;const box=$('h_taglist');box.textContent='';
  list.forEach((t,i)=>{const row=document.createElement('label');row.style.display='block';row.style.padding='3px 0';
-  const cb=document.createElement('input');cb.type='checkbox';cb.dataset.url=t[1];cb.onchange=tagCount;
+  const cb=document.createElement('input');cb.type='checkbox';cb.dataset.url=t[1];cb.dataset.i=i;cb.onchange=tagCount;
   cb.dataset.liked=t[5]?'1':'';
   const taste=(t[3]!==null&&t[3]!==undefined)?'  '+(t[5]?'❤':'')+t[3]+'% ('+t[4]+' оц.)':'';
   row.appendChild(cb);row.appendChild(document.createTextNode(' '+(i+1)+'. '+t[0]+(t[2]?' ('+t[2]+')':'')+taste));box.appendChild(row)});
@@ -4195,9 +4195,9 @@ $('h_tag_top').onclick=()=>{tagChecks().forEach((c,i)=>c.checked=i<20);tagCount(
 $('h_tag_taste').onclick=()=>{const boxes=tagChecks();boxes.forEach(c=>c.checked=c.dataset.liked==='1');
  if(!boxes.some(c=>c.checked))$('h_tag_n').textContent='Пока нет тегов, которые вам нравятся: оцените фото из парсера (теги сохраняются сами).';
  else tagCount()};
-$('h_go_tags').onclick=()=>{const urls=tagChecks().filter(c=>c.checked).map(c=>c.dataset.url);
- if(!urls.length){$('h_tag_n').textContent='Отметьте хотя бы один тег.';return}
- call('/act',{mode,act:'harvest',links:urls.join(' '),exact:true,count:Number($('h_count').value),per_tag:Number($('h_per').value),speed:$('h_speed').value,after:$('h_after').checked})};
+$('h_go_tags').onclick=()=>{const idx=tagChecks().filter(c=>c.checked).map(c=>Number(c.dataset.i));
+ if(!idx.length){$('h_tag_n').textContent='Отметьте хотя бы один тег.';return}
+ call('/act',{mode,act:'harvest',tag_idx:idx,exact:true,count:Number($('h_count').value),per_tag:Number($('h_per').value),speed:$('h_speed').value,after:$('h_after').checked})};
 $('h_start').onclick=()=>call('/act',{mode,act:'harvest',links:$('h_links').value,count:Number($('h_count').value),tags:Number($('h_tags').value),per_tag:Number($('h_per').value),speed:$('h_speed').value,after:$('h_after').checked});
 $('h_stop').onclick=()=>call('/act',{mode,act:'harvest-stop'});
 $('best_top').onchange=()=>call('/next',{mode:'best',best_top:Number($('best_top').value)});
@@ -4292,7 +4292,7 @@ class Panel:
             pass
         try:
             saved = json.loads((Path(app.db_path).parent / "tags.json").read_text(encoding="utf-8"))
-            self.tag_list, self.tags_rev = list(saved.get("tags", []))[:800], 1
+            self.tag_list, self.tags_rev = list(saved.get("tags", []))[:5000], 1
         except (OSError, ValueError, AttributeError):
             pass
         self.done, self.fresh = "", False
@@ -4406,7 +4406,7 @@ class Panel:
         return True
 
     # ── сбор фото с сайтов (отдельный процесс, базу не трогает: можно параллельно с обучением) ──
-    HARVEST_LINKS = 200
+    HARVEST_LINKS = 5000
 
     def harvest_running(self):
         proc = (self.harvest or {}).get("proc")
@@ -4416,7 +4416,12 @@ class Panel:
         if self.harvest_running():
             return "Сбор фото уже идёт. Дождитесь окончания или нажмите «Остановить»."
         links = []
-        for raw in re.split(r"[\s,;]+", str(data.get("links", ""))):
+        raw_links = re.split(r"[\s,;]+", str(data.get("links", "")))
+        if isinstance(data.get("tag_idx"), list):        # выбранные теги: номера в найденном списке
+            for i in data["tag_idx"]:
+                if isinstance(i, int) and 0 <= i < len(self.tag_list):
+                    raw_links.append(str(self.tag_list[i].get("url", "")))
+        for raw in raw_links:
             if raw.startswith(("http://", "https://")) and raw not in links:
                 links.append(raw)
         if not links:
@@ -4444,7 +4449,9 @@ class Panel:
             live_path.unlink()
         except OSError:
             pass
-        command = [sys.executable, "-u", str(script), *links, "--max", str(number), "--best",
+        links_file = folder / "harvest_links.txt"         # тысячи ссылок: через файл, не через командную строку
+        links_file.write_text("\n".join(links) + "\n", encoding="utf-8")
+        command = [sys.executable, "-u", str(script), "--list", str(links_file), "--max", str(number), "--best",
                    "--root", str(self.app.source), "--known", str(known_file),
                    "--speed", speed, "--stats", str(live_path)]
         for key, flag in (("tags", "--max-tags"), ("per_tag", "--per-tag")):
@@ -4542,7 +4549,7 @@ class Panel:
             self.harvest = None
             try:
                 saved = json.loads(Path(target).read_text(encoding="utf-8"))
-                self.tag_list, self.tags_rev = list(saved.get("tags", []))[:800], self.tags_rev + 1
+                self.tag_list, self.tags_rev = list(saved.get("tags", []))[:5000], self.tags_rev + 1
             except (OSError, ValueError, TypeError):
                 self.tag_list = []
             text = (f"Найдено тегов: {len(self.tag_list)}. Отметьте нужные и нажмите «Собрать выбранные»."
@@ -5683,8 +5690,18 @@ def serve(app, args):
             if not ok or route not in actions:
                 return self.send_error(403)
             try:
-                size = min(int(self.headers.get("Content-Length", 0)), 4096)
-                data = json.loads(self.rfile.read(size))
+                size = int(self.headers.get("Content-Length", 0))
+                if size > 4_000_000:
+                    return self.send_error(413)
+                body = b""
+                while len(body) < size:              # тело может прийти частями
+                    piece = self.rfile.read(size - len(body))
+                    if not piece:
+                        break
+                    body += piece
+                if len(body) < size:                  # браузер оборвал запрос: тихо, без ошибки в консоли
+                    return
+                data = json.loads(body)
                 with lock:
                     try:
                         result = actions[route](data)

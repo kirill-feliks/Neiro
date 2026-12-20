@@ -1549,8 +1549,9 @@ class HarvestPanelTests(unittest.TestCase):
                                             "count": 99999})
         command = popen.call_args[0][0]
         self.assertIn("Сбор запущен", msg)
-        self.assertEqual(command.count("https://a.example/x"), 1)           # без повторов ссылок
-        self.assertIn("https://b.example/y", command)
+        listed = Path(command[command.index("--list") + 1]).read_text(encoding="utf-8").split()
+        self.assertEqual(listed.count("https://a.example/x"), 1)            # без повторов ссылок
+        self.assertIn("https://b.example/y", listed)
         self.assertEqual(command[command.index("--max") + 1], "50000")       # потолок количества
         self.assertEqual(command[command.index("--speed") + 1], "polite")    # по умолчанию вежливо
         self.assertIn("--stats", command)
@@ -1612,13 +1613,17 @@ class HarvestPanelTests(unittest.TestCase):
     def test_selected_tags_start_exact_harvest_without_deep(self):
         with mock.patch.object(APP.subprocess, "Popen") as popen:
             popen.return_value = mock.Mock(poll=lambda: None)
-            self.panel.harvest_start({"links": "https://a.example/tag/x https://a.example/tag/y",
-                                      "count": 300, "exact": True, "per_tag": 20})
+            self.panel.tag_list = [{"name": "x", "url": "https://a.example/tag/x"},
+                                   {"name": "y", "url": "https://a.example/tag/y"},
+                                   {"name": "z", "url": "https://a.example/tag/z"}]
+            self.panel.harvest_start({"tag_idx": [0, 1, 99, "2"], "count": 300, "exact": True, "per_tag": 20})
         command = popen.call_args[0][0]
+        listed = Path(command[command.index("--list") + 1]).read_text(encoding="utf-8").split()
+        self.assertEqual(listed, ["https://a.example/tag/x", "https://a.example/tag/y"])   # мусор отброшен
         self.assertIn("--exact-tags", command)
         self.assertNotIn("--deep", command)
         self.assertEqual(command[command.index("--per-tag") + 1], "20")
-        self.assertIn("https://a.example/tag/y", command)
+
 
     def test_second_start_while_running_is_refused_and_stop_works(self):
         fake = mock.Mock()
