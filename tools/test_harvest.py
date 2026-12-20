@@ -577,7 +577,7 @@ class ViewerPageTests(unittest.TestCase):
             stats = H.harvest(self.base + "/tag/", out, stall_pages=2, **kwargs)
         self.assertEqual(stats["saved"], 0)
         self.assertLessEqual(stats["pages"], 3)
-        self.assertTrue(any("перехожу дальше" in str(x) for x in lines))
+        self.assertTrue(any("перехожу дальше" in str(x) or "скачанных раньше" in str(x) for x in lines))
 
     def test_similar_galleries_are_not_followed(self):
         self.run_it()
@@ -642,9 +642,9 @@ class ExhaustedTagTests(unittest.TestCase):
                 self.assertEqual(again["saved"], 0)
                 opened = [h for h in hits if h.startswith("/g/o")]
                 self.assertLessEqual(len(opened), H.TAG_DRY_GALLERIES + 1)      # остальные галереи не открывались
-                self.assertTrue(any("исчерпан" in str(x) for x in lines))
-                remembered = json.loads((out / "dry_tags.json").read_text(encoding="utf-8"))
-                self.assertIn("old", remembered)
+                # галереи из журнала прошлого запуска даже не открываются
+                self.assertEqual(opened, [])
+                self.assertTrue(any("скачанных раньше" in str(x) for x in lines))
                 # третий запуск: исчерпанный тег пропускается сразу
                 hits.clear()
                 H.harvest(base + "/tag/", out, log=lambda *_: None, **kwargs)
@@ -741,6 +741,27 @@ class SpeedModeTests(unittest.TestCase):
 
 
 class PreviewClickTests(unittest.TestCase):
+    def test_second_run_skips_downloaded_galleries_without_opening_them(self):
+        server, hits = build_preview_site(previews=7)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "out"
+                kw = dict(max_photos=100, delay=0, min_side=300, min_bytes=1000, allow_local=True,
+                          max_pages=300, stall_pages=0)
+                first = H.harvest(base + "/models/anna", out, log=lambda *_: None, **kw)
+                self.assertEqual(first["saved"], 14)
+                hits.clear()
+                lines = []
+                again = H.harvest(base + "/models/anna", out, log=lines.append, **kw)
+                self.assertEqual(again["saved"], 0)
+                self.assertEqual(again.get("known_galleries"), 7)
+                self.assertFalse([h for h in hits if h.startswith("/set/")])
+                self.assertTrue(any("скачанных раньше" in str(x) for x in lines))
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_any_preview_page_is_opened_and_only_full_photos_are_saved(self):
         server, hits = build_preview_site()
         base = f"http://127.0.0.1:{server.server_address[1]}"

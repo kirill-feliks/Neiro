@@ -4283,6 +4283,7 @@ class Panel:
         self.tag_list, self.tags_rev = [], 0
         self.after_harvest = False
         self.thumbs_proc, self.thumbs_out = None, None
+        self.harvest_last = ""
         self._tag_cache = None
         self.grid_items, self.grid_serial, self.grid_done = {}, 1000000, []
         try:
@@ -4438,6 +4439,7 @@ class Panel:
         (folder / "logs").mkdir(parents=True, exist_ok=True)
         log_path = folder / "logs" / "harvest.log"
         live_path = folder / "harvest_live.json"
+        self.harvest_last, self.thumbs_proc = "", None      # новый сбор: старые итоги не показываем
         try:
             live_path.unlink()
         except OSError:
@@ -4527,7 +4529,8 @@ class Panel:
     def harvest_state(self):
         """Статус сбора; по окончании сам запускает скан, чтобы новая папка появилась в списке."""
         if not self.harvest:
-            return {"running": False, "text": self.thumbs_state()}
+            text = " ".join(x for x in (self.harvest_last, self.thumbs_state()) if x)
+            return {"running": False, "text": text}
         if self.harvest_running():
             live = self.harvest_live()
             return {"running": True, "text": live or self.harvest_tail() or "запускаю…"}
@@ -4549,6 +4552,7 @@ class Panel:
         self.harvest = None
         self.done = ("✅ Сбор фото завершён. " if code == 0 else "⚠ Сбор фото завершился с ошибкой. ") + \
                     (summary or tail) + " Ищу новые фото в галерее…"
+        self.harvest_last = ("Последний сбор: " + (summary or tail)) if (summary or tail) else ""
         self.start("scan")
         if after:
             self.after_harvest = True             # после скана: рейтинг + архив миниатюр для Colab

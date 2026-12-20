@@ -725,6 +725,24 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     if exact_tag and slug_tag(start) in dry_tags:
         log(f"  Тег «{slug_tag(start)}» был исчерпан раньше; вы выбрали его снова, проверяю заново.")
         dry_tags.pop(slug_tag(start), None)
+    # Галереи, из которых фото уже скачаны (по журналам этого сайта): их не открываем, а идём глубже в тег.
+    done_galleries: set[str] = set()
+    site_root = out_dir.parent if out_dir.name.startswith("part") else out_dir
+    for journal in [site_root / MANIFEST, *site_root.glob("part*/" + MANIFEST)]:
+        try:
+            with journal.open(encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        page = urllib.parse.urlsplit(json.loads(line).get("page") or "").path.rstrip("/")
+                    except (ValueError, AttributeError):
+                        continue
+                    while page.count("/") >= 2:
+                        done_galleries.add(page)
+                        page = page.rsplit("/", 1)[0]
+        except OSError:
+            continue
+    if exact_tag:
+        stall_pages = max(stall_pages, 400) if stall_pages else 0   # выбранный тег листаем до конца
     gallery_tag: dict[str, str] = {}          # галерея → тег, из которого она открыта
     tag_dry_run: dict[str, int] = {}          # тег → сколько галерей подряд ничего не дали
     def note_dry_gallery(root_of: str):
@@ -733,7 +751,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             return
         counted_dry.add(root_of)
         tag_dry_run[tag_key] = tag_dry_run.get(tag_key, 0) + 1
-        if tag_dry_run[tag_key] >= TAG_DRY_GALLERIES and tag_key not in dry_tags:
+        if tag_dry_run[tag_key] >= TAG_DRY_GALLERIES and tag_key not in dry_tags and not exact_tag:
             dry_tags[tag_key] = time.time()
             log(f"    (тег «{tag_key}» исчерпан: {TAG_DRY_GALLERIES} галерей подряд без новых фото. "
                 "Перехожу к другому тегу.)")
@@ -936,8 +954,11 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                             continue                   # это другой тег/страница списка, не галерея
                         if per_tag and taken >= per_tag:      # 0 = все галереи тега
                             break
-                        taken += 1
                         seen_pages.add(link)
+                        if parts.path.rstrip("/") in done_galleries:
+                            stats["known_galleries"] = stats.get("known_galleries", 0) + 1
+                            continue                   # эту галерею уже качали раньше: не открываем, листаем дальше
+                        taken += 1
                         post_urls.add(link)
                         gallery_root[link] = parts.path.rstrip("/") + "/"
                         if page_source_tag:
@@ -980,6 +1001,8 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
         log("\nОстановлено вручную — то, что скачано, сохранено.")
     finally:
         fetcher.close()
+    if stats.get("known_galleries"):
+        log(f"  Пропущено галерей, скачанных раньше: {stats['known_galleries']} (не открывались).")
     if fetcher.slowed:
         log(f"  Сайт просил притормозить (ответ 429/503): пауза увеличена до {fetcher.delay:.1f} с.")
     if smart:
