@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import http.server
 import json
+import time
+import contextlib
 import importlib.util
 import io
 import random
@@ -653,7 +655,7 @@ class ExhaustedTagTests(unittest.TestCase):
 
 
 
-def build_preview_site(previews=8):
+def build_preview_site(previews=8, latency=0.0):
     """Категория с КРУПНЫМИ превью (900 px): их нельзя качать, нужно открыть каждое и взять фото изнутри."""
     def page(body):
         return ("text/html", f"<html><body>{body}</body></html>".encode())
@@ -674,6 +676,8 @@ def build_preview_site(previews=8):
 
         def do_GET(self):
             hits.append(self.path)
+            if latency:
+                time.sleep(latency)
             item = files.get(self.path.split("?")[0])
             if not item:
                 self.send_error(404)
@@ -687,6 +691,53 @@ def build_preview_site(previews=8):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, hits
+
+
+class SpeedModeTests(unittest.TestCase):
+    def test_parallel_downloads_are_faster_and_get_the_same_photos(self):
+        results = {}
+        for workers in (1, 6):
+            server, _hits = build_preview_site(previews=6, latency=0.25)
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    started = time.time()
+                    stats = H.harvest(base + "/models/anna", Path(tmp) / "o", max_photos=100, delay=0.01,
+                                      min_side=300, min_bytes=1000, allow_local=True, max_pages=300,
+                                      log=lambda *_: None, stall_pages=0, workers=workers)
+                    results[workers] = (time.time() - started, stats["saved"])
+            finally:
+                server.shutdown()
+                server.server_close()
+        self.assertEqual(results[1][1], results[6][1])
+        self.assertEqual(results[1][1], 12)
+        self.assertLess(results[6][0], results[1][0] * 0.7, results)
+
+    def test_live_stats_file_and_speed_flag(self):
+        server, _hits = build_preview_site(previews=6)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                live = Path(tmp) / "live.json"
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = H.main([base + "/models/anna", "--allow-local", "--speed", "fast", "--delay", "0.2",
+                                   "--root", tmp, "--max", "50", "--min-side", "300", "--stats", str(live)])
+                self.assertEqual(code, 0)
+                data = json.loads(live.read_text(encoding="utf-8"))
+                self.assertTrue(data["done"])
+                self.assertEqual(data["speed"], "fast")
+                self.assertEqual(sum(v["saved"] for v in data["sites"].values()), 12)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_site_asking_to_slow_down_is_respected(self):
+        fetcher = H.Fetcher(0.25, True)
+        rules = H.urllib.robotparser.RobotFileParser()
+        rules.parse(["User-agent: *", "Crawl-delay: 3", "Allow: /"])
+        fetcher._robots["http://x.test"] = rules
+        self.assertTrue(fetcher.allowed("http://x.test/a"))
+        self.assertGreaterEqual(fetcher.delay, 3)
 
 
 class PreviewClickTests(unittest.TestCase):

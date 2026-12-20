@@ -160,10 +160,16 @@ class PageParser(HTMLParser):
 
 # ───────────────────────────── сетевое ─────────────────────────────
 class Fetcher:
-    def __init__(self, delay: float, allow_local: bool, timeout: float = 20.0):
+    def __init__(self, delay: float, allow_local: bool, timeout: float = 20.0, workers: int = 1):
         self.delay, self.allow_local, self.timeout = delay, allow_local, timeout
         self._last = 0.0
         self.retry_scale = 1.0
+        self._lock = threading.Lock()
+        self.workers = max(1, int(workers))
+        self._pool = None
+        self._pending: dict = {}             # заранее запущенные загрузки (страницы и фото)
+        self._plock = threading.Lock()
+        self.slowed = False
         self._robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
 
     def _check_host(self, url: str):
@@ -197,16 +203,25 @@ class Fetcher:
             except (urllib.error.URLError, OSError, ValueError):
                 self._robots[origin] = None
         rules = self._robots[origin]
+        if rules and not getattr(rules, "_neiro_cd", False):
+            rules._neiro_cd = True
+            try:
+                wanted = rules.crawl_delay(USER_AGENT)
+            except Exception:
+                wanted = None
+            if wanted:
+                self.delay = max(self.delay, min(float(wanted), 30.0))   # сайт просит паузу — соблюдаем
         if rules is False:
             return False
         return True if rules is None else rules.can_fetch(USER_AGENT, url)
 
     def _get(self, url, limit, referer=None, check_robots=True, want_image=False):
         self._check_host(url)
-        wait = self.delay - (time.monotonic() - self._last)
-        if wait > 0:
-            time.sleep(wait)
-        self._last = time.monotonic()
+        with self._lock:                       # пауза между запросами общая для всех параллельных загрузок
+            wait = self.delay - (time.monotonic() - self._last)
+            if wait > 0:
+                time.sleep(wait)
+            self._last = time.monotonic()
         headers = {"User-Agent": USER_AGENT,
                    "Accept": "image/*,*/*;q=0.5" if want_image else "text/html,*/*;q=0.5"}
         if referer:
@@ -222,6 +237,9 @@ class Fetcher:
                     data = response.read(limit + 1)
                 break
             except urllib.error.HTTPError as exc:
+                if exc.code in (429, 503):
+                    self.delay = min(max(self.delay * 2, 0.5), 5.0)   # сайт просит притормозить
+                    self.slowed = True
                 if exc.code not in (429, 500, 502, 503, 504) or attempt == 2:
                     raise
                 try:
@@ -237,14 +255,53 @@ class Fetcher:
             raise ValueError("слишком большой ответ")
         return data, kind
 
+    def _prefetch(self, key, call, room=3):
+        with self._plock:
+            if self.workers <= 1 or key in self._pending or len(self._pending) >= self.workers * room:
+                return
+            if self._pool is None:
+                self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.workers)
+            self._pending[key] = self._pool.submit(call)
+
+    def prefetch_page(self, url, then=None):
+        """then(html) → список (картинка, страница): их загрузка начнётся сразу, как придёт страница."""
+        def job():
+            got = self._get(url, MAX_PAGE_BYTES)
+            if then is not None:
+                try:
+                    for image_url in then(got[0].decode("utf-8", "replace")):
+                        if self.allowed(image_url):
+                            self.prefetch_image(image_url, url, room=5)
+                except Exception:
+                    pass
+            return got
+        self._prefetch(("p", url), job)
+
+    def prefetch_image(self, url, referer, room=3):
+        self._prefetch(("i", url), lambda: self._get(url, MAX_IMAGE_BYTES, referer=referer, want_image=True), room)
+
+    def _take(self, key):
+        with self._plock:
+            future = self._pending.pop(key, None)
+        return future.result() if future is not None else None
+
+    def close(self):
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
+        with self._plock:
+            self._pending.clear()
+
     def page(self, url):
-        data, kind = self._get(url, MAX_PAGE_BYTES)
+        got = self._take(("p", url))
+        data, kind = got if got is not None else self._get(url, MAX_PAGE_BYTES)
         if "html" not in kind.lower() and b"<html" not in data[:2000].lower():
             return None
         return data.decode("utf-8", "replace")
 
     def image(self, url, referer):
-        data, kind = self._get(url, MAX_IMAGE_BYTES, referer=referer, want_image=True)
+        got = self._take(("i", url))
+        data, kind = got if got is not None else self._get(url, MAX_IMAGE_BYTES, referer=referer, want_image=True)
         return data, kind
 
 
@@ -503,6 +560,10 @@ TAG_SEGMENTS = {"tag", "tags", "category", "categories", "cat", "genre", "niche"
 DRY_GALLERY_PAGES = 2        # столько страниц/кадров галереи без единого нового фото — и она считается скачанной
 MAX_PAGE_TAGS = 40
 SITE_LANES = 3               # выбранные теги одного сайта обходятся в столько потоков одновременно
+# Режимы скорости: пауза между запросами к сайту, параллельные загрузки внутри потока, потоков на сайт.
+SPEEDS = {"polite": {"delay": 1.0, "workers": 1, "lanes": 3},
+          "fast": {"delay": 0.5, "workers": 4, "lanes": 3},
+          "max": {"delay": 0.25, "workers": 8, "lanes": 4}}
 TAG_DRY_GALLERIES = 5        # столько галерей тега подряд без новых фото — тег считается исчерпанным, идём к следующему
 DRY_TAG_DAYS = 14            # исчерпанный тег в следующих запусках пропускается столько дней
 
@@ -578,11 +639,32 @@ def final_tags(rows: list[dict]) -> dict[str, list[str]]:
 
 
 # ───────────────────────────── основной сбор ─────────────────────────────
+def viewer_images(page_url):
+    """Для страницы одного фото: две самые крупные картинки (их можно качать сразу, вместе со страницей)."""
+    def pick(html):
+        parser = PageParser()
+        try:
+            parser.feed(html)
+        except Exception:
+            return []
+        base = clean_url(page_url, parser.base) if parser.base else page_url
+        out = []
+        for _p, raw in sorted(parser.images, key=lambda row: -row[0]):
+            link = clean_url(base, raw)
+            ext = os.path.splitext(urllib.parse.urlsplit(link or "").path)[1].lower()
+            if link and (not ext or ext in IMAGE_EXT) and link not in out:
+                out.append(link)
+            if len(out) >= 2:
+                break
+        return out
+    return pick
+
+
 def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages=60,
             min_side=500, min_bytes=30_000, delay=1.0, stay_in_path=True,
             allow_local=False, log=print, fetcher: Fetcher | None = None,
             smart=False, deep=False, best=False, tags=False, per_tag=6, max_tags=30,
-            exact_tag=False, stall_pages=80) -> dict:
+            exact_tag=False, stall_pages=80, workers=1, progress=None) -> dict:
     """Скачать до max_photos картинок. Возвращает счётчики.
 
     tags=True — режим «теги → галереи»: стартовая страница это список тегов/категорий.
@@ -591,7 +673,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     (2, 3…), но не уходим по «похожим» галереям. Порядок на странице тега — это порядок
     самого сайта (обычно популярное выше); «топ» определяет он и фильтр качества, не вкус.
     """
-    fetcher = fetcher or Fetcher(delay, allow_local)
+    fetcher = fetcher or Fetcher(delay, allow_local, workers=workers)
     start = clean_url(start_url, start_url)
     if not start:
         raise ValueError("Нужна ссылка вида https://сайт/путь")
@@ -680,6 +762,10 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                 stats["robots"] += 1
                 log(f"  robots.txt запрещает: {page_url}")
                 continue
+            if fetcher.workers > 1:            # пока разбираем эту страницу, следующие уже грузятся
+                for ahead, _lvl in list(queue)[:fetcher.workers * 2]:
+                    if gallery_root.get(ahead) not in dry_galleries and fetcher.allowed(ahead):
+                        fetcher.prefetch_page(ahead, viewer_images(ahead) if ahead in viewer_urls or ahead in post_urls else None)
             try:
                 html = fetcher.page(page_url)
             except (urllib.error.URLError, OSError, ValueError) as exc:
@@ -738,6 +824,20 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             elif tags and page_url in post_urls and gallery_root.get(page_url) and parser.thumb_links:
                 # галерея: превью кадров заменяются страницами кадров с крупной версией
                 candidates = [c for c in candidates if c[1] not in parser.preview_imgs or c[0] >= 4]
+            if fetcher.workers > 1:            # фото этой страницы качаются параллельно
+                limit = 2 if page_url in viewer_urls else fetcher.workers * 2
+                queued = 0
+                for _priority, raw in candidates:
+                    if queued >= limit:
+                        break
+                    image_url = clean_url(base or page_url, raw)
+                    if not image_url or image_url in tried_images or (smart and image_url in junk_urls):
+                        continue
+                    ext = os.path.splitext(urllib.parse.urlsplit(image_url).path)[1].lower()
+                    if (ext and ext not in IMAGE_EXT) or not fetcher.allowed(image_url):
+                        continue
+                    fetcher.prefetch_image(image_url, page_url)
+                    queued += 1
             attempts = 0
             for _priority, raw in candidates:
                 if stats["saved"] >= target:
@@ -765,6 +865,8 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                 if result:
                     log(f"    ✓ {result}")
             idle_pages = 0 if stats["saved"] > saved_before else idle_pages + 1
+            if progress:
+                progress(stats)
             root_of = gallery_root.get(page_url)
             if tags and root_of and (page_url in post_urls or page_url in viewer_urls):
                 done = gallery_progress.setdefault(root_of, [0, 0])
@@ -876,6 +978,10 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                     note_dry_gallery(root_now)
     except KeyboardInterrupt:
         log("\nОстановлено вручную — то, что скачано, сохранено.")
+    finally:
+        fetcher.close()
+    if fetcher.slowed:
+        log(f"  Сайт просил притормозить (ответ 429/503): пауза увеличена до {fetcher.delay:.1f} с.")
     if smart:
         _move_site_chrome(out_dir, manifest, page_hits, stats, log)
     if best:
@@ -1075,14 +1181,15 @@ def looks_like_tag_index(url: str) -> bool:
 
 def run_one(url, folder, number, depth, pages, side, delay, stay, allow_local,
             smart=True, deep=False, best=False, tags=False, per_tag=6, max_tags=30, exact_tag=False,
-            log=print, stall_pages=80):
+            log=print, stall_pages=80, workers=1, progress=None):
     try:
         return harvest(url, folder, max_photos=number, depth=max(0, min(depth, 6)),
                        max_pages=max(1, min(pages, 2000)), min_side=max(0, side),
-                       delay=max(0.5, delay), stay_in_path=stay, allow_local=allow_local,
+                       delay=max(0.2, delay), stay_in_path=stay, allow_local=allow_local,
                        smart=smart, deep=deep, best=best, tags=tags,
                        per_tag=max(0, min(per_tag, 1000)), max_tags=max(0, min(max_tags, 5000)),
-                       exact_tag=exact_tag, log=log, stall_pages=stall_pages)
+                       exact_tag=exact_tag, log=log, stall_pages=stall_pages,
+                       workers=workers, progress=progress)
     except ValueError as exc:
         print(f"Ошибка: {exc}")
         return {"saved": 0, "folder": str(folder), "pages": 0, "small": 0, "duplicates": 0,
@@ -1126,7 +1233,7 @@ def run_list_tags(links, args) -> int:
         print("Ошибка: нужна ссылка на раздел с тегами, например https://сайт/tag/")
         return 1
     try:
-        tags = list_tags(links[0], delay=max(0.5, args.delay), allow_local=args.allow_local)
+        tags = list_tags(links[0], delay=max(0.5, args.delay or 1.0), allow_local=args.allow_local)
     except ValueError as exc:
         print(f"Ошибка: {exc}")
         return 1
@@ -1148,7 +1255,10 @@ def main(argv=None) -> int:
     parser.add_argument("--pages", type=int, default=60, help="максимум страниц (до 2000)")
     parser.add_argument("--min-side", type=int, default=None,
                         help="минимальная сторона, px (500; в режиме тегов 800: только крупные кадры)")
-    parser.add_argument("--delay", type=float, default=1.0, help="пауза между запросами, сек")
+    parser.add_argument("--delay", type=float, default=None, help="пауза между запросами, сек")
+    parser.add_argument("--speed", choices=sorted(SPEEDS), default="polite",
+                        help="polite — вежливо, fast — быстро, max — максимум (выше риск блокировки по IP)")
+    parser.add_argument("--stats", help="файл JSON с живой статистикой (для панели)")
     parser.add_argument("--whole-site", action="store_true",
                         help="ходить по всему сайту, а не только по этой категории")
     parser.add_argument("--deep", action="store_true",
@@ -1187,6 +1297,9 @@ def main(argv=None) -> int:
         print(f"Учтено фото вашей галереи (не буду скачивать копии): {known}")
     if not links:
         return interactive(args)
+    speed = SPEEDS[args.speed]
+    if args.delay is None:
+        args.delay = speed["delay"]
     depth, pages, whole = args.depth, args.pages, args.whole_site
     if args.deep:
         depth, pages, whole = max(depth, 4), max(pages, 500), True
@@ -1195,9 +1308,9 @@ def main(argv=None) -> int:
     for number, url in enumerate(links, 1):
         host = urllib.parse.urlsplit(url).netloc.lower()
         key = host
-        if args.exact_tags and not args.out and not args.sequential:
-            # несколько выбранных тегов одного сайта: до SITE_LANES потоков на сайт, у каждого своя пауза
-            lane = lanes[host] = (lanes.get(host, -1) + 1) % SITE_LANES
+        if (args.exact_tags or args.speed != "polite") and not args.out and not args.sequential:
+            # несколько ссылок одного сайта: несколько потоков на сайт, у каждого своя пауза
+            lane = lanes[host] = (lanes.get(host, -1) + 1) % speed["lanes"]
             key = f"{host}#{lane}" if lane else host
         by_site.setdefault(key, []).append((number, url))
     parallel = len(by_site) > 1 and not args.out and not args.sequential
@@ -1214,6 +1327,28 @@ def main(argv=None) -> int:
         print(f"Папка для всех фото: {folder}")
     total = {"saved": 0, "errors": 0}
     lock = threading.Lock()
+    live = {"started": time.time(), "speed": args.speed, "target": args.max * len(links),
+            "links": len(links), "sites": {}, "done": False}
+
+    def write_live():
+        if not args.stats:
+            return
+        with lock:
+            data = json.dumps(live, ensure_ascii=False)
+        try:
+            tmp = Path(args.stats).with_suffix(".tmp")
+            tmp.write_text(data, encoding="utf-8")
+            os.replace(tmp, args.stats)
+        except OSError:
+            pass
+
+    stop_writer = threading.Event()
+
+    def writer():
+        while not stop_writer.wait(2.0):
+            write_live()
+    if args.stats:
+        threading.Thread(target=writer, daemon=True).start()
 
     def work(site, items):
         site_folder = (Path(args.root).expanduser() / "Harvest" / safe_name(site.split("#")[0])) if parallel else folder
@@ -1232,11 +1367,23 @@ def main(argv=None) -> int:
                     f"({'все теги' if not args.max_tags else 'до %d тегов' % args.max_tags}, "
                     f"{'все галереи' if not args.per_tag else 'по %d галерей' % args.per_tag} с каждого тега).")
             side = args.min_side if args.min_side is not None else (800 if tags else 500)
+            key = site.split("#")[0]
+            base_saved = {}
+
+            def on_progress(stats, key=key, base_saved=base_saved, url=url):
+                with lock:
+                    row = live["sites"].setdefault(key, {"saved": 0, "pages": 0, "errors": 0,
+                                                         "duplicates": 0, "small": 0})
+                    prev = base_saved.get(url, {})
+                    for name in ("saved", "pages", "errors", "duplicates", "small"):
+                        row[name] += stats.get(name, 0) - prev.get(name, 0)
+                    base_saved[url] = {n: stats.get(n, 0) for n in ("saved", "pages", "errors", "duplicates", "small")}
             stats = run_one(url, site_folder, args.max, depth, max(pages, 2000) if tags else pages,
                             side, args.delay, True if tags else not whole, args.allow_local,
                             smart=not args.no_filter, deep=args.deep and not tags, best=args.best,
                             tags=tags, per_tag=args.per_tag, max_tags=args.max_tags,
-                            exact_tag=args.exact_tags, log=say, stall_pages=args.stall_pages)
+                            exact_tag=args.exact_tags, log=say, stall_pages=args.stall_pages,
+                            workers=speed["workers"], progress=on_progress)
             with lock:
                 if not parallel:
                     print_summary(stats)
@@ -1252,6 +1399,9 @@ def main(argv=None) -> int:
     else:
         for site, items in by_site.items():
             work(site, items)
+    stop_writer.set()
+    live["done"] = True
+    write_live()
     if len(links) > 1:
         print(f"ИТОГО скачано: {total['saved']} фото")
     return 0 if total["saved"] or not total["errors"] else 1

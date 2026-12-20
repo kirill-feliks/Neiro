@@ -1025,6 +1025,7 @@ def gb_cross_check(feats, y, wt, folds, used, trees):
     return cal, [clamp(cal[0] * x + cal[1]) for x in logits]
 
 
+SERIES_SIMILAR = 0.94           # векторы ближе этого = почти тот же кадр серии (в «Лучших» не подряд)
 EMB_VECS: dict = {}              # отпечаток фото (int) → вектор из нейросети (numpy float32)
 _EMB_COUNT = [-1]
 
@@ -3914,10 +3915,14 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <button id="undo">↩ Отменить</button></div>
 <div class="card" id="progress">
 <div class="card" id="harvest_card"><b>🌐 Сбор фото с сайтов</b>
-<textarea id="h_links" rows="3" placeholder="Ссылки на сайты или категории (по одной в строке)"
+<textarea id="h_links" rows="6" placeholder="Вставьте сколько угодно ссылок, по одной в строке: сайты, категории, теги, модели. Разные сайты качаются одновременно."
  style="width:100%;margin:6px 0;background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:10px;padding:8px;font-size:14px"></textarea>
-<div class="row"><input id="h_count" type="number" min="1" max="5000" value="100" title="Сколько фото оставить с каждой ссылки">
-<button id="h_start" class="yes">🌐 Собрать</button></div>
+<div class="row"><input id="h_count" type="number" min="1" max="50000" value="1000" title="Сколько фото оставить с каждой ссылки">
+<select id="h_speed" style="padding:8px;border-radius:10px;background:#1b2336;color:#e8ecf5;border:1px solid #2b3652">
+<option value="polite">🐢 Вежливо</option><option value="fast" selected>🚀 Быстро</option><option value="max">⚡ Максимум</option></select></div>
+<small>Слева: сколько фото с каждой ссылки. «Максимум» качает в несколько потоков; сайт может временно заблокировать ваш IP. Если сайт просит притормозить, парсер притормозит сам.</small>
+<label style="display:block;margin:4px 0"><input type="checkbox" id="h_after" checked> После сбора: найти новые фото, посчитать рейтинг и подготовить архив для Colab</label>
+<div class="row one"><button id="h_start" class="yes">🌐 Собрать по всем ссылкам</button></div>
 <div class="row"><input id="h_tags" type="number" min="0" max="5000" value="0" title="Сколько тегов обойти (0 = все)">
 <input id="h_per" type="number" min="0" max="1000" value="0" title="Сколько галерей брать с каждого тега (0 = все)"></div>
 <small>Слева: сколько тегов обойти, справа: сколько галерей с каждого тега. 0 = все (для ссылок со списком тегов, например /tag/).</small>
@@ -3927,7 +3932,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div id="h_taglist" style="max-height:240px;overflow:auto;border:1px solid #2b3652;border-radius:10px;padding:6px;font-size:14px"></div>
 <div class="row"><button id="h_go_tags" class="yes">🌐 Собрать выбранные</button></div>
 <small id="h_tag_n"></small></div>
-<div id="h_state" style="font-size:12px;color:#ffc857;min-height:16px"></div>
+<div id="h_state" style="font-size:13px;color:#ffc857;min-height:16px"></div>
 <div class="row"><button id="h_stop">⏹ Остановить сбор</button></div>
 <small>Берёт самые крупные и качественные кадры, без логотипов и дублей (и без фото, которые уже есть в вашей галерее). Потом откройте папку Harvest/… вверху и нажмите «⭐ Лучшие фото».</small></div>
 <div id="auto_card" style="margin-bottom:8px;display:none"></div>
@@ -4192,8 +4197,8 @@ $('h_tag_taste').onclick=()=>{const boxes=tagChecks();boxes.forEach(c=>c.checked
  else tagCount()};
 $('h_go_tags').onclick=()=>{const urls=tagChecks().filter(c=>c.checked).map(c=>c.dataset.url);
  if(!urls.length){$('h_tag_n').textContent='Отметьте хотя бы один тег.';return}
- call('/act',{mode,act:'harvest',links:urls.join(' '),exact:true,count:Number($('h_count').value),per_tag:Number($('h_per').value)})};
-$('h_start').onclick=()=>call('/act',{mode,act:'harvest',links:$('h_links').value,count:Number($('h_count').value),tags:Number($('h_tags').value),per_tag:Number($('h_per').value)});
+ call('/act',{mode,act:'harvest',links:urls.join(' '),exact:true,count:Number($('h_count').value),per_tag:Number($('h_per').value),speed:$('h_speed').value,after:$('h_after').checked})};
+$('h_start').onclick=()=>call('/act',{mode,act:'harvest',links:$('h_links').value,count:Number($('h_count').value),tags:Number($('h_tags').value),per_tag:Number($('h_per').value),speed:$('h_speed').value,after:$('h_after').checked});
 $('h_stop').onclick=()=>call('/act',{mode,act:'harvest-stop'});
 $('best_top').onchange=()=>call('/next',{mode:'best',best_top:Number($('best_top').value)});
 $('best_auto').onchange=()=>call('/next',{mode:'best',best_auto:$('best_auto').checked});
@@ -4276,6 +4281,8 @@ class Panel:
         self.worker, self.pending, self.waiting = None, False, []
         self.autotrain_on = bool(app.store.get("autotrain_on", True))   # кнопка «Автообучение» в панели
         self.tag_list, self.tags_rev = [], 0
+        self.after_harvest = False
+        self.thumbs_proc, self.thumbs_out = None, None
         self._tag_cache = None
         self.grid_items, self.grid_serial, self.grid_done = {}, 1000000, []
         try:
@@ -4347,6 +4354,9 @@ class Panel:
             self.model = load_model(self.app.store)
             self.scores = load_scores(self.app.store)
             self.fresh = True
+            if self.after_harvest and self.job_act == "scores":
+                self.after_harvest = False
+                self.make_thumbs()
             if self.waiting:
                 self.start(*self.waiting.pop(0))
             else:
@@ -4412,9 +4422,10 @@ class Panel:
             return "Вставьте хотя бы одну ссылку, начинающуюся с http:// или https://."
         links = links[:self.HARVEST_LINKS]
         try:
-            number = max(1, min(int(data.get("count", 100)), 5000))
+            number = max(1, min(int(data.get("count", 100)), 50000))
         except (TypeError, ValueError):
             number = 100
+        speed = data.get("speed") if data.get("speed") in ("polite", "fast", "max") else "polite"
         script = Path(__file__).resolve().parent / "neiro_harvest.py"
         if not script.is_file():
             return "Не найден neiro_harvest.py рядом с панелью. Выполните git pull."
@@ -4426,8 +4437,14 @@ class Panel:
         known_file.write_text("\n".join(sorted(h for h in known if h)) + "\n", encoding="utf-8")
         (folder / "logs").mkdir(parents=True, exist_ok=True)
         log_path = folder / "logs" / "harvest.log"
+        live_path = folder / "harvest_live.json"
+        try:
+            live_path.unlink()
+        except OSError:
+            pass
         command = [sys.executable, "-u", str(script), *links, "--max", str(number), "--best",
-                   "--root", str(self.app.source), "--known", str(known_file)]
+                   "--root", str(self.app.source), "--known", str(known_file),
+                   "--speed", speed, "--stats", str(live_path)]
         for key, flag in (("tags", "--max-tags"), ("per_tag", "--per-tag")):
             try:
                 value = max(0, min(int(data.get(key, 0)), 5000))
@@ -4444,9 +4461,31 @@ class Panel:
                                     stderr=subprocess.STDOUT)
         finally:
             log.close()
-        self.harvest = {"proc": proc, "log": log_path, "count": number, "links": len(links)}
-        return (f"Сбор запущен: {len(links)} ссыл., до {number} фото с каждой, без дублей "
+        self.harvest = {"proc": proc, "log": log_path, "count": number, "links": len(links),
+                        "live": live_path, "samples": [], "after": bool(data.get("after", True))}
+        names = {"polite": "вежливо", "fast": "быстро", "max": "максимум"}
+        return (f"Сбор запущен ({names[speed]}): {len(links)} ссыл., до {number} фото с каждой, без дублей "
                 "(в том числе уже имеющихся у вас). Идёт в фоне, можно продолжать оценивать.")
+
+    def make_thumbs(self):
+        """Архив миниатюр новых фото для Colab (векторы нейросети). Оригиналы только читаются."""
+        script = Path(__file__).resolve().parent / "tools" / "make_thumbs.py"
+        if not script.is_file():
+            return
+        phone = Path("/storage/emulated/0")
+        out = (phone if phone.is_dir() else Path(self.app.db_path).parent) / "neiro_thumbs.zip"
+        log_path = Path(self.app.db_path).parent / "logs" / "thumbs.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log = open(log_path, "w", encoding="utf-8")
+        try:
+            self.thumbs_proc = subprocess.Popen(
+                [sys.executable, "-u", str(script), "--db", str(self.app.db_path), "--out", str(out)],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        finally:
+            log.close()
+        self.thumbs_out = out
+        self.done += (f" Готовлю архив для Colab: {out}. Когда будет готов, загрузите его в Google Диск "
+                      "и запустите блокнот (векторы нужны новым фото).")
 
     def harvest_stop(self):
         if self.harvest_running():
@@ -4488,10 +4527,12 @@ class Panel:
     def harvest_state(self):
         """Статус сбора; по окончании сам запускает скан, чтобы новая папка появилась в списке."""
         if not self.harvest:
-            return {"running": False, "text": ""}
+            return {"running": False, "text": self.thumbs_state()}
         if self.harvest_running():
-            return {"running": True, "text": self.harvest_tail() or "запускаю…"}
+            live = self.harvest_live()
+            return {"running": True, "text": live or self.harvest_tail() or "запускаю…"}
         code = self.harvest["proc"].returncode
+        summary = self.harvest_live()
         tail = self.harvest_tail()
         if self.harvest.get("kind") == "tags":
             target = self.harvest.get("tags_file")
@@ -4504,11 +4545,66 @@ class Panel:
             text = (f"Найдено тегов: {len(self.tag_list)}. Отметьте нужные и нажмите «Собрать выбранные»."
                     if self.tag_list else "Теги не найдены: " + (tail or "страница не отдала ссылки на теги."))
             return {"running": False, "text": text}
+        after = self.harvest.get("after", False)
         self.harvest = None
         self.done = ("✅ Сбор фото завершён. " if code == 0 else "⚠ Сбор фото завершился с ошибкой. ") + \
-                    tail + " Папка Harvest появится в списке после сканирования."
+                    (summary or tail) + " Ищу новые фото в галерее…"
         self.start("scan")
+        if after:
+            self.after_harvest = True             # после скана: рейтинг + архив миниатюр для Colab
+            self.start("scores")
         return {"running": False, "text": self.done}
+
+    def thumbs_state(self):
+        proc = self.thumbs_proc
+        if proc is None:
+            return ""
+        try:
+            lines = [x for x in (Path(self.app.db_path).parent / "logs" / "thumbs.log").read_text(
+                encoding="utf-8", errors="replace").splitlines() if x.strip()]
+        except OSError:
+            lines = []
+        last = lines[-1].strip()[:140] if lines else ""
+        if proc.poll() is None:
+            return "🗜 Готовлю архив для Colab… " + last
+        if proc.returncode == 0:
+            return ("✅ Архив для Colab готов: " + str(self.thumbs_out) +
+                    ". Загрузите его в Google Диск (с заменой) и запустите блокнот NEIRO_vectors.")
+        return "⚠ Архив для Colab не собран: " + last
+
+    def harvest_live(self):
+        """Живая статистика сбора: всего, скорость, сколько осталось, по сайтам."""
+        try:
+            live = json.loads(Path(self.harvest["live"]).read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError, KeyError):
+            return ""
+        sites = live.get("sites", {})
+        saved = sum(v.get("saved", 0) for v in sites.values())
+        errors = sum(v.get("errors", 0) for v in sites.values())
+        dups = sum(v.get("duplicates", 0) for v in sites.values())
+        now = time.time()
+        samples = self.harvest.setdefault("samples", [])
+        samples.append((now, saved))
+        while len(samples) > 2 and now - samples[0][0] > 120:
+            samples.pop(0)
+        rate = 0.0
+        if len(samples) >= 2 and samples[-1][0] - samples[0][0] >= 5:
+            rate = (samples[-1][1] - samples[0][1]) / (samples[-1][0] - samples[0][0]) * 60
+        elif now - live.get("started", now) > 5:
+            rate = saved / (now - live["started"]) * 60
+        target = int(live.get("target") or 0)
+        text = f"Скачано {saved}"
+        if target:
+            text += f" из {target}"
+        text += f" · {rate:.0f} фото/мин"
+        if rate > 0 and target > saved:
+            minutes = (target - saved) / rate
+            text += f" · до цели ≈{minutes:.0f} мин" if minutes < 120 else f" · до цели ≈{minutes / 60:.1f} ч"
+        text += f" · дублей {dups} · ошибок {errors}"
+        if len(sites) > 1:
+            top = sorted(sites.items(), key=lambda kv: -kv[1].get("saved", 0))[:6]
+            text += " | " + ", ".join(f"{name.split(':')[0]}: {v.get('saved', 0)}" for name, v in top)
+        return text
 
     def state_label(self):
         if self.busy():
@@ -4662,6 +4758,7 @@ class Panel:
                 # В авто-цикле порог не нужен: этап «лучшие» всегда берёт топ по рейтингу
                 if not self.best_auto and not getattr(self, "_auto_req", False):
                     ranked = [i for i in ranked if i["score"] >= self.min_score]
+            deferred, picked = [], []
             for item in ranked:
                 if item["key"] in skipped_keys:
                     continue
@@ -4669,10 +4766,20 @@ class Panel:
                                             or item["path"] in rated_paths):
                     continue
                 if not taken.near(item["dhash"]) and Path(item["path"]).is_file():
+                    vec = EMB_VECS.get(item.get("dhash")) if self.mode == "best" else None
+                    if vec is not None and any(float(vec @ other) > SERIES_SIMILAR for other in picked):
+                        deferred.append(item)     # почти тот же кадр из той же серии: позже, не подряд
+                        continue
                     self.queue.append(item)
                     taken.add(item["dhash"])
+                    if vec is not None:
+                        picked.append(vec)
                     if len(self.queue) == 60:
                         break
+            for item in deferred:                 # если разнообразных не хватило, серия всё же показывается
+                if len(self.queue) >= 60:
+                    break
+                self.queue.append(item)
         elif self.mode == "best":
             self.queue = []
         else:

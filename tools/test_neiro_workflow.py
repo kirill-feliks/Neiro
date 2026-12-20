@@ -431,6 +431,29 @@ class PanelLogicTests(unittest.TestCase):
         grid = self.app.store.db.execute("SELECT COUNT(*) FROM ratings WHERE origin='grid'").fetchone()[0]
         self.assertEqual(grid, 6)
 
+    def test_best_does_not_show_the_same_series_back_to_back(self):
+        import numpy as np
+        self.panel.best_auto = True
+        self.panel.reply("best")
+        first = list(self.panel.queue[:6])
+        self.assertGreaterEqual(len(first), 4)
+        same = np.ones(8, dtype=np.float32) / np.sqrt(8)
+        rnd = np.random.default_rng(0)
+        try:
+            for k, item in enumerate(first):
+                if k < 3:
+                    APP.EMB_VECS[item["dhash"]] = same          # три почти одинаковых кадра наверху
+                else:
+                    v = rnd.normal(size=8).astype(np.float32)
+                    APP.EMB_VECS[item["dhash"]] = v / np.linalg.norm(v)
+            self.panel.queue = []
+            self.panel.reply("best")
+            top = [i["dhash"] for i in self.panel.queue[:3]]
+            self.assertEqual(sum(1 for h in top if h in {first[0]["dhash"], first[1]["dhash"], first[2]["dhash"]}), 1)
+            self.assertIn(first[1]["dhash"], [i["dhash"] for i in self.panel.queue])   # не пропали, а отложены
+        finally:
+            APP.EMB_VECS.clear()
+
     def test_strict_selection_keeps_only_top_share_and_is_remembered(self):
         self.panel.best_auto = True
         everything = []
@@ -1528,7 +1551,9 @@ class HarvestPanelTests(unittest.TestCase):
         self.assertIn("Сбор запущен", msg)
         self.assertEqual(command.count("https://a.example/x"), 1)           # без повторов ссылок
         self.assertIn("https://b.example/y", command)
-        self.assertEqual(command[command.index("--max") + 1], "5000")        # потолок количества
+        self.assertEqual(command[command.index("--max") + 1], "50000")       # потолок количества
+        self.assertEqual(command[command.index("--speed") + 1], "polite")    # по умолчанию вежливо
+        self.assertIn("--stats", command)
         self.assertEqual(command[command.index("--max-tags") + 1], "0")      # по умолчанию все теги
         self.assertEqual(command[command.index("--per-tag") + 1], "0")       # и все галереи
         self.assertIn("--best", command)
@@ -1608,7 +1633,7 @@ class HarvestPanelTests(unittest.TestCase):
         fake = mock.Mock()
         fake.poll.return_value = None
         with mock.patch.object(APP.subprocess, "Popen", return_value=fake):
-            self.panel.harvest_start({"links": "https://a.example/x", "count": 5})
+            self.panel.harvest_start({"links": "https://a.example/x", "count": 5, "after": False})
         fake.poll.return_value = 0
         fake.returncode = 0
         with mock.patch.object(self.panel, "start") as start:
@@ -1617,6 +1642,48 @@ class HarvestPanelTests(unittest.TestCase):
         self.assertFalse(state["running"])
         start.assert_called_once_with("scan")
         self.assertEqual(again["text"], "")
+
+    def test_speed_live_stats_and_after_harvest_chain(self):
+        fake = mock.Mock()
+        fake.poll.return_value = None
+        with mock.patch.object(APP.subprocess, "Popen", return_value=fake) as popen:
+            msg = self.panel.harvest_start({"links": "https://a.example/x https://b.example/y",
+                                            "count": 30000, "speed": "max", "after": True})
+            self.assertIn("максимум", msg)
+            command = popen.call_args[0][0]
+        self.assertEqual(command[command.index("--speed") + 1], "max")
+        live = Path(command[command.index("--stats") + 1])
+        live.write_text(json.dumps({"started": time.time() - 60, "target": 60000, "sites": {
+            "a.example": {"saved": 300, "errors": 2, "duplicates": 10},
+            "b.example": {"saved": 100, "errors": 0, "duplicates": 5}}}), encoding="utf-8")
+        text = self.panel.harvest_state()["text"]
+        self.assertIn("Скачано 400 из 60000", text)
+        self.assertIn("фото/мин", text)
+        self.assertIn("до цели", text)
+        self.assertIn("a.example: 300", text)
+        fake.poll.return_value = 0
+        fake.returncode = 0
+        calls = []
+        self.panel.start = lambda act, extra=(): calls.append(act)
+        state = self.panel.harvest_state()
+        self.assertEqual(calls, ["scan", "scores"])
+        self.assertTrue(self.panel.after_harvest)
+        self.assertIn("Скачано 400", state["text"])
+        # после рейтинга запускается архив миниатюр для Colab
+        self.panel.pending, self.panel.job_act = True, "scores"
+        self.panel.busy = lambda: False
+        with mock.patch.object(APP.subprocess, "Popen", return_value=mock.Mock(poll=lambda: None)) as popen:
+            self.panel.collect()
+        self.assertIn("make_thumbs.py", " ".join(popen.call_args[0][0]))
+        self.assertFalse(self.panel.after_harvest)
+        self.assertIn("Готовлю архив", self.panel.harvest_state()["text"])
+
+    def test_bad_speed_falls_back_to_polite(self):
+        with mock.patch.object(APP.subprocess, "Popen") as popen:
+            popen.return_value = mock.Mock(poll=lambda: None)
+            self.panel.harvest_start({"links": "https://a.example/x", "count": 5, "speed": "rm -rf"})
+        command = popen.call_args[0][0]
+        self.assertEqual(command[command.index("--speed") + 1], "polite")
 
     def test_percentile_is_shown_next_to_the_score(self):
         self.panel.scores = {f"/p{i}": (i / 20.0, 0.1) for i in range(200)}
@@ -2169,6 +2236,16 @@ class PhotoVectorTests(unittest.TestCase):
                 self.assertEqual(model.predict(probe, keys[0])[0], model.predict(probe)[0])   # не падает
             finally:
                 store.db.close()
+
+    def test_colab_notebook_contains_the_current_script(self):
+        notebook = json.loads((ROOT / "tools" / "NEIRO_vectors.ipynb").read_text(encoding="utf-8"))
+        code = "".join(notebook["cells"][1]["source"])
+        script = (ROOT / "tools" / "embed_photos.py").read_text(encoding="utf-8")
+        self.assertEqual(code, "%%writefile /content/embed_photos.py\n" + script,
+                         "запустите python tools/build_colab_notebook.py")
+        run = "".join(notebook["cells"][2]["source"])
+        self.assertIn("ViT-L-14", run)
+        self.assertIn("neiro_embeddings_L14.npz", run)
 
     def test_panel_has_the_import_button_and_the_script_hash_matches(self):
         self.assertIn('data-act="emb-import"', APP.PANEL)
