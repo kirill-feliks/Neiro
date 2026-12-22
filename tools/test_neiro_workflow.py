@@ -21,6 +21,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -2863,6 +2864,45 @@ class SmartModeTests(unittest.TestCase):
         self.panel.grab({"id": shown["id"]})
         self.assertTrue(APP.prior_ratings(db, disliked))              # отмена не стирает прежнюю оценку
 
+    def test_comparison_gives_a_new_photo_an_exact_score(self):
+        db = self.app.store.db
+        count = lambda: db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        before, page = count(), self.panel.versus_step({})
+        path = self.panel.versus["now"]["path"]
+        score = lambda p: db.execute("SELECT score FROM ratings WHERE path=? ORDER BY ts DESC", (p,)).fetchone()
+        self.assertIsNone(score(path))
+        self.assertGreaterEqual(score(self.panel.versus["like"]["path"])[0], APP.STRONG_PLUS)
+        self.assertLessEqual(score(self.panel.versus["bad"]["path"])[0], APP.STRONG_MINUS)
+        following = self.panel.versus_step({"answer": "wow", "id": page["now"]["id"]})
+        self.assertEqual(score(path)[0], 10.0)
+        self.assertNotEqual(self.panel.versus["now"]["path"], path)
+        self.panel.versus_step({"answer": "bad", "id": page["now"]["id"]})       # двойное нажатие: старое фото
+        self.assertEqual(count(), before + 1)
+        self.assertTrue(following["undo"])
+        again = self.panel.versus_step({"answer": "undo"})
+        self.assertEqual((count(), self.panel.versus["now"]["path"]), (before, path))
+        self.panel.versus_step({"answer": "skip", "id": again["now"]["id"]})
+        self.assertEqual(count(), before)
+        self.assertNotEqual(self.panel.versus["now"]["path"], path)
+
+    def test_comparison_shows_the_most_similar_photos(self):
+        import numpy as np
+        self.panel.versus_step({})
+        item, (likes, _bad) = self.panel.versus["now"], self.panel.versus_refs
+        for n, (hsh, _path) in enumerate(likes):
+            APP.PHONE_VECS[hsh] = np.eye(8, dtype=np.float16)[n % 7]
+        APP.PHONE_VECS[item["dhash"]] = np.eye(8, dtype=np.float16)[3]
+        like = self.panel.versus_near(item)[0]
+        self.assertEqual((like["path"], like["same"]), (likes[3][1], 100))
+
+    def test_saved_photos_are_listed_newest_first(self):
+        ids = [x["id"] for x in self.panel.best_grid({})["items"]][:2]
+        for number in ids:
+            self.panel.grab({"id": number})
+        page = self.panel.saved_photos({})
+        self.assertEqual((len(page["items"]), page["total"], page["next"]), (2, 2, None))
+        self.assertTrue(all(Path(self.panel.saved_items[i]["path"]).is_file() for i in page["items"]))
+
     def test_recheck_flips_and_remembers_what_is_right(self):
         db = self.app.store.db
         hashes = [r[0] for r in db.execute("SELECT DISTINCT dhash FROM ratings ORDER BY dhash LIMIT 3")]
@@ -3118,7 +3158,7 @@ class SiteBrowserTests(unittest.TestCase):
                                    + thumb % ("a", "a", "a")),
             "/one/7/": page % '<img src="/f/7.jpg">', "/private/x/": page % "no",
             "/robots.txt": "User-agent: *\nDisallow: /private/"}
-        self.hits = []
+        self.hits, self.files = [], files
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(handler):
@@ -3197,6 +3237,48 @@ class SiteBrowserTests(unittest.TestCase):
         self.assertEqual(sorted(h for h in self.hits if h.startswith("/f/")), ["/f/%d.jpg" % n for n in (1, 2, 3, 7)])
         self.assertEqual(sorted(self.app.store.db.execute("SELECT score,origin FROM ratings").fetchall()),
                          [(8.0, "import")] * 3 + [(9.0, "manual")])
+
+    def reopen(self):
+        """Панель перезапустили: новый просмотр сайта ничего не помнит, кроме журналов и базы."""
+        with mock.patch.dict(os.environ, {"NEIRO_TEST_LOCAL": "1"}):
+            self.site = APP.SiteBrowser(self.panel, threading.Lock())
+        self.site.fetcher.delay = 0
+
+    def test_downloaded_photos_are_marked_after_restart(self):
+        url = self.home + "/tags/beach/"
+        first = self.site.show({"url": url})["items"][0]
+        one = self.site.show({"id": first["id"]})["items"][1]["id"]
+        self.site.like({"id": one})
+        self.assertEqual(self.wait(one)[0], "ok")
+        self.reopen()
+        items = self.site.show({"url": url})["items"]
+        self.assertEqual([(i["state"], i["got"]) for i in items], [("ok", 1), ("", 0), ("", 0), ("", 0)])
+        inside = self.site.show({"id": items[0]["id"]})["items"]
+        self.assertEqual([i["state"] for i in inside], ["", "ok", "", ""])
+        self.site.like({"id": inside[1]["id"]})
+        self.assertIn("Уже скачано", self.wait(inside[1]["id"])[1])
+        self.assertEqual(self.hits.count("/f/2.jpg"), 1)
+
+    def test_cancelled_photo_can_be_liked_again(self):
+        first = self.site.show({"url": self.home + "/tags/beach/"})["items"][0]
+        one = self.site.show({"id": first["id"]})["items"][0]["id"]
+        for expected in (1, 0, 1):
+            self.site.like({"id": one})
+            self.wait(one)
+            self.assertEqual(self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], expected)
+        self.assertEqual(self.hits.count("/f/1.jpg"), 1)                 # второй раз файл берётся с телефона
+
+    def test_scrolling_finds_pages_without_a_next_link(self):
+        thumb = '<a href="/gallery/g%d/"><img src="/t/%d.jpg"></a>'
+        for number, names in ((1, range(10, 20)), (2, range(20, 30))):
+            self.files["/tags/long/" if number == 1 else "/tags/long/?page=2"] = "<html><body>" + "".join(
+                thumb % (n, n) for n in names) + "</body></html>"
+        self.files["/tags/long/?page=3"] = self.files["/tags/long/"]      # дальше сайт повторяет первую страницу
+        url = self.home + "/tags/long/"
+        self.assertEqual(len(self.site.show({"url": url})["items"]), 10)
+        second = self.site.more({"url": url})
+        self.assertEqual((second["url"], len(second["items"])), (url + "?page=2", 10))
+        self.assertEqual(self.site.more({"url": second["url"]})["items"], [])
 
     def test_favourite_tag_opens_with_one_tap(self):
         url = self.home + "/tags/beach/"

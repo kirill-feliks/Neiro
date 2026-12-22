@@ -930,5 +930,24 @@ class HelperTests(unittest.TestCase):
         self.assertIn("http://example.com/cat", found)
 
 
+class PageViewTests(unittest.TestCase):
+    """Просмотр сайта: на экране должно быть столько же превью, сколько видно на самом сайте."""
+
+    def test_lazy_pictures_and_collector_sites_are_shown(self):
+        lazy = "".join(f'<a href="/gallery/{n}/"><img src="/img/blank.gif" data-img="/t/{n}.webp"></a>' for n in range(5))
+        lazy += '<a href="/gallery/9/"><picture><source srcset="/t/9.webp 1x"></picture></a>'
+        view = H.page_view(lazy, "https://a.example/tag/x/")
+        self.assertEqual([t["src"][-8:] for t in view["tiles"]], ["t/%d.webp" % n for n in (0, 1, 2, 3, 4, 9)])
+        away = "".join(f'<a href="https://site{n}.example/set/{n}/"><img src="/t/{n}.jpg"></a>' for n in range(10))
+        self.assertEqual(len(H.page_view(away, "https://a.example/tag/x/")["tiles"]), 10)
+        few = away.split("</a>")[0] + "</a>" + lazy                 # одна чужая ссылка среди своих: реклама
+        self.assertEqual(len(H.page_view(few, "https://a.example/tag/x/")["tiles"]), 6)
+
+    def test_guessed_next_pages(self):
+        self.assertEqual(H.next_guesses("https://a.example/tag/x/?page=2"), ["https://a.example/tag/x/?page=3"])
+        self.assertEqual(H.next_guesses("https://a.example/tag/x/4/"), ["https://a.example/tag/x/5/"])
+        self.assertIn("https://a.example/tag/x/page/2/", H.next_guesses("https://a.example/tag/x/"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

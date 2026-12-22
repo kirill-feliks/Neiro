@@ -4456,6 +4456,10 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 #sgrid .g b{position:absolute;right:0;bottom:0;padding:8px 12px;font-size:24px;line-height:1;background:#0b0f19aa;border-radius:12px 0 0 0;cursor:pointer}
 #sgrid .g u{position:absolute;left:4px;top:4px;text-decoration:none;font-size:16px;background:#0b0f19aa;border-radius:8px;padding:2px 5px}
 .tabs:empty{display:none}.tabs button.sel{background:#175c3b}
+#w_now{width:100%;height:42vh;object-fit:contain}#w_refs{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:6px 0}
+#w_refs div{position:relative}#w_refs img{width:100%;height:22vh;object-fit:contain}#w_refs i{position:absolute;left:4px;top:4px;background:#0b0f19cc;border-radius:8px;padding:2px 6px;font-style:normal;font-size:13px}
+#zoom{display:none;position:fixed;inset:0;background:#000e;z-index:60}#zoom img{width:100%;height:100%;object-fit:contain}
+#sgrid .g u.got{top:36px;font-size:13px;background:#175c3b;color:#fff}#sgrid .g div[data-state=have]{opacity:.65}#sgrid .g div.on::after{content:none!important}
 .sin{width:100%;background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:12px;padding:12px;font-size:15px}
 .gridbox .g div i{position:absolute;left:5px;bottom:5px;font:600 12px system-ui;background:#0b0f19cc;padding:2px 6px;border-radius:8px}
 </style><main>
@@ -4475,6 +4479,8 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <button id="big_btn" data-act="big-install" style="width:100%;margin:6px 0">💪 Установить сильную нейросеть (скачает 1,2 ГБ, займёт 0,3 ГБ)</button>
 <small>«Максимум» качает быстрее, но сайт может временно заблокировать ваш IP. Настройки сохраняются сами.</small></details>
 <button id="best_pick" class="yes" style="width:100%;margin-top:8px">⬇ Лучшие фото: нажал и скачал</button>
+<button id="w_open" style="width:100%;margin-top:8px">⚖ Сравнение: точный балл новым фото</button>
+<button id="d_open" style="width:100%;margin-top:8px">📥 Скачанные фото</button>
 <button id="c_open" style="width:100%;margin-top:8px">🔍 Перепроверить мои оценки (делает умнее)</button></div>
 <div class="row one"><button id="auto_mode" class="yes">🔁 Авто-цикл: вы оцениваете, остальное сама</button></div>
 <div class="row one"><button id="autotrain_btn">🤖 Автообучение…</button></div>
@@ -4500,6 +4506,15 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="bar"><label style="grid-column:1/3;font-size:13px"><input type="checkbox" id="b_bad"> Нескачанные = 👎 (вкус учится быстрее)</label>
 <button id="b_all">⬇ Скачать все</button><button id="b_close">✖ Закрыть</button>
 <button id="b_ok" class="yes" style="grid-column:1/3">Дальше</button></div></div>
+<div id="dgrid" class="gridbox"><div id="d_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="d_cells"></div>
+<div class="bar"><button id="d_close" style="grid-column:1/3">✖ Закрыть</button></div></div>
+<div id="wgrid" class="gridbox"><div id="w_info" style="color:#93a0bb;margin:4px 2px"></div>
+<img id="w_now" alt="Новое фото"><div id="w_refs"><div><img id="w_like" alt="Ваш лайк"><i id="w_likes"></i></div><div><img id="w_bad" alt="Ваш дизлайк"><i id="w_bads"></i></div></div>
+<div class="bar"><button data-w="wow" class="yes">🔥 Лучше лайка</button><button data-w="like" class="yes">👍 Как лайк</button>
+<button data-w="mid">👌 Между ними</button><button data-w="bad">👎 Как дизлайк</button>
+<button data-w="skip">⏭ Пропустить</button><button data-w="undo" id="w_undo">↩ Отменить</button>
+<button id="w_close" style="grid-column:1/3">✖ Закрыть</button></div></div>
+<div id="zoom"><img alt=""></div>
 <div id="cgrid" class="gridbox"><div id="c_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="c_cells"></div>
 <div class="bar"><button id="c_close">✖ Закрыть</button><button id="c_next" class="yes">Остальное верно ➡</button></div></div>
 <div id="sgrid" class="gridbox"><div id="v_fav" class="tabs"></div><div id="v_tabs" class="tabs"></div><div id="v_info" style="color:#93a0bb;margin:4px 2px"></div>
@@ -4832,29 +4847,56 @@ function favDraw(){const box=$('v_fav'),x=box.scrollLeft,here=siteCur&&siteCur.h
  favs.filter(t=>t.url).forEach(t=>{const b=document.createElement('button');b.textContent=(t.mine?'💖 ':'❤ ')+t.name+(t.rate===null?'':' '+t.rate+'%');
   b.classList.toggle('sel',t.name===here);b.onclick=()=>siteGo({url:t.url});box.appendChild(b)});box.scrollLeft=x}
 async function favLoad(){try{favs=(await api('/favtags',{})).tags;favDraw()}catch(e){}}
-function siteDraw(r){siteCur=r;favDraw();const box=$('v_cells');box.textContent='';$('v_tags').textContent='';
- (r.tags||[]).forEach(t=>{const b=document.createElement('button');b.textContent=t.name;b.onclick=()=>siteGo({url:t.url});$('v_tags').appendChild(b)});
- (r.items||[]).forEach(x=>{const d=document.createElement('div');d.dataset.id=x.id;
+let siteSrc=new Set(),siteMoreBusy=false,siteEnd=false;
+function siteCell(x){const d=document.createElement('div');d.dataset.id=x.id;
   const im=document.createElement('img');im.loading='lazy';im.referrerPolicy='no-referrer';im.src=x.src;im.title=x.text;
   im.onerror=()=>{im.onerror=null;im.src='/simg?t='+T+'&id='+x.id};d.appendChild(im);
   const heart=document.createElement('b');d.appendChild(heart);siteSet(d,x.state);
+  if(x.got){const g=document.createElement('u');g.className='got';g.textContent=(x.state==='ok'?'✅ скачано':'☑ есть')+(x.kind==='page'?' '+x.got:'');d.appendChild(g)}
   const like=async e=>{e.stopPropagation();if(d.dataset.state==='wait')return;siteSet(d,'wait','Качаю в полном размере…');
-   try{const a=await api('/sitelike',{id:x.id});siteSet(d,a.state,a.msg)}catch(err){siteSet(d,'','Ошибка связи. Нажмите ещё раз.')}};
+   try{const a=await api('/sitelike',{id:x.id});siteSet(d,a.state,a.msg);if(a.state===''){const g=d.querySelector('.got');if(g)g.remove()}}catch(err){siteSet(d,'','Ошибка связи. Нажмите ещё раз.')}};
   heart.onclick=like;
   if(x.kind==='page'){const u=document.createElement('u');u.textContent='📂';d.appendChild(u);d.onclick=()=>siteGo({id:x.id})}else d.onclick=like;
-  box.appendChild(d)});
- $('v_info').textContent=r.msg||'Как на сайте, в том же порядке. ❤ скачать. 📂 открыть и выбрать внутри (❤ на 📂 скачает всю галерею, до 40 фото).';
- $('v_next').disabled=!r.next;$('v_next').textContent=r.next?'Следующая страница ➡':'Это последняя страница';$('v_back').disabled=siteStack.length<2;$('sgrid').scrollTop=0}
-async function siteGo(body,back){if(siteBusy)return;siteBusy=true;$('v_info').textContent='Открываю страницу…';
- try{const r=await api('/site',body);if(r.url&&!back)siteStack.push(r.url);siteDraw(r)}
+  return d}
+function siteAdd(r){let n=0;(r.items||[]).forEach(x=>{if(siteSrc.has(x.src))return;siteSrc.add(x.src);$('v_cells').appendChild(siteCell(x));n++});return n}
+function siteFoot(){$('v_next').disabled=siteEnd||!siteCur||!siteCur.url;$('v_next').textContent=siteMoreBusy?'Загружаю ещё…':siteEnd?'Это всё':'Показать ещё ⬇';$('v_back').disabled=!siteStack.length}
+function siteDraw(r){siteCur=r;siteEnd=!(r.items||[]).length;siteSrc=new Set();favDraw();$('v_cells').textContent='';$('v_tags').textContent='';
+ (r.tags||[]).forEach(t=>{const b=document.createElement('button');b.textContent=t.name;b.onclick=()=>siteGo({url:t.url});$('v_tags').appendChild(b)});
+ siteAdd(r);$('v_info').textContent=r.msg||'Листайте вниз, фото подгружаются сами. ❤ скачать. 📂 открыть галерею (❤ на 📂 скачает всю, до 40 фото). ✅ вы уже скачали, ☑ уже есть на телефоне.';
+ $('sgrid').scrollTop=0;siteFoot()}
+async function siteGo(body){if(siteBusy)return;siteBusy=true;const said=$('v_info').textContent,top=$('sgrid').scrollTop;$('v_info').textContent='Открываю страницу…';
+ const old=siteCur&&siteCur.url?{cur:siteCur,cells:[...$('v_cells').childNodes],tags:[...$('v_tags').childNodes],src:siteSrc,end:siteEnd,top,info:said}:null;
+ try{const r=await api('/site',body);if(old)siteStack.push(old);siteDraw(r)}
  catch(e){$('v_info').textContent='Страница не ответила. Попробуйте ещё раз.'}finally{siteBusy=false}}
+async function siteMore(){if(siteMoreBusy||siteBusy||siteEnd||!siteCur||!siteCur.url)return;siteMoreBusy=true;siteFoot();const page=siteCur;
+ try{const r=await api('/sitemore',{url:page.last||page.url});if(siteCur!==page)return;
+  if(r.url)page.last=r.url;const n=siteAdd(r);page.empty=n?0:(page.empty||0)+1;if(!r.url||page.empty>1)siteEnd=true;if(r.msg)$('v_info').textContent=r.msg}
+ catch(e){$('v_info').textContent='Не загрузилось. Нажмите «Показать ещё».'}finally{siteMoreBusy=false;siteFoot()}}
+$('sgrid').addEventListener('scroll',()=>{const g=$('sgrid');if(g.scrollTop+g.clientHeight>g.scrollHeight-900)siteMore()});
 $('v_open').onclick=()=>{const links=$('s_links').value.split(/[\\s,;]+/).filter(Boolean);
  $('sgrid').style.display='block';$('v_tabs').textContent='';favLoad();
- if(!links.length){siteStack=[];siteDraw({items:[],msg:'Выберите любимый тег сверху или вставьте ссылку на сайт в поле «Ссылки». Тегов нет? Откройте любой тег на сайте и нажмите «🤍 В любимые».'});return}
- links.forEach(l=>{const b=document.createElement('button');b.textContent=l.replace(/^https?:\\/\\//,'').slice(0,40);b.onclick=()=>{siteStack=[];siteGo({url:l})};$('v_tabs').appendChild(b)});
+ siteCur=null;if(!links.length){siteStack=[];siteDraw({items:[],msg:'Выберите любимый тег сверху или вставьте ссылку на сайт в поле «Ссылки». Тегов нет? Откройте любой тег на сайте и нажмите «🤍 В любимые».'});return}
+ links.forEach(l=>{const b=document.createElement('button');b.textContent=l.replace(/^https?:\\/\\//,'').slice(0,40);b.onclick=()=>{siteStack=[];siteCur=null;siteGo({url:l})};$('v_tabs').appendChild(b)});
  siteStack=[];siteGo({url:links[0]})};
-$('v_next').onclick=()=>{if(siteCur&&siteCur.next)siteGo({url:siteCur.next})};
-$('v_back').onclick=()=>{if(siteStack.length>1&&!siteBusy){siteStack.pop();siteGo({url:siteStack[siteStack.length-1]},true)}};
+$('v_next').onclick=siteMore;
+$('v_back').onclick=()=>{if(!siteStack.length||siteBusy)return;const o=siteStack.pop();siteCur=o.cur;siteSrc=o.src;siteEnd=o.end;
+ $('v_cells').replaceChildren(...o.cells);$('v_tags').replaceChildren(...o.tags);$('v_info').textContent=o.info;favDraw();siteFoot();$('sgrid').scrollTop=o.top};
+let versusId=0,versusBusy=false;
+async function versusGo(answer){if(versusBusy)return;versusBusy=true;try{const r=await api('/versus',{answer,id:versusId});versusId=r.now?r.now.id:0;
+  for(const n of ['now','like','bad']){const im=$('w_'+n);if(r[n])im.src='/img?t='+T+'&id='+r[n].id+(n==='now'?'':'&s=360');else im.removeAttribute('src')}
+  const pc=x=>x&&x.same!==null?' · похоже на '+x.same+'%':'';$('w_likes').textContent=r.now?'👍 ваш лайк'+pc(r.like):'';$('w_bads').textContent=r.now?'👎 ваш дизлайк'+pc(r.bad):'';
+  $('w_info').textContent=r.msg||('На что больше похоже по вкусу фото сверху?'+(r.score===null?'':' Модель даёт ему '+r.score+' из 10.'));$('w_undo').disabled=!r.undo;$('wgrid').scrollTop=0}
+ catch(e){$('w_info').textContent='Ошибка связи. Нажмите ещё раз.'}finally{versusBusy=false}}
+$('w_open').onclick=()=>{$('wgrid').style.display='block';versusGo('')};$('w_close').onclick=()=>{$('wgrid').style.display='none';call('/next',{mode})};
+document.querySelectorAll('[data-w]').forEach(b=>{b.onclick=()=>versusGo(b.dataset.w)});
+let savedNext=0,savedBusy=false;
+async function savedGo(first){if(savedBusy||savedNext===null)return;savedBusy=true;try{const r=await api('/saved',{from:savedNext});savedNext=r.next;
+  if(first)$('d_cells').textContent='';r.items.forEach(id=>{const d=document.createElement('div'),im=document.createElement('img');im.loading='lazy';im.src='/img?t='+T+'&id='+id+'&s=360';d.appendChild(im);
+   d.onclick=()=>{$('zoom').firstChild.src='/img?t='+T+'&id='+id;$('zoom').style.display='block'};$('d_cells').appendChild(d)});
+  $('d_info').textContent=r.total?'Скачано фото: '+r.total+'. Новые сверху, нажмите, чтобы увеличить.':'Пока ничего не скачано.'}catch(e){$('d_info').textContent='Ошибка связи. Повторите.'}finally{savedBusy=false}}
+$('d_open').onclick=()=>{savedNext=0;$('dgrid').style.display='block';savedGo(true)};$('d_close').onclick=()=>{$('dgrid').style.display='none';call('/next',{mode})};
+$('dgrid').addEventListener('scroll',()=>{const g=$('dgrid');if(g.scrollTop+g.clientHeight>g.scrollHeight-900)savedGo()});
+$('zoom').onclick=()=>{$('zoom').style.display='none'};
 $('v_close').onclick=()=>{$('sgrid').style.display='none';call('/next',{mode})};
 setInterval(async()=>{const w=[...document.querySelectorAll('#v_cells div')].filter(d=>d.dataset.state==='wait');
  if(!w.length||siteBusy)return;try{const r=await api('/sitestate',{ids:w.map(d=>+d.dataset.id)});
@@ -5002,6 +5044,8 @@ class Panel:
         self.grid_items, self.grid_serial, self.grid_done = {}, 1000000, []
         self.smart_on, self.smart_note = bool(app.store.get("smart_on", False)), ""
         self.last_user, self.best_items = 0.0, {}
+        self.saved_items = {}                 # сетка «Скачанные»
+        self.versus, self.versus_queue, self.versus_refs = {}, [], None    # режим «Сравнение»
         self.check_items = {}                 # сетка «Перепроверить мои оценки»
         try:
             self.tag_info()                          # поправки за теги (если они проверены) — до первых прогнозов
@@ -5690,6 +5734,114 @@ class Panel:
             return {"on": bool(item.get("_grabbed")), "msg": f"⚠ Не получилось, {name}: {exc}"}
         self.autotrain()
         return {"on": True, "msg": f"✅ Скачано: {item['_grabbed']['dest'] or self.app.best_dir}"}
+
+    VERSUS = {"wow": 10.0, "like": 8.5, "mid": 6.0, "bad": 1.0}
+
+    def versus_step(self, data):
+        """«Сравнение»: новое фото рядом с самым похожим вашим лайком и дизлайком. Ответ даёт ему точный балл."""
+        db, item, msg = self.app.store.db, self.versus.get("now"), ""
+        answer = data.get("answer")
+        if item and data.get("id") == item["id"] and answer in self.VERSUS:
+            item["_prior"] = prior_ratings(db, item)
+            add_rating(self.app.store, item, item["path"], self.VERSUS[answer], self.session,
+                       item["score"] if self.scores else None, "manual")
+            self.versus = {"last": item}
+            self.rated += 1
+            self.dirty = True
+            self.autotrain()
+        elif item and data.get("id") == item["id"] and answer == "skip":
+            remember_shown(self.app.store, item)
+            self.versus = {}
+        elif answer == "undo" and self.versus.get("last"):
+            last = self.versus["last"]
+            with db:
+                db.execute("DELETE FROM ratings WHERE fkey=?", (last["key"],))
+            self.rated -= 1
+            if item:
+                self.versus_queue.insert(0, item)
+            self.versus_queue.insert(0, last)
+            self.versus, msg = {}, "Отменено, оцените ещё раз."
+        elif item:                                # открыли заново: то же фото
+            self.versus_queue.insert(0, item)
+            self.versus = {k: v for k, v in self.versus.items() if k == "last"}
+        if not self.versus_queue:
+            self.versus_fill()
+        while self.versus_queue and not Path(self.versus_queue[0]["path"]).is_file():
+            self.versus_queue.pop(0)
+        if not self.versus_queue:
+            return {"msg": "Новых фото нет: найдите их («🔎 Искать сейчас») или дождитесь рейтинга."}
+        item = self.versus_queue.pop(0)
+        near = self.versus_near(item)
+        if not near:
+            self.versus_queue.insert(0, item)
+            return {"msg": "Сначала поставьте хотя бы один лайк и один дизлайк."}
+        out = {"score": round(float(item["score"]), 1) if self.scores else None, "msg": msg,
+               "undo": "last" in self.versus}
+        for name, photo in (("now", item), ("like", near[0]), ("bad", near[1])):
+            self.grid_serial += 1
+            photo["id"] = self.grid_serial
+            self.versus[name] = self.versus[photo["id"]] = photo
+            out[name] = {"id": photo["id"], "same": photo.get("same")}
+        return out
+
+    def versus_fill(self):
+        """Ближайшие 40 лучших неоценённых фото, без почти одинаковых кадров."""
+        blocked, taken = blocked_keys(self.app.store), HashIndex(rated_hashes(self.app.store))
+        with focus_scope(self.app, ""):
+            pool = [i for i in candidates(self.app) if i["key"] not in blocked]
+        for item in pool:
+            item["score"], item["doubt"] = (self.scores.get(item["path"]) or [0.0, 0.0])[:2]
+        self.versus_queue, self.versus_refs = [], None
+        for item in sorted(pool, key=lambda i: -i["score"]):
+            if len(self.versus_queue) >= 40:
+                break
+            if taken.near(item["dhash"]):
+                continue
+            taken.add(item["dhash"])
+            self.versus_queue.append(item)
+
+    def versus_near(self, item):
+        """(похожий лайк, похожий дизлайк) по тому, что видит нейросеть; без векторов — просто ваши последние."""
+        if self.versus_refs is None:
+            self.versus_refs = ([], [])
+            for hsh, path, score in self.app.store.db.execute(
+                    "SELECT dhash,path,score FROM ratings WHERE path!='' AND dhash!='' ORDER BY ts DESC LIMIT 6000"):
+                if score >= STRONG_PLUS or score <= STRONG_MINUS:
+                    self.versus_refs[score <= STRONG_MINUS].append((int(hsh, 16), path))
+        out = []
+        for refs in self.versus_refs:
+            ranked = [(None, path) for _h, path in refs]
+            for vectors in (EMB_VECS, PHONE_VECS):
+                mine = vectors.get(item["dhash"])
+                known = [(vectors[h], p) for h, p in refs if h in vectors] if mine is not None else []
+                known = [(v, p) for v, p in known if v.shape == mine.shape]
+                if known:
+                    import numpy as np
+                    rows, one = np.stack([v for v, _p in known]).astype(np.float32), mine.astype(np.float32)
+                    sims = rows @ one / np.maximum(np.linalg.norm(rows, axis=1) * np.linalg.norm(one), 1e-6)
+                    ranked = [(float(sims[i]), known[i][1]) for i in np.argsort(-sims)[:20]]
+                    break
+            found = next(((sim, p) for sim, p in ranked if p != item["path"] and Path(p).is_file()), None)
+            if found is None:
+                return None
+            out.append({"path": found[1], "same": round(max(0.0, found[0]) * 100) if found[0] is not None else None})
+        return out
+
+    def saved_photos(self, data):
+        """Скачанные фото, новые первыми, порциями по 30."""
+        at = data.get("from") if isinstance(data.get("from"), int) and data["from"] > 0 else 0
+        if not at:
+            self.saved_items = {}
+        db = self.app.store.db
+        rows = db.execute("SELECT dest FROM best_copies ORDER BY ts DESC,dest LIMIT 30 OFFSET ?", (at,)).fetchall()
+        out = []
+        for (dest,) in rows:
+            if dest and Path(dest).is_file():
+                self.grid_serial += 1
+                self.saved_items[self.grid_serial] = {"path": dest}
+                out.append(self.grid_serial)
+        return {"items": out, "next": at + 30 if len(rows) == 30 else None,
+                "total": db.execute("SELECT COUNT(*) FROM best_copies").fetchone()[0]}
 
     def recheck(self, data):
         """Сетка сомнительных оценок. Показанные и не изменённые считаются подтверждёнными и не возвращаются."""
@@ -6976,9 +7128,84 @@ class SiteBrowser:
     def __init__(self, panel, lock):
         self.panel, self.lock, self.guard = panel, lock, threading.RLock()
         self.h = _harvest_module()
-        self.fetcher = self.h.Fetcher(0.5, bool(os.environ.get("NEIRO_TEST_LOCAL")))
+        local = bool(os.environ.get("NEIRO_TEST_LOCAL"))
+        self.fetcher = self.h.Fetcher(0.5, local)
+        self.thumbs = self.h.Fetcher(0.1, local, timeout=10.0)    # мелкие превью: своя очередь, страницы их не ждут
         self.views, self.tiles, self.serial = {}, {}, 0
-        self.queue, self.wake, self.worker = [], threading.Event(), None
+        self.queue, self.worker = [], None
+        self.saved, self.pages, self.read = {}, {}, 0.0    # что уже скачано: адрес фото → файл, страница → файлы
+
+    def remember(self, url, page, path):
+        self.saved[url] = path
+        parts = urlparse(page)
+        steps = [x for x in parts.path.split("/") if x]
+        for size in range(len(steps), 0, -1):      # фото внутри галереи отмечает и саму галерею
+            if size < len(steps) and size < 2:
+                break
+            self.pages.setdefault((parts.netloc, "/".join(steps[:size]), parts.query if size == len(steps) else ""),
+                                  set()).add(path)
+
+    def history(self):
+        """Всё, что уже скачано (вами и парсером), из журналов рядом с фото. Перечитывается раз в 10 минут."""
+        with self.guard:
+            if time.time() - self.read < 600:
+                return
+            self.read = time.time()
+            source = str(self.panel.app.source)
+            for root, dirs, files in os.walk(source):
+                if root[len(source):].count(os.sep) >= 4:
+                    dirs[:] = []
+                if self.h.MANIFEST not in files:
+                    continue
+                try:
+                    with open(os.path.join(root, self.h.MANIFEST), encoding="utf-8", errors="replace") as handle:
+                        for line in handle:
+                            try:
+                                row = json.loads(line)
+                                self.remember(row["url"], row.get("page") or "", os.path.join(root, row["file"]))
+                            except (ValueError, KeyError, TypeError):
+                                pass
+                except OSError:
+                    continue
+
+    def marks(self, tiles):
+        """Отметки для показа: ❤ скачано вами, ☑ уже есть на телефоне (принёс парсер)."""
+        self.history()
+        with self.lock:
+            best = {r[0] for r in self.panel.app.store.db.execute("SELECT src_path FROM best_copies")}
+        out = []
+        for t in tiles:
+            row = {k: t[k] for k in ("id", "kind", "src", "text", "state")}
+            if t["kind"] == "photo":
+                paths = {self.saved[u] for u in (t["url"], t["src"]) if u in self.saved}
+            else:
+                parts = urlparse(t["url"])
+                paths = self.pages.get((parts.netloc, parts.path.strip("/"), parts.query), set())
+            mine = sum(p in best for p in paths)
+            if not t["state"] and paths:
+                row["state"] = "ok" if mine else "have"
+            row["got"] = mine or len(paths)
+            out.append(row)
+        return out
+
+    def more(self, data):
+        """Продолжение страницы при прокрутке: по ссылке «дальше», а если её нет — по обычным адресам."""
+        view = self.views.get(str(data.get("url", "")))
+        if view is None:
+            return {"items": [], "tags": [], "next": None, "msg": "Страница устарела, откройте её заново."}
+        if view["next"]:
+            return self.show({"url": view["next"], "tag": view.get("tag", "")})
+        if view.get("ended") or sum(t["kind"] == "page" for t in view["tiles"]) < 6:
+            return {"items": [], "tags": [], "next": None, "msg": ""}
+        seen = {t["url"] for v in list(self.views.values()) for t in v["tiles"]}
+        for url in self.h.next_guesses(view["url"]):
+            found = self.show({"url": url, "tag": view.get("tag", "")})
+            fresh = [t for t in (self.views.get(url) or {"tiles": []})["tiles"] if t["url"] not in seen]
+            if len(fresh) >= 3:                   # сайт без такой страницы часто отдаёт первую ещё раз
+                view["next"] = url
+                return found
+        view["ended"] = True
+        return {"items": [], "tags": [], "next": None, "msg": ""}
 
     def show(self, data):
         """Открыть страницу по ссылке или по превью."""
@@ -6998,17 +7225,18 @@ class SiteBrowser:
             except (OSError, ValueError) as exc:
                 return {"url": url, "items": [], "tags": [], "msg": f"⚠ Страница не открылась: {str(exc)[:200]}"}
             view = self.h.page_view(html or "", url)
-            tag = ""                              # галерея, открытая со страницы тега, помнит этот тег
+            tag = str(data.get("tag") or "")      # галерея, открытая со страницы тега, помнит этот тег
             if parent:
                 tag = (self.h.clean_tag(self.h.slug_tag(parent["page"])) if self.h.is_single_tag(parent["page"])
                        else parent.get("tag", ""))
+            view["tag"] = tag
             with self.guard:
                 for tile in view["tiles"]:
                     self.serial += 1
                     tile.update(id=self.serial, page=url, state="", items=[], tag=tag)
                     self.tiles[self.serial] = tile
                 self.views[url] = view
-                while len(self.views) > 40:       # память телефона: старые страницы забываем
+                while len(self.views) > 150:      # память телефона: старые страницы забываем
                     for tile in self.views.pop(next(iter(self.views)))["tiles"]:
                         if tile["state"] != "wait":
                             self.tiles.pop(tile["id"], None)
@@ -7016,14 +7244,14 @@ class SiteBrowser:
             "На странице не нашлось превью. Так бывает, если сайт рисует фото скриптом или просит войти.")
         here = self.h.clean_tag(self.h.slug_tag(url)) if self.h.is_single_tag(url) else ""
         return {"url": url, "next": view["next"], "tags": view["tags"], "msg": msg, "here": here,
-                "items": [{k: t[k] for k in ("id", "kind", "src", "text", "state")} for t in view["tiles"]]}
+                "items": self.marks(view["tiles"])}
 
     def preview(self, number):
         """Превью через панель: для сайтов, которые не отдают картинки без своей страницы."""
         tile = self.tiles.get(number)
-        if not tile or not self.fetcher.allowed(tile["src"]):
+        if not tile or not self.thumbs.allowed(tile["src"]):
             return None
-        data, kind = self.fetcher.image(tile["src"], tile["page"])
+        data, kind = self.thumbs.image(tile["src"], tile["page"])
         return (data, kind.split(";")[0]) if kind.lower().startswith("image/") and "svg" not in kind else None
 
     def like(self, data):
@@ -7069,23 +7297,37 @@ class SiteBrowser:
         site = h.safe_name(urlparse(tile["page"]).netloc)
         folder = Path(app.source) / "Harvest" / site / "liked"
         folder.mkdir(parents=True, exist_ok=True)
+        self.history()
+        with self.lock:
+            best = {r[0] for r in app.store.db.execute("SELECT src_path FROM best_copies")}
+        already = 0
         manifest, stats = h.Manifest(folder), dict.fromkeys(
             ("saved", "small", "duplicates", "broken", "errors", "junk"), 0)
         source = [h.slug_tag(tile["page"])] if h.is_single_tag(tile["page"]) else []
         group = len(shots) > 1
         for urls, page, tags in shots:
+            ready = next((self.saved[u] for u in urls if u in self.saved and Path(self.saved[u]).is_file()), None)
+            if ready in best:
+                already += 1
+                continue
+            if ready:                             # файл уже принёс парсер: второй раз не качаем
+                self.adopt(Path(ready), tile, group)
+                continue
             for url in dict.fromkeys(urls):
                 if not self.fetcher.allowed(url):
                     continue
                 name = h.save_image(self.fetcher, url, page, folder, manifest, site, 400, 8000, stats,
                                     tags=tags, source_tags=source)
                 if name:
+                    self.remember(url, page, str(folder / name.split(" (")[0]))
                     self.adopt(folder / name.split(" (")[0], tile, group)
                     break
             if tile["items"]:
                 tile["note"] = f"Скачано {len(tile['items'])} из {len(shots)}…"
         if tile["items"]:
             tile.update(state="ok", note=f"✅ Скачано: {len(tile['items'])} в NEIRO_Best")
+        elif already:
+            tile.update(state="ok", note="❤ Уже скачано раньше, лежит в NEIRO_Best.")
         elif stats["duplicates"]:
             tile.update(state="have", note="Это фото уже скачано раньше.")
         else:
@@ -7172,7 +7414,8 @@ def serve(app, args):
                     with lock:
                         wanted = int(q.get("id", 0))
                         item = (panel.items.get(wanted) or panel.grid_items.get(wanted)
-                                or panel.best_items.get(wanted) or panel.check_items.get(wanted))
+                                or panel.best_items.get(wanted) or panel.check_items.get(wanted) or panel.saved_items.get(wanted)
+                                or panel.versus.get(wanted))
                         path = item["path"] if item else None
                     side = 360 if q.get("s") == "360" else 1000          # миниатюры сетки меньше
                     if not path:
@@ -7236,9 +7479,9 @@ def serve(app, args):
                        "/folder": panel.folder,
                        "/grid": panel.grid, "/gridsave": panel.grid_save, "/gridundo": panel.grid_undo,
                        "/best": panel.best_grid, "/bestsave": panel.best_download, "/grab": panel.grab,
-                       "/smart": panel.smart_config, "/recheck": panel.recheck, "/flip": panel.flip,
+                       "/smart": panel.smart_config, "/versus": panel.versus_step, "/saved": panel.saved_photos, "/recheck": panel.recheck, "/flip": panel.flip,
                        "/favtags": panel.fav_tags, "/tagfav": panel.tag_fav}
-            outside = {"/site": site.show, "/sitelike": site.like, "/sitestate": site.states}   # сеть: без общего замка
+            outside = {"/site": site.show, "/sitemore": site.more, "/sitelike": site.like, "/sitestate": site.states}   # сеть: без общего замка
             actions.update(outside)
             if not ok or route not in actions:
                 return self.send_error(403)

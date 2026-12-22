@@ -175,7 +175,12 @@ class TileParser(HTMLParser):
         for name in ("data-src", "data-original", "data-lazy-src", "data-lazy", "data-thumb", "src"):
             value = a.get(name, "").strip()
             if value and not value.startswith("data:"):
+                if name == "src" and re.search(r"blank|spacer|placeholder|loading|/1x1", value, re.I):
+                    continue                      # заглушка: настоящий адрес лежит в другом атрибуте
                 return value
+        for name, value in a.items():             # у каждого сайта своё имя: data-img, data-preview, data-webp…
+            if name.startswith("data-") and is_image_link(value.strip()) and " " not in value.strip():
+                return value.strip()
         srcset = a.get("srcset") or a.get("data-srcset") or ""
         return srcset.split(",")[0].split()[0] if srcset.strip() else None
 
@@ -189,7 +194,7 @@ class TileParser(HTMLParser):
             self._a = {"href": clean_url(self.base, a.get("href", "")), "text": [], "tile": None,
                        "next": "next" in f"{a.get('rel', '')} {a.get('class', '')}".lower().replace("-", " ").split()}
         style = re.search(r"background(?:-image)?\s*:[^;]*url\(['\"]?([^'\")]+)", a.get("style", ""))
-        raw = self._source(a) if tag == "img" else style.group(1) if style and self._a else None
+        raw = self._source(a) if tag == "img" or tag == "source" and self._a else style.group(1) if style and self._a else None
         src = clean_url(self.base, raw) if raw else None
         if not src:
             return
@@ -236,6 +241,9 @@ def page_view(html: str, page_url: str) -> dict:
     except Exception:
         pass
     here, seen, tiles = urllib.parse.urlsplit(page_url), set(), []
+    # Сайт-сборник: почти все превью ведут на другие сайты. Тогда это содержимое, а не реклама.
+    away = sum(bool(t["href"]) and _site_of(t["href"]) != _site_of(page_url) for t in parser.tiles)
+    collector = away >= 8 and away > 0.6 * len(parser.tiles)
     for tile in parser.tiles:
         href = tile["href"]
         photo = href is None or is_image_link(href)
@@ -244,7 +252,7 @@ def page_view(html: str, page_url: str) -> dict:
             continue
         if not photo:
             to = urllib.parse.urlsplit(href)
-            if _site_of(href) != _site_of(page_url) or not to.path.strip("/") \
+            if _site_of(href) != _site_of(page_url) and not collector or not to.path.strip("/") \
                     or (to.path.rstrip("/"), to.query) == (here.path.rstrip("/"), here.query):
                 continue                          # реклама, логотип, ссылка на саму себя
         seen.add(key)
@@ -266,6 +274,22 @@ def page_view(html: str, page_url: str) -> dict:
             tags.append({"url": href, "name": text})
     follow = parser.next if parser.next and _site_of(parser.next) == _site_of(page_url) and parser.next != page_url else None
     return {"url": page_url, "tiles": tiles, "next": follow, "tags": tags[:500]}
+
+
+def next_guesses(url: str) -> list[str]:
+    """Кнопки «дальше» на странице нет (сайт догружает скриптом): где обычно лежит следующая страница."""
+    parts = urllib.parse.urlsplit(url)
+    build = lambda path, query: urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, query, ""))
+    for name in ("page", "p", "paged"):
+        found = re.search(rf"(^|&){name}=(\d+)", parts.query)
+        if found:
+            return [build(parts.path, parts.query[:found.start(2)] + str(int(found.group(2)) + 1) + parts.query[found.end(2):])]
+    found = re.search(r"/(\d{1,3})(/?)$", parts.path)
+    if found:
+        return [build(parts.path[:found.start(1)] + str(int(found.group(1)) + 1) + found.group(2), parts.query)]
+    base = parts.path.rstrip("/")
+    query = parts.query + "&" if parts.query else ""
+    return [build(parts.path or "/", query + "page=2"), build(base + "/page/2/", parts.query), build(base + "/2/", parts.query)]
 
 
 def full_photos(fetcher, url: str, limit: int = 40, max_pages: int = 5):
