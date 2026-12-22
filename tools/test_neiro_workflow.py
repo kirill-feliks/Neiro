@@ -2796,6 +2796,27 @@ class SmartModeTests(unittest.TestCase):
         self.panel.grab({"id": shown["id"]})
         self.assertTrue(APP.prior_ratings(db, disliked))              # отмена не стирает прежнюю оценку
 
+    def test_best_grid_can_show_one_tag(self):
+        db = self.app.store.db
+        every = [x["id"] for x in self.panel.best_grid({})["items"]]
+        hashes = [f"{self.panel.best_items[i]['dhash']:016x}" for i in every[:3]]
+        with db:
+            db.executemany("INSERT INTO photo_tags VALUES(?,'beach')", [(h,) for h in hashes])
+        self.assertEqual(self.panel.best_grid({})["tags"], [])       # обычный тег не навязываем
+        self.panel.toggle_tag("Beach")
+        self.assertEqual(self.panel.best_grid({})["tags"], [{"name": "beach", "mine": True, "n": 3}])
+        page = self.panel.best_grid({"tag": "beach"})
+        self.assertEqual({f"{self.panel.best_items[x['id']]['dhash']:016x}" for x in page["items"]}, set(hashes))
+        last = self.panel.best_grid({"tag": "beach", "shown": [x["id"] for x in page["items"]]})
+        self.assertEqual(last["items"], [])
+        self.assertIn("закончились", last["msg"])
+
+    def test_often_liked_tags_follow_the_favourites(self):
+        rates = {"sun": (0.6, 10, 6), "cat": (0.8, 10, 8), "dull": (0.1, 10, 1), "mine": (0.2, 10, 2)}
+        self.panel.toggle_tag("mine")
+        with mock.patch.object(self.panel, "tag_info", lambda: {"rates": rates, "base": 0.3}):
+            self.assertEqual([t["name"] for t in self.panel.fav_tags()["tags"]], ["mine", "cat", "sun"])
+
     def test_grid_works_before_the_first_model(self):
         self.panel.scores = {}
         self.assertIn("Рейтинг ещё не посчитан", self.panel.best_grid({})["msg"])
@@ -3094,6 +3115,22 @@ class SiteBrowserTests(unittest.TestCase):
         self.assertEqual(sorted(h for h in self.hits if h.startswith("/f/")), ["/f/%d.jpg" % n for n in (1, 2, 3, 7)])
         self.assertEqual(sorted(self.app.store.db.execute("SELECT score,origin FROM ratings").fetchall()),
                          [(8.0, "import")] * 3 + [(9.0, "manual")])
+
+    def test_favourite_tag_opens_with_one_tap(self):
+        url = self.home + "/tags/beach/"
+        page = self.site.show({"url": url})
+        self.assertEqual(page["here"], "beach")
+        self.assertEqual(self.panel.fav_tags()["tags"], [])
+        self.assertEqual(self.panel.tag_fav({"name": "beach", "url": url})["tags"],
+                         [{"name": "beach", "mine": True, "url": url, "rate": None}])
+        self.assertEqual(self.panel.tag_fav({"name": "beach", "url": url})["tags"], [])
+
+    def test_like_inside_gallery_counts_for_its_tag(self):
+        first = self.site.show({"url": self.home + "/tags/beach/"})["items"][0]
+        one = self.site.show({"id": first["id"]})["items"][0]["id"]
+        self.site.like({"id": one})
+        self.assertEqual(self.wait(one)[0], "ok")
+        self.assertEqual([r[0] for r in self.app.store.db.execute("SELECT tag FROM photo_tags")], ["beach"])
 
     def test_robots_and_bad_links_are_explained(self):
         self.assertIn("robots", self.site.show({"url": self.home + "/private/x/"})["msg"])
