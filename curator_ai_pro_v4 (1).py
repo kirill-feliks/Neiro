@@ -104,7 +104,9 @@ SMART_FULL_NEW = 60            # новых оценок для полного �
 SMART_FULL_HOURS = 2           # и не чаще этого
 SMART_QUIET = 180              # сек без действий: можно менять рейтинг, пока открыты «Лучшие»
 BIG_TOP = 1000                 # сильная нейросеть смотрит оценённые фото и столько лучших новых
-BIG_RATED = 4000               # оценённых фото с её вектором хватает для обучения
+PHONE_TOP = 3000               # быстрая нейросеть: новые и столько лучших по рейтингу, а не вся галерея
+VEC_RATED = 3000               # оценённых фото с вектором хватает для обучения
+VEC_RECENT = 1000              # последние оценки получают вектор всегда: на них модель учится новому
 SITE_GALLERY = 40              # ❤ на обложке галереи: сколько кадров скачать
 BACKUP_KEEP = 5                # сколько резервных копий базы хранить
 
@@ -172,6 +174,16 @@ def set_status(text):
             pass
 
 
+def how_long(seconds):
+    """Время словами: «1600:00» читали как часы, а это были минуты."""
+    minutes = round(seconds / 60)
+    if minutes < 1:
+        return "меньше минуты"
+    if minutes < 60:
+        return f"≈{minutes} мин"
+    return f"≈{minutes // 60} ч" + (f" {minutes % 60} мин" if minutes % 60 and minutes < 600 else "")
+
+
 def progress(done, total, started, label):
     if done % 250 == 0 or done == total or total < 250:
         set_status(f"{label}: {done} из {total}")
@@ -179,7 +191,8 @@ def progress(done, total, started, label):
     speed = done / elapsed
     eta = (total - done) / speed if speed else 0
     text = (f"{label} {bar(done, total, 14)} {done}/{total} "
-            f"{speed:.0f}/с ост.{int(eta) // 60}:{int(eta) % 60:02d}")
+            + (f"{speed:.0f} фото/с" if speed >= 1 else f"{1 / speed:.1f} с/фото" if speed else "")
+            + f", осталось {how_long(eta)}")
     print("\r" + text + "\x1b[K" if sys.stdout.isatty() else text,
           end="" if done < total else "\n", flush=True)
 
@@ -1160,25 +1173,42 @@ def phone_vectors(store):
     return PHONE_VECS
 
 
-def phone_vector_targets(store):
-    """Каким фото ещё нужен вектор: (оценённые, остальные). Оценённые первыми: без них нечему учиться."""
-    db = store.db
-    done = {r[0] for r in db.execute("SELECT dhash FROM phone_vectors")}
-    rated = {}
+def rated_for_vectors(store, done):
+    """Оценённые фото, которым нужен вектор: последние оценки и постоянная выборка из остальных."""
+    db, paths = store.db, {}
     for hsh, path in db.execute(
             "SELECT r.dhash,r.path FROM ratings r WHERE r.dhash!='' AND r.path!='' UNION ALL "
             "SELECT p.dhash,p.path FROM photos p WHERE p.dhash IN (SELECT dhash FROM ratings)"):
-        if hsh not in done:
-            rated.setdefault(hsh, []).append(path)
+        paths.setdefault(hsh, []).append(path)
+    recent = {r[0] for r in db.execute(
+        "SELECT dhash FROM ratings WHERE dhash!='' ORDER BY ts DESC LIMIT ?", (VEC_RECENT,))}
+    # порядок случайный, но постоянный: доля лайков в выборке такая же, как у вас
+    order = sorted(paths, key=lambda h: (h not in recent, zlib.crc32(h.encode())))
+    enough = max(VEC_RATED, len(paths) * 2 // 5) - len(done & set(paths))
+    todo = [h for h in order if h not in done]
+    return {h: paths[h] for n, h in enumerate(todo) if n < enough or h in recent}, set(paths)
+
+
+def phone_vector_targets(store):
+    """Каким фото ещё нужен вектор: (оценённые, остальные). Оценённые первыми: без них нечему учиться.
+
+    Остальные: новые, ещё без рейтинга, и PHONE_TOP лучших. Вся галерея заняла бы сутки, а низ рейтинга
+    вы всё равно не увидите."""
+    db = store.db
+    done = {r[0] for r in db.execute("SELECT dhash FROM phone_vectors")}
+    rated, all_rated = rated_for_vectors(store, done)
     # Второй вектор фото с вектором ViT-L-14 нужен, только если проверка показала, что вдвоём сети точнее.
     emb = (store.get("model") or {}).get("emb")
     if emb and not emb.get("both"):
         done |= {r[0] for r in db.execute("SELECT dhash FROM photo_vectors")}
-    rest = {}
+    scores, fresh, known = load_scores(store), {}, {}
     for hsh, path in db.execute("SELECT dhash,path FROM photos WHERE feats IS NOT NULL AND dhash!='' "
                                 "ORDER BY mtime DESC"):       # новые (из парсера) раньше старых
-        if hsh not in done and hsh not in rated:
-            rest.setdefault(hsh, []).append(path)
+        if hsh not in all_rated:
+            (known if path in scores else fresh).setdefault(hsh, []).append(path)
+    top = sorted(known, key=lambda h: -max(scores[p][0] for p in known[h]))[:PHONE_TOP]
+    rest = {h: fresh[h] for h in list(fresh)[:PHONE_TOP] if h not in done and h not in known}
+    rest.update((h, known[h]) for h in top if h not in done)
     return rated, rest
 
 
@@ -1233,27 +1263,18 @@ def _big_module():
 
 
 def big_vector_targets(store):
-    """Что смотреть сильной нейросети: (оценённые для обучения, лучшие новые, остальные оценённые).
+    """Что смотреть сильной нейросети: (оценённые для обучения, лучшие новые).
 
     Всю галерею незачем: она медленная."""
     db, model_id = store.db, _big_module().MODEL_ID
     done = {r[0] for r in db.execute("SELECT dhash FROM photo_vectors WHERE model=?", (model_id,))}
-    rated = {}
-    for hsh, path in db.execute(
-            "SELECT r.dhash,r.path FROM ratings r WHERE r.dhash!='' AND r.path!='' UNION ALL "
-            "SELECT p.dhash,p.path FROM photos p WHERE p.dhash IN (SELECT dhash FROM ratings)"):
-        rated.setdefault(hsh, []).append(path)
-    enough = max(BIG_RATED, len(rated) * 2 // 5) - len(done & set(rated))
-    # порядок случайный, но постоянный: доля лайков в выборке такая же, как у вас
-    order = sorted((h for h in rated if h not in done), key=lambda h: zlib.crc32(h.encode()))[:max(0, enough)]
+    rated, all_rated = rated_for_vectors(store, done)
     scores, hashes = load_scores(store), {}
     for path, hsh in db.execute("SELECT path,dhash FROM photos WHERE feats IS NOT NULL AND dhash!=''"):
-        if path in scores and hsh not in rated:
+        if path in scores and hsh not in all_rated:
             hashes.setdefault(hsh, []).append(path)
     top = sorted(hashes, key=lambda h: -max(scores[p][0] for p in hashes[h]))[:BIG_TOP]
-    picked = set(order)
-    later = [h for h in rated if h not in done and h not in picked]
-    return {h: rated[h] for h in order}, {h: hashes[h] for h in top if h not in done}, {h: rated[h] for h in later}
+    return rated, {h: hashes[h] for h in top if h not in done}
 
 
 def big_vector_index(app, engine=None, seconds=PHONE_VEC_SECONDS):
@@ -1263,14 +1284,13 @@ def big_vector_index(app, engine=None, seconds=PHONE_VEC_SECONDS):
     if other:                                     # на них держится нынешний прогноз: сами не удаляем
         raise RuntimeError(f"В базе {other} векторов другой нейросети из Colab. Сначала импортируйте файл "
                            "neiro_embeddings_L14.npz, он заменит их.")
-    rated, top, later = big_vector_targets(store)
+    rated, top = big_vector_targets(store)
     groups = [(rated, 0), (top, 1)]
     if (store.get("model") or {}).get("emb"):     # уже обучена на этих векторах: сначала свежие кандидаты
         groups.reverse()
-    groups.append((later, 1))                     # оценённые без вектора тянут прогноз вниз: досматриваем все
     engine = engine or module.BigVision()
     started, made, left = time.time(), 0, [0, 0]
-    total, n = len(rated) + len(top) + len(later), 0
+    total, n = len(rated) + len(top), 0
     for group, kind in groups:
         for hsh, paths in group.items():
             n += 1
@@ -1638,11 +1658,11 @@ def check_lines(metrics):
             else:
                 text += ": на них тоже стало хуже"
             lines.append(text + (f" (на новых {c['new']:.0%})." if c.get("new") is not None else "."))
-    if c.get("no_vec", 0) >= max(50, c.get("n", 0) // 20):
+    if c.get("n", 0) - c.get("no_vec", 0) < min(VEC_RATED, 0.9 * c.get("n", 0)):
         tail = (f" На фото с вектором {c['seen']:.0%}, без него {c['unseen']:.0%}."
                 if c.get("seen") is not None and c.get("unseen") is not None else "")
         lines.append(f"Нейросеть ещё не видела {c['no_vec']} из {c['n']} оценённых фото.{tail} "
-                     "Включите «🧠 Умный режим»: он досмотрит их сам.")
+                     "Включите «🧠 Умный режим»: он досмотрит, сколько нужно для обучения.")
     return lines
 
 
@@ -4229,8 +4249,10 @@ def _run_job_locked(app, args, act, store, count, before, message):
         message = f"Сильная нейросеть посмотрела фото: {made}. Осталось: {left_rated + left_top}."
     elif act == "phone-vec":
         set_status("Нейросеть смотрит новые фото…")
+        began = time.time()
         made, left_rated, left_rest = phone_vector_index(app)
-        store.put("phone_vec", {"rated": left_rated, "rest": left_rest, "ts": time.time()})
+        store.put("phone_vec", {"rated": left_rated, "rest": left_rest, "ts": time.time(),
+                                "speed": round((time.time() - began) / made, 2) if made >= 20 else 0})
         message = f"Нейросеть посмотрела фото: {made}. Осталось: {left_rated + left_rest}."
     elif act == "diag":
         set_status("Проверяю данные и визуальные признаки…")
@@ -5525,7 +5547,9 @@ class Panel:
                     "и собирает лучшие. Или нажмите «🔎 Искать сейчас»."}
         vectors = self.app.store.get("phone_vec") or {}
         if vectors.get("rated", 0) + vectors.get("rest", 0):
-            lines.append(f"Нейросети осталось посмотреть фото: {vectors['rated'] + vectors['rest']}.")
+            left, speed = vectors["rated"] + vectors["rest"], vectors.get("speed") or 0
+            lines.append(f"Нейросети осталось посмотреть фото: {left}"
+                         + (f" ({how_long(left * speed)})." if speed else "."))
         if state.get("vision_error"):
             lines.append("⚠ Нейросеть на телефоне не работает, учусь без неё. " + state["vision_error"])
         big = self.app.store.get("big_vec") or {}
@@ -5533,7 +5557,7 @@ class Panel:
             lines.append("⚠ Сильная нейросеть: " + state["big_error"])
         elif big.get("rated", 0) + big.get("top", 0):
             left, speed = big["rated"] + big["top"], self.app.store.get("big_speed") or 0
-            lines.append(f"Сильной нейросети осталось фото: {left}" + (f" (≈{left * speed / 3600:.1f} ч)." if speed else "."))
+            lines.append(f"Сильной нейросети осталось фото: {left}" + (f" ({how_long(left * speed)})." if speed else "."))
         strong = ((self.model.d.get("emb") or {}).get("share", 0) if self.model else 0)
         if strong:
             lines.append(f"Сильная нейросеть участвует в прогнозе: доля {strong:.0%}.")

@@ -2456,6 +2456,22 @@ class PhoneVectorTests(unittest.TestCase):
         self.assertEqual(self.index(), (0, 0, 0))                                 # повтор ничего не пересчитывает
         self.assertEqual(len(self.app.vision.calls), calls)
 
+    def test_only_new_and_best_photos_are_seen_not_the_whole_gallery(self):
+        train_on_gallery(self.app, 10)
+        rated, every = APP.phone_vector_targets(self.app.store)
+        order = list(every)
+        self.app.store.put("scores", {"sv": APP.SCORE_VERSION, "s": {
+            p: [float(n), 0, 0] for n, h in enumerate(order[1:]) for p in every[h]}})
+        with mock.patch.object(APP, "PHONE_TOP", 3):
+            rest = APP.phone_vector_targets(self.app.store)[1]
+            self.assertEqual(set(rest), {order[0], *order[-3:]})          # новое без рейтинга и три лучших
+            self.index()
+            self.assertEqual(APP.phone_vector_targets(self.app.store), ({}, {}))   # дальше вниз по списку не идёт
+
+    def test_remaining_time_is_said_in_words(self):
+        self.assertEqual([APP.how_long(x) for x in (5, 600, 5400, 96000)],
+                         ["меньше минуты", "≈10 мин", "≈1 ч 30 мин", "≈26 ч"])
+
     def test_unreadable_photo_is_marked_and_not_retried_forever(self):
         real, bad = self.app.vision.encode, []
 
@@ -3003,13 +3019,13 @@ class BigModelTests(unittest.TestCase):
 
     def test_all_rated_and_best_new_are_seen_once(self):
         app = self.app_with_model()
-        rated, top, later = APP.big_vector_targets(app.store)
+        rated, top = APP.big_vector_targets(app.store)
         self.assertTrue(rated and top)
         self.assertFalse(set(rated) & set(top))
-        with mock.patch.object(APP, "BIG_RATED", 3):
-            few, _top, rest = APP.big_vector_targets(app.store)
-        self.assertEqual(set(few) | set(rest), set(rated) | set(later))
-        self.assertTrue(rest)
+        with mock.patch.multiple(APP, VEC_RATED=3, VEC_RECENT=2):
+            few = APP.big_vector_targets(app.store)[0]
+        newest = {r[0] for r in app.store.db.execute("SELECT dhash FROM ratings ORDER BY ts DESC LIMIT 2")}
+        self.assertTrue(newest <= set(few) < set(rated))
         engine = FakeBig()
         with silence():
             made, left_rated, left_top = APP.big_vector_index(app, engine)
