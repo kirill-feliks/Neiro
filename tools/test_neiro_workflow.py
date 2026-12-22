@@ -2396,6 +2396,254 @@ class PhotoVectorTests(unittest.TestCase):
 
 
 
+class FakeVision:
+    """Вместо MobileCLIP: 512 чисел из самой картинки. Считает вызовы."""
+    MODEL_ID = APP.VisionEngine.MODEL_ID
+
+    def __init__(self):
+        self.calls = []
+
+    def encode(self, path):
+        import numpy as np
+        self.calls.append(str(path))
+        with Image.open(path) as im:
+            v = np.asarray(im.convert("RGB").resize((16, 11)), dtype=np.float32).ravel()[:512]
+        v = np.pad(v, (0, 512 - v.size)) - v.mean()
+        return (v / max(float(np.linalg.norm(v)), 1e-6)).astype(np.float32).tobytes()
+
+
+class PhoneVectorTests(unittest.TestCase):
+    """Нейросеть на телефоне: векторы без Colab, отдельно от векторов Colab."""
+
+    def setUp(self):
+        self.reset()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+        self.app.vision = FakeVision()
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+        self.reset()
+
+    @staticmethod
+    def reset():
+        APP.EMB_VECS.clear()
+        APP.PHONE_VECS.clear()
+        APP._EMB_COUNT[0] = APP._PHONE_COUNT[0] = -1
+
+    def index(self, **kw):
+        with silence():
+            return APP.phone_vector_index(self.app, **kw)
+
+    def test_whole_gallery_is_indexed_rated_first_and_resumed(self):
+        train_on_gallery(self.app, 10)
+        rated, rest = APP.phone_vector_targets(self.app.store)
+        self.assertTrue(rated and rest)
+        self.assertEqual(self.index(seconds=-1), (0, len(rated), len(rest)))      # время вышло: ничего не потеряно
+        made, left_rated, left_rest = self.index()
+        self.assertEqual((made, left_rated, left_rest), (len(rated) + len(rest), 0, 0))
+        hashes = {r[0]: r[1] for r in self.app.store.db.execute("SELECT path,dhash FROM photos")}
+        first = [hashes.get(p) for p in self.app.vision.calls[:len(rated)]]
+        self.assertTrue(all(h is None or h in rated for h in first))
+        calls = len(self.app.vision.calls)
+        self.assertEqual(self.index(), (0, 0, 0))                                 # повтор ничего не пересчитывает
+        self.assertEqual(len(self.app.vision.calls), calls)
+
+    def test_unreadable_photo_is_marked_and_not_retried_forever(self):
+        real, bad = self.app.vision.encode, []
+
+        def encode(path):
+            if not bad or str(path) in bad:
+                bad.append(str(path))
+                raise OSError("битый файл")
+            return real(path)
+        self.app.vision.encode = encode
+        self.index()
+        self.assertEqual(len(bad), 1)
+        self.assertEqual(self.index(), (0, 0, 0))
+        self.assertEqual(len(bad), 1)
+        self.assertTrue(all(v.size == 512 for v in APP.phone_vectors(self.app.store).values()))
+
+    def test_ready_vision_embedding_is_reused(self):
+        import numpy as np
+        path = self.app.store.db.execute("SELECT path FROM photos LIMIT 1").fetchone()[0]
+        with self.app.store.db:
+            self.app.store.db.execute("INSERT INTO vision_embeddings VALUES(?,1,1,?,?,1)",
+                                      (path, np.ones(512, dtype=np.float32).tobytes(), FakeVision.MODEL_ID))
+        self.index()
+        self.assertNotIn(path, self.app.vision.calls)
+
+    def test_phone_vectors_improve_blind_ranking_and_help_only_without_colab_vector(self):
+        import numpy as np
+        samples, vecs = PhotoVectorTests.world()
+        plain = APP.train(None, verbose=False, samples=samples, save=False)
+        APP.PHONE_VECS.update(vecs)
+        phone = APP.train(None, verbose=False, samples=samples, save=False)
+        self.assertGreater(phone.d["metrics"]["pairs"], plain.d["metrics"]["pairs"] + 0.15)
+        probe, known = [0.5] * len(APP.NAMES), samples[0][3]
+        self.assertNotEqual(phone.predict(probe, known)[0], phone.predict(probe)[0])
+        self.assertEqual(phone.predict(probe, 12345)[0], phone.predict(probe)[0])
+        rnd = np.random.default_rng(5)          # векторы Colab: другая нейросеть, другая размерность
+        APP.EMB_VECS.update({h: np.concatenate([v, rnd.normal(size=16) * 0.01]) for h, v in vecs.items()})
+        both = APP.train(None, verbose=False, samples=samples, save=False)
+        self.assertIn("emb", both.d)
+        self.assertIn("emb2", both.d)
+        with_colab = both.predict(probe, known)[0]
+        APP.PHONE_VECS.clear()
+        self.assertEqual(both.predict(probe, known)[0], with_colab)               # Colab главнее
+        APP.PHONE_VECS.update(vecs)
+        APP.EMB_VECS.pop(known)
+        self.assertNotEqual(both.predict(probe, known)[0], both.predict(probe)[0])  # иначе работает телефон
+
+    def test_useless_phone_vectors_are_not_used(self):
+        import numpy as np
+        samples, _ = PhotoVectorTests.world()
+        rnd = np.random.default_rng(1)
+        APP.PHONE_VECS.update({s[3]: rnd.normal(size=32).astype(np.float32) for s in samples})
+        model = APP.train(None, verbose=False, samples=samples, save=False)
+        self.assertLessEqual(model.d.get("emb2", {}).get("share", 0.0), 0.2)
+
+
+class SmartModeTests(unittest.TestCase):
+    """«Умный режим»: сам решает, что делать дальше; человек только лайкает и скачивает."""
+
+    def setUp(self):
+        PhoneVectorTests.reset()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+        self.app.vision = FakeVision()
+        train_on_gallery(self.app, 14)
+        self.args = SimpleNamespace(db=str(self.app.db_path), threshold=7.0, workers=2, liked_from=None, port=0)
+        self.panel = APP.Panel(self.app, self.args)
+        self.ran, self.harvests = [], []
+        for name, fake in (("start", self.fake_start), ("harvest_running", lambda: False),
+                           ("harvest_start", self.fake_harvest), ("smart_free_gb", lambda: 50.0)):
+            patcher = mock.patch.object(self.panel, name, side_effect=fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.app.store.db.close()
+        self.tmp.cleanup()
+        PhoneVectorTests.reset()
+
+    def fake_harvest(self, data):
+        self.harvests.append(data)
+        return "Сбор запущен"
+
+    def fake_start(self, act, extra=()):
+        """Настоящая задача, но в этом же процессе."""
+        self.ran.append(act)
+        args = SimpleNamespace(act=act, folder=None, label=None, scope=None, count=None, only_new=False,
+                               threshold=0, **{})
+        with silence():
+            APP.run_job(self.app, args)
+        self.panel.pending, self.panel.job_act = True, act
+        self.panel.collect()
+        return ""
+
+    def spin(self, count=8):
+        for _ in range(count):
+            self.panel.smart_tick()
+
+    def test_off_by_default_and_does_nothing(self):
+        self.spin()
+        self.assertEqual((self.ran, self.harvests), ([], []))
+        self.assertFalse(self.panel.status()["smart"]["on"])
+
+    def test_runs_the_whole_chain_alone_and_then_rests(self):
+        self.panel.tag_list = [{"name": n, "url": f"https://a.example/tag/{n}"} for n in "abc"]
+        self.panel.smart_toggle({"count": 40})
+        self.spin()
+        self.assertEqual(self.ran, ["phone-vec", "train"])            # train сам считает прогнозы для всей галереи
+        self.assertEqual(len(self.harvests), 1)
+        self.assertEqual((self.harvests[0]["count"], self.harvests[0]["after"]), (40, False))
+        self.assertEqual(self.panel.circle_get().get("state"), None)   # Colab не нужен
+        self.assertTrue(self.panel.scores)
+        for i in range(3):                                            # сбор принёс новые фото
+            make_photo(self.root / "Harvest" / "a" / f"new{i}.jpg", 0.9, 900 + i)
+        self.fake_start("scan")
+        self.spin()
+        self.assertEqual(self.ran, ["phone-vec", "train", "scan", "phone-vec", "scores"])
+        self.assertTrue(any("Harvest" in p for p in self.panel.scores))
+        self.assertEqual(len(self.harvests), 1)                       # следующий сбор не раньше чем через 12 ч
+        self.panel.smart_set(harvest_next=0)
+        self.spin(1)
+        self.assertEqual(len(self.harvests), 2)
+
+    def test_without_vision_model_keeps_learning_and_explains(self):
+        with mock.patch.object(APP, "get_vision", side_effect=RuntimeError("нет onnxruntime")):
+            self.panel.smart_toggle({})
+            self.panel.smart_set(need_scores=True)
+            self.spin()
+        self.assertEqual(self.ran.count("phone-vec"), 1)              # не долбится каждые 15 секунд
+        self.assertIn("scores", self.ran)
+        self.assertIn("нет onnxruntime", self.panel.smart_info()["text"])
+
+    def test_low_disk_and_missing_tags_pause_harvest_with_a_reason(self):
+        self.panel.smart_toggle({})
+        self.assertIn("Найти теги", self.panel.smart_info()["text"])
+        self.panel.tag_list = [{"name": "a", "url": "https://a.example/tag/a"}]
+        with mock.patch.object(self.panel, "smart_free_gb", return_value=1.0):
+            self.spin(1)
+            self.assertIn("свободно 1.0 ГБ", self.panel.smart_info()["text"])
+        self.assertEqual(self.harvests, [])
+
+    def test_ranking_is_not_changed_while_the_user_is_in_best(self):
+        self.panel.smart_toggle({})
+        self.ran.clear()
+        self.panel.mode, self.panel.last_user = "best", time.time()
+        self.panel.smart_set(need_scores=True, sighted=False)
+        self.spin()
+        self.assertNotIn("scores", self.ran)
+        self.assertNotIn("train", self.ran)
+        self.panel.last_user = 0
+        self.spin()
+        self.assertTrue({"train", "scores"} & set(self.ran))
+
+    def test_best_grid_downloads_chosen_as_likes_and_never_repeats_a_page(self):
+        self.fake_start("scores")
+        db = self.app.store.db
+        page = self.panel.best_grid({})
+        ids = [x["id"] for x in page["items"]]
+        self.assertGreaterEqual(len(ids), 3)
+        scores = [x["score"] for x in page["items"]]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+        items = dict(self.panel.best_items)
+        chosen, before = ids[:2], db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        with mock.patch.object(APP.shutil, "which", return_value=None):
+            after = self.panel.best_download({"chosen": chosen, "shown": ids})
+        self.assertIn("Скачано 2", after["msg"])
+        for number in chosen:
+            path = items[number]["path"]
+            dest = db.execute("SELECT dest FROM best_copies WHERE src_path=?", (path,)).fetchone()[0]
+            self.assertEqual(Path(dest).read_bytes(), Path(path).read_bytes())
+            self.assertTrue(Path(path).is_file())
+        # выбранные стали лайками, невыбранные дизлайками не стали
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], before + 2)
+        again = {i["path"] for i in self.panel.best_items.values()}
+        self.assertFalse(again & {i["path"] for i in items.values()})
+        # чужие и повторные номера безопасны
+        self.assertNotIn("Скачано", self.panel.best_download({"chosen": chosen + ["x", 5], "shown": []})["msg"])
+
+    def test_failed_copy_is_reported_and_not_counted_as_like(self):
+        self.fake_start("scores")
+        ids = [x["id"] for x in self.panel.best_grid({})["items"]]
+        before = self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        with mock.patch.object(APP, "transfer_once", side_effect=OSError("нет места")):
+            page = self.panel.best_download({"chosen": ids[:1], "shown": ids})
+        self.assertIn("нет места", page["msg"])
+        self.assertIn(ids[0], [x["id"] for x in page["items"]])
+        self.assertEqual(self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], before)
+
+
 class GradientTreesTests(unittest.TestCase):
     """Деревья-бустинг как четвёртый участник ансамбля: помогают на сочетаниях признаков, не ломают обучение."""
 
