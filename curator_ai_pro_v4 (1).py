@@ -104,7 +104,7 @@ SMART_FULL_NEW = 60            # новых оценок для полного �
 SMART_FULL_HOURS = 2           # и не чаще этого
 SMART_QUIET = 180              # сек без действий: можно менять рейтинг, пока открыты «Лучшие»
 BIG_TOP = 1000                 # сильная нейросеть смотрит оценённые фото и столько лучших новых
-PHONE_TOP = 3000               # быстрая нейросеть: новые и столько лучших по рейтингу, а не вся галерея
+PHONE_TOP = 1500               # быстрая нейросеть: новые и столько лучших по рейтингу, а не вся галерея
 VEC_RATED = 3000               # оценённых фото с вектором хватает для обучения
 VEC_RECENT = 1000              # последние оценки получают вектор всегда: на них модель учится новому
 SITE_GALLERY = 40              # ❤ на обложке галереи: сколько кадров скачать
@@ -191,7 +191,7 @@ def progress(done, total, started, label):
     speed = done / elapsed
     eta = (total - done) / speed if speed else 0
     text = (f"{label} {bar(done, total, 14)} {done}/{total} "
-            + (f"{speed:.0f} фото/с" if speed >= 1 else f"{1 / speed:.1f} с/фото" if speed else "")
+            + (f"{speed:.0f} фото/с" if speed >= 1 else f"1 фото за {1 / speed:.1f} с" if speed else "")
             + f", осталось {how_long(eta)}")
     print("\r" + text + "\x1b[K" if sys.stdout.isatty() else text,
           end="" if done < total else "\n", flush=True)
@@ -1226,26 +1226,33 @@ def phone_vector_index(app, seconds=PHONE_VEC_SECONDS):
                 store.db.executemany("INSERT OR REPLACE INTO phone_vectors VALUES(?,?,?)", buffer)
             buffer.clear()
 
-    for n, (hsh, paths, is_rated) in enumerate(todo, 1):
+    ready = {r[0]: r[1] for r in store.db.execute(
+        "SELECT path,embedding FROM vision_embeddings WHERE model_id=?", (engine.MODEL_ID,))}
+    work = []
+    for hsh, paths, is_rated in todo:
         path = next((p for p in paths if Path(p).is_file()), None)
-        if path is None:
-            continue                          # файл временно недоступен: попробуем в другой раз
-        if time.time() - started > seconds:
-            left[0 if is_rated else 1] += 1
-            continue
-        try:
-            row = store.db.execute("SELECT embedding FROM vision_embeddings WHERE path=? AND model_id=?",
-                                   (path, engine.MODEL_ID)).fetchone()
-            raw = row[0] if row else engine.encode(path)
-            vec = np.frombuffer(raw, dtype=np.float32).astype(np.float16).tobytes()
-        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
-            print(yellow(f"Вектор пропущен, {Path(path).name}: {str(exc)[:100]}"))
+        if path in ready:
+            buffer.append((hsh, np.frombuffer(ready[path], dtype=np.float32).astype(np.float16).tobytes(),
+                           engine.MODEL_ID))
+            made += 1
+        elif path is not None:                # недоступный сейчас файл попробуем в другой раз
+            work.append((hsh, path, is_rated))
+    flush()
+    seen = 0
+    for i, raw in _big_module().encode_ahead(engine, [w[1] for w in work], lambda: time.time() - started <= seconds):
+        seen = i + 1
+        if isinstance(raw, Exception):
+            print(yellow(f"Вектор пропущен, {Path(work[i][1]).name}: {str(raw)[:100]}"))
             vec = b""                         # файл не читается: помечаем, чтобы не пробовать вечно
-        buffer.append((hsh, vec, engine.MODEL_ID))
+        else:
+            vec = np.frombuffer(raw, dtype=np.float32).astype(np.float16).tobytes()
+        buffer.append((work[i][0], vec, engine.MODEL_ID))
         made += bool(vec)
         if len(buffer) >= 20:
             flush()
-            progress(n, len(todo), started, "Нейросеть смотрит фото")
+            progress(seen, len(work), started, "Нейросеть смотрит фото")
+    for _hsh, _path, is_rated in work[seen:]:
+        left[0 if is_rated else 1] += 1
     flush()
     return made, left[0], left[1]
 
@@ -1290,26 +1297,25 @@ def big_vector_index(app, engine=None, seconds=PHONE_VEC_SECONDS):
         groups.reverse()
     engine = engine or module.BigVision()
     started, made, left = time.time(), 0, [0, 0]
-    total, n = len(rated) + len(top), 0
+    work = []
     for group, kind in groups:
         for hsh, paths in group.items():
-            n += 1
             path = next((p for p in paths if Path(p).is_file()), None)
-            if path is None:
-                continue
-            if time.time() - started > seconds:
-                left[kind] += 1
-                continue
-            try:
-                vec = engine.encode(path)
-            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
-                print(yellow(f"Вектор пропущен, {Path(path).name}: {str(exc)[:100]}"))
-                vec = b""
-            with store.db:
-                store.db.execute("INSERT OR REPLACE INTO photo_vectors VALUES(?,?,?)", (hsh, vec, module.MODEL_ID))
-            made += bool(vec)
-            if n % 5 == 0:
-                progress(n, total, started, "Сильная нейросеть смотрит фото")
+            if path is not None:
+                work.append((hsh, path, kind))
+    seen = 0
+    for i, vec in module.encode_ahead(engine, [w[1] for w in work], lambda: time.time() - started <= seconds):
+        seen = i + 1
+        if isinstance(vec, Exception):
+            print(yellow(f"Вектор пропущен, {Path(work[i][1]).name}: {str(vec)[:100]}"))
+            vec = b""
+        with store.db:
+            store.db.execute("INSERT OR REPLACE INTO photo_vectors VALUES(?,?,?)", (work[i][0], vec, module.MODEL_ID))
+        made += bool(vec)
+        if seen % 5 == 0:
+            progress(seen, len(work), started, "Сильная нейросеть смотрит фото")
+    for _hsh, _path, kind in work[seen:]:
+        left[kind] += 1
     return made, left[0], left[1]
 
 
@@ -1958,16 +1964,6 @@ class VisionEngine:
                                "Если onnxruntime недоступен в Termux, этот режим пока не запустится.") from exc
         if not model_path.is_file():
             raise RuntimeError(f"Не найден ONNX-файл визуальной модели: {model_path}")
-        opts = ort.SessionOptions()
-        # Потоки: по умолчанию до 4 (на телефоне индексация идёт быстрее, чем на 2);
-        # NEIRO_VISION_THREADS=2 вернёт щадящий режим, если телефон сильно греется.
-        try:
-            threads = int(os.environ.get("NEIRO_VISION_THREADS", "") or min(4, os.cpu_count() or 2))
-        except ValueError:
-            threads = 2
-        opts.intra_op_num_threads = max(1, min(threads, 8))
-        opts.inter_op_num_threads = 1
-        opts.enable_mem_pattern = False
         self.np = np
         # Не даём незнакомому или повреждённому файлу молча стать «моделью».
         digest = hashlib.sha256()
@@ -1982,8 +1978,8 @@ class VisionEngine:
                                  "CPUExecutionProvider") if p in available]
         if not providers:
             providers = ["CPUExecutionProvider"]
-        self.session = ort.InferenceSession(str(model_path), sess_options=opts,
-                                            providers=providers)
+        # Потоки и ускоритель подбираются измерением на этом телефоне; NEIRO_VISION_THREADS=2 — щадящий режим.
+        self.session = _big_module().fastest_session(model_path, (1, 3, 256, 256), providers)
         inputs, outputs = self.session.get_inputs(), self.session.get_outputs()
         if not inputs or not outputs:
             raise RuntimeError("В ONNX-модели отсутствуют входы или выходы.")
@@ -1995,6 +1991,9 @@ class VisionEngine:
         self.providers = self.session.get_providers()
 
     def encode(self, path):
+        return self.infer(self.load(path))
+
+    def load(self, path):
         np = self.np
         with Image.open(path) as im:
             # Decode JPEGs at reduced resolution where Pillow supports draft().
@@ -2011,7 +2010,10 @@ class VisionEngine:
             im = im.resize((256, 256), Image.Resampling.BILINEAR).convert("RGB")
             x = np.asarray(im, dtype=np.float32) / 255.0
         # Xenova MobileCLIP-S2 preprocessor: rescale to [0,1], no mean/std normalization.
-        x = x.transpose(2, 0, 1)[None, ...].astype(np.float32)
+        return x.transpose(2, 0, 1)[None, ...].astype(np.float32)
+
+    def infer(self, x):
+        np = self.np
         out = self.session.run([self.output_name], {self.input_name: x})[0]
         vec = np.asarray(out, dtype=np.float32).reshape(-1)
         if vec.size != 512 or not np.isfinite(vec).all():
@@ -4221,12 +4223,13 @@ def _run_job_locked(app, args, act, store, count, before, message):
     elif act == "emb-import":
         found = Path(args.folder) if args.folder and Path(args.folder).is_file() else None
         if found is None:             # самый свежий neiro_embeddings*.npz в домашней папке или рядом с фото
-            pool = [f for place in (Path.home(), app.source, app.source.parent)
+            shared = Path("/storage/emulated/0")     # файл из Диска или браузера обычно попадает в Download
+            pool = [f for place in (Path.home(), app.source, app.source.parent, shared, shared / "Download")
                     for f in place.glob("neiro_embeddings*.npz") if f.is_file()]
             found = max(pool, key=lambda f: f.stat().st_mtime) if pool else None
         if not found:
-            message = ("Файл neiro_embeddings.npz не найден. Положите его в домашнюю папку Termux "
-                       "или в папку с фото и нажмите кнопку снова.")
+            message = ("Файл neiro_embeddings.npz не найден. Скачайте его в папку Download "
+                       "и нажмите кнопку снова.")
         else:
             set_status("Читаю векторы фото…")
             added = import_embeddings(store, found)
@@ -4485,7 +4488,8 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="row one"><button id="auto_mode" class="yes">🔁 Авто-цикл: вы оцениваете, остальное сама</button></div>
 <div class="row one"><button id="autotrain_btn">🤖 Автообучение…</button></div>
 <div class="row one"><button id="grid_btn">🔲 Быстрая сетка: тап по тем, что нравятся</button></div>
-<div class="row one"><button data-act="emb-import">🧠 Подключить векторы фото (файл с компьютера)</button></div>
+<div class="row one"><button data-act="colab-pack">☁ Архив для Colab: посчитать все фото быстро</button></div>
+<div class="row one"><button data-act="emb-import">🧠 Подключить векторы фото (файл из Colab)</button></div>
 <div class="row"><button id="teach">🎓 Оценивать</button>
 <button id="best_mode">⭐ Лучшие фото</button></div>
 <div class="row one threshold">
@@ -7085,6 +7089,12 @@ class Panel:
             return self.reply(data["mode"], self.tags_find(data))
         if data["act"] == "harvest-stop":
             return self.reply(data["mode"], self.harvest_stop())
+        if data["act"] == "colab-pack":
+            if self.thumbs_proc is not None and self.thumbs_proc.poll() is None:
+                return self.reply(data["mode"], "Архив уже готовится.")
+            self.done = ""
+            self.make_thumbs()
+            return self.reply(data["mode"], self.done.strip() or "Не найден tools/make_thumbs.py.")
         if data["act"] == "circle":
             return self.reply(data["mode"], self.circle_start(data))
         if data["act"] == "circle-copy":

@@ -26,6 +26,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import zipfile
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -2971,6 +2972,47 @@ class FakeBig:
         return (vec / np.linalg.norm(vec)).astype(np.float16).tobytes()
 
 
+class ColabArchiveTests(unittest.TestCase):
+    """Архив для Colab: оценённые первыми, посчитанное не повторяется."""
+
+    def pack(self, db, out):
+        with silence():
+            code = subprocess.run([sys.executable, str(APP_FILE.parent / "tools" / "make_thumbs.py"),
+                                   "--db", str(db), "--out", str(out)], capture_output=True, text=True)
+        self.assertEqual(code.returncode, 0, code.stderr)
+        if not out.exists():
+            return []
+        with zipfile.ZipFile(out) as z:
+            return [Path(n).stem for n in z.namelist()]
+
+    def test_rated_first_known_skipped_and_broken_archive_rebuilt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            store, out = APP.Store(tmp / "c.db"), tmp / "t.zip"
+            hashes = [f"{n:016x}" for n in range(1, 5)]
+            for n, h in enumerate(hashes):
+                make_photo(tmp / f"{h}.jpg", n / 4, n + 1)
+            with store.db:
+                for h in hashes[:3]:
+                    store.db.execute("INSERT INTO photos VALUES(?,?,?,?,?,?,?,?,?)",
+                                     (str(tmp / f"{h}.jpg"), 1, 1, APP.FEATURE_VERSION, b"", h, 9, 9, None))
+                store.db.execute("INSERT INTO ratings VALUES('k',?,?,9,?,1,1,NULL,'import',?)",
+                                 (hashes[3], str(tmp / f"{hashes[3]}.jpg"), b"", APP.FEATURE_VERSION))
+            vector = lambda h: store.db.execute("INSERT INTO photo_vectors VALUES(?,?,?)",
+                                                (h, b"12", "ViT-L-14/laion2b_s32b_b82k"))
+            with store.db:
+                vector(hashes[0])
+            self.assertEqual(self.pack(tmp / "c.db", out),
+                             [hashes[3], hashes[1], hashes[2]])
+            out.write_bytes(out.read_bytes()[:50])            # Android убил процесс посреди записи
+            self.assertEqual(len(self.pack(tmp / "c.db", out)), 3)
+            with store.db:
+                for h in hashes[1:]:
+                    vector(h)
+            self.assertEqual(self.pack(tmp / "c.db", out), [])   # всё посчитано: архив не нужен
+            store.db.close()
+
+
 class BigModelTests(unittest.TestCase):
     """Сильная нейросеть: сжатие при скачивании, докачка, проверка файла, порядок фото."""
 
@@ -3028,6 +3070,45 @@ class BigModelTests(unittest.TestCase):
             return real(stream, count)
         with mock.patch.object(self.big, "read_exact", flaky):
             self.assertEqual(self.install(recipe).read_bytes(), out)
+
+    def test_fastest_setting_is_measured_once_and_must_keep_the_vector(self):
+        import numpy as np
+        path, built = self.dir / "v.onnx", []
+        path.write_bytes(b"x")
+
+        class Session:
+            def __init__(self, _path, sess_options, providers):
+                self.threads, self.providers = sess_options.intra_op_num_threads, providers
+                built.append((self.threads, providers))
+
+            def get_inputs(self):
+                return [SimpleNamespace(name="x")]
+
+            def run(self, _names, _x):
+                broken = self.threads == 8             # самая быстрая, но портит вектор
+                time.sleep(0.001 if broken else {4: 0.02, 6: 0.01}.get(self.threads, 0.04))
+                return [np.array([0.0, 1.0] if broken else [1.0, 0.0])]
+        ort = SimpleNamespace(SessionOptions=SimpleNamespace, InferenceSession=Session, __version__="1")
+        with mock.patch.dict(sys.modules, {"onnxruntime": ort}), mock.patch.object(os, "cpu_count", lambda: 8), \
+                mock.patch.dict(os.environ, {"NEIRO_VISION_THREADS": ""}):
+            pick = lambda: self.big.fastest_session(path, (1, 3, 8, 8), say=lambda _s: None).threads
+            self.assertEqual(pick(), 6)
+            built.clear()
+            self.assertEqual((pick(), len(built)), (6, 1))        # второй раз не измеряет
+
+    def test_reading_ahead_keeps_order_errors_and_stops_in_time(self):
+        def load(path):
+            time.sleep(0.02 if path % 2 else 0)
+            if path == 3:
+                raise OSError("битый")
+            return path
+        engine = SimpleNamespace(load=load, infer=lambda x: x * 10)
+        got = list(self.big.encode_ahead(engine, list(range(6))))
+        self.assertEqual([i for i, _v in got], list(range(6)))
+        self.assertIsInstance(got[3][1], OSError)
+        self.assertEqual([v for i, v in got if i != 3], [0, 10, 20, 40, 50])
+        left = iter([True, True, False])
+        self.assertEqual(len(list(self.big.encode_ahead(engine, list(range(6)), lambda: next(left)))), 2)
 
     def test_wrong_file_is_rejected(self):
         _out, recipe = self.fixture()

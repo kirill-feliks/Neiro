@@ -147,28 +147,125 @@ def install(target: Path | None = None, source: str = SOURCE, recipe=RECIPE, say
     return target
 
 
+def fastest_session(path, shape, providers=("CPUExecutionProvider",), say=print):
+    """Самая быстрая настройка нейросети на этом телефоне.
+
+    Больше потоков не всегда быстрее (мешают медленные ядра), ускорители тоже не всегда помогают, поэтому
+    один раз измеряем и запоминаем рядом с моделью. Настройка, которая меняет сам вектор, не берётся."""
+    import numpy as np
+    import onnxruntime as ort
+    path, cores = Path(path), os.cpu_count() or 2
+
+    def build(threads, names):
+        options = ort.SessionOptions()
+        options.intra_op_num_threads, options.inter_op_num_threads = threads, 1
+        options.enable_mem_pattern = False
+        return ort.InferenceSession(str(path), sess_options=options, providers=list(names))
+    try:
+        fixed = int(os.environ.get("NEIRO_VISION_THREADS", "") or 0)
+    except ValueError:
+        fixed = 0
+    if fixed:
+        return build(max(1, min(fixed, 8)), providers)
+    note = path.with_suffix(".speed.json")
+    key = [ort.__version__, cores, path.stat().st_size, list(providers)]
+    try:
+        saved = json.loads(note.read_text())
+        if saved["key"] == key:
+            return build(saved["threads"], saved["providers"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    say("Подбираю самую быструю настройку для этого телефона (один раз, около минуты)…")
+    x = np.random.default_rng(0).random(shape, dtype=np.float32)
+    cpu, usual = ["CPUExecutionProvider"], min(4, cores)
+    plans = [(usual, list(providers))] + ([(usual, cpu)] if list(providers) != cpu else [])
+    best = main = None
+
+    def attempt(threads, names):
+        nonlocal best, main
+        try:
+            session = build(threads, names)
+            name = session.get_inputs()[0].name
+            vec = np.asarray(session.run(None, {name: x})[0]).ravel()
+            times = []
+            for _ in range(3):
+                began = time.perf_counter()
+                session.run(None, {name: x})
+                times.append(time.perf_counter() - began)
+        except Exception:
+            if main is None:
+                raise                                 # не работает и обычная настройка: пусть ошибку увидят
+            return
+        vec = vec / max(float(np.linalg.norm(vec)), 1e-9)
+        if main is None:
+            main = vec
+        speed = sorted(times)[1]
+        if float(vec @ main) > 0.995 and (best is None or speed < best[0] * 0.95):
+            best = (speed, threads, names, session)
+    for threads, names in plans:
+        attempt(threads, names)
+    for threads in sorted({2, 3, 6, 8} - {usual}):
+        if threads <= cores:
+            attempt(threads, best[2])
+    speed, threads, names, session = best
+    say(f"Выбрано: {threads} потока(ов), {speed:.2f} с на фото.")
+    try:
+        note.write_text(json.dumps({"key": key, "threads": threads, "providers": names, "seconds": round(speed, 3)}))
+    except OSError:
+        pass                                          # в следующий раз измерим снова
+    return session
+
+
+def encode_ahead(engine, paths, more=lambda: True, ahead=3):
+    """Пары (номер, вектор или ошибка). Пока нейросеть занята одним фото, следующие уже читаются с диска."""
+    from concurrent.futures import ThreadPoolExecutor
+    if not hasattr(engine, "load"):
+        for i, path in enumerate(paths):
+            if not more():
+                return
+            try:
+                yield i, engine.encode(path)
+            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+                yield i, exc
+        return
+    with ThreadPoolExecutor(2) as pool:
+        waiting, at = [], 0
+        try:
+            while more():
+                while at < len(paths) and len(waiting) < ahead:
+                    waiting.append((at, pool.submit(engine.load, paths[at])))
+                    at += 1
+                if not waiting:
+                    return
+                i, job = waiting.pop(0)
+                try:
+                    x = job.result()
+                except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+                    yield i, exc
+                    continue
+                yield i, engine.infer(x)
+        finally:
+            for _i, job in waiting:
+                job.cancel()
+
+
 class BigVision:
     """Вектор фото (768 чисел, float16), совместимый с neiro_embeddings_L14.npz из Colab."""
     MODEL_ID = MODEL_ID
 
     def __init__(self, path: Path | None = None):
         import numpy as np
-        import onnxruntime as ort
         path = Path(path or model_path())
         if not path.is_file():
             raise RuntimeError("Сильная нейросеть не установлена.")
-        options = ort.SessionOptions()
-        try:
-            threads = int(os.environ.get("NEIRO_VISION_THREADS", "") or min(4, os.cpu_count() or 2))
-        except ValueError:
-            threads = 2
-        options.intra_op_num_threads = max(1, min(threads, 8))
-        options.inter_op_num_threads = 1
         self.np = np
-        self.session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+        self.session = fastest_session(path, (1, 3, SIDE, SIDE))
         self.name = self.session.get_inputs()[0].name
 
     def encode(self, path) -> bytes:
+        return self.infer(self.load(path))
+
+    def load(self, path):
         np = self.np
         with Image.open(path) as im:
             im.draft("RGB", (SIDE * 2, SIDE * 2))
@@ -183,7 +280,10 @@ class BigVision:
             left, top = (im.width - SIDE) // 2, (im.height - SIDE) // 2
             x = np.asarray(im.crop((left, top, left + SIDE, top + SIDE)), dtype=np.float32)
         # у этой модели нормализация 0.5/0.5 (open_clip: INCEPTION_MEAN/STD), а не обычная для CLIP
-        x = ((x / 255.0 - 0.5) / 0.5).transpose(2, 0, 1)[None]
+        return ((x / 255.0 - 0.5) / 0.5).transpose(2, 0, 1)[None]
+
+    def infer(self, x) -> bytes:
+        np = self.np
         vec = np.asarray(self.session.run(None, {self.name: x})[0], dtype=np.float32).reshape(-1)
         norm = float(np.linalg.norm(vec))
         if vec.size != DIM or not np.isfinite(vec).all() or norm < 1e-9:

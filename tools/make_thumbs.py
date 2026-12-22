@@ -2,13 +2,14 @@
 # -*- coding: utf-8 -*-
 """Маленькие копии фото для подсчёта векторов в Google Colab (запускать на телефоне в Termux).
 
-Берёт фото, уже известные NEIRO (таблица photos), и делает уменьшенные копии 336 px с именем
+Берёт фото, известные NEIRO (сначала оценённые, в том числе из папок Liked/Disliked, затем вся галерея),
+у которых ещё нет вектора ViT-L-14, и делает уменьшенные копии 336 px с именем
 <отпечаток>.jpg в один zip. Оригиналы только читаются. В архив не попадают пути и имена файлов.
 20 тысяч фото ≈ 300–500 МБ вместо десятков гигабайт.
 
 Запуск:  python tools/make_thumbs.py            (база ~/.curator/curator.db)
 Архив:   /storage/emulated/0/neiro_thumbs.zip   (видно в «Файлах» и в приложении Google Диск)
-Повторный запуск дописывает только новые фото.
+Повторный запуск дописывает только новые фото. Если всё из старого архива уже посчитано, архив собирается заново.
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 
+MODEL = "ViT-L-14/laion2b_s32b_b82k"          # та же, что в блокноте Colab
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Уменьшенные копии фото для Colab")
@@ -33,18 +35,33 @@ def main(argv=None) -> int:
         print(f"База не найдена: {db_path}")
         return 2
     db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    rows = db.execute("SELECT path, dhash FROM photos WHERE dhash IS NOT NULL").fetchall()
+    rows = db.execute("SELECT path, dhash FROM ratings WHERE path != ''").fetchall()      # на них модель учится
+    rows += db.execute("SELECT path, dhash FROM photos WHERE dhash IS NOT NULL").fetchall()
+    try:
+        ready = {r[0] for r in db.execute(
+            "SELECT dhash FROM photo_vectors WHERE model=? AND length(vec)>0", (MODEL,))}
+    except sqlite3.OperationalError:              # старая база без таблицы векторов
+        ready = set()
     db.close()
     out = Path(args.out).expanduser()
     done = set()
     if out.exists():
-        with zipfile.ZipFile(out) as old:
-            done = {Path(n).stem for n in old.namelist()}
+        try:
+            with zipfile.ZipFile(out) as old:
+                done = {Path(n).stem for n in old.namelist()}
+        except zipfile.BadZipFile:                # прошлый запуск оборвался на середине
+            done = set()
+        if done <= ready:
+            out.unlink()
+            done = set()
     todo = {}
     for path, hsh in rows:
-        if hsh and hsh not in done and hsh not in todo:
+        if hsh and hsh not in done and hsh not in ready and (hsh not in todo or not Path(todo[hsh]).is_file()):
             todo[hsh] = path
-    print(f"Фото в базе: {len(rows)}, уже в архиве: {len(done)}, добавлю: {len(todo)}", flush=True)
+    print(f"Уже посчитано: {len(ready)}, в архиве: {len(done)}, добавлю: {len(todo)}", flush=True)
+    if not todo and not done:
+        print("Готово: все фото уже посчитаны, архив не нужен.")
+        return 0
     bad = 0
     with zipfile.ZipFile(out, "a", compression=zipfile.ZIP_STORED) as z:
         for number, (hsh, path) in enumerate(todo.items(), 1):
