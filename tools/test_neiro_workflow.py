@@ -2913,6 +2913,47 @@ class SmartModeTests(unittest.TestCase):
         self.assertEqual((store.get("lesson"), store.get("lessons")[0]["top"]), ([], [1, 2]))
         self.assertIn("Фото 1 из", self.panel.versus_step({"lesson": True})["msg"])
 
+    def test_night_looks_at_everything_trains_and_reports(self):
+        store = self.app.store
+        limit = mock.patch.object(APP, "PHONE_TOP", 2)
+        limit.start()
+        self.addCleanup(limit.stop)
+        few = len(APP.phone_vector_targets(store)[1])
+        self.panel.night_toggle({"hour": 7})
+        self.assertGreater(len(APP.phone_vector_targets(store)[1]) + self.panel.night_counts()["seen"], few)
+        self.assertTrue(self.panel.smart_on)
+        night = store.get("night")
+        self.assertTrue(APP.NIGHT_FINISH < night["until"] - time.time() <= 25 * 3600 + APP.NIGHT_FINISH)
+        self.assertEqual(time.localtime(night["until"])[3:5], (7, 0))
+        self.spin(12)
+        self.ran.clear()
+        store.put("night", {**store.get("night"), "stage": "look", "until": time.time() + 60})
+        self.spin(3)
+        self.assertEqual(self.ran[0], "train")
+        report = self.panel.night_info()
+        self.assertFalse(report["on"])
+        self.assertIn("Угадывает ваш вкус вслепую", report["text"])
+        self.assertFalse(self.panel.smart_on)                    # вернулось, как было вечером
+
+    def test_night_keeps_the_evening_model_when_training_got_worse(self):
+        store = self.app.store
+        evening = store.get("model")
+        with mock.patch.object(self.panel, "night_quality", side_effect=[(None, 0.9), (None, 0.8), (None, 0.9)]):
+            self.panel.night_toggle({"hour": 7})
+            store.put("night", {**store.get("night"), "stage": "look", "until": time.time() + 60})
+            self.spin(1)
+            kept = store.get("night_model")
+            self.assertEqual(store.get("night")["stage"], "train")
+            self.spin(2)
+        self.assertEqual((store.get("model")["stamp"], kept["stamp"]), (evening["stamp"],) * 2)
+        self.assertIn("оставил вечернюю", self.panel.night_info()["text"])
+
+    def test_night_can_be_stopped(self):
+        self.panel.night_toggle({"hour": 6})
+        self.assertTrue(self.panel.night_info()["on"])
+        self.assertIn("остановлена", self.panel.night_toggle({}))
+        self.assertFalse(self.panel.smart_on or self.panel.night_info()["on"])
+
     def test_lesson_adds_photos_unlike_everything_rated(self):
         import numpy as np
         self.panel.versus_fill()

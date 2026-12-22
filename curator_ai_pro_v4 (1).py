@@ -103,6 +103,7 @@ TAG_HELP = 0.35                # фото видела нейросеть: те�
 SMART_FREE_GB = 5              # меньше свободного места: сбор не запускается
 SMART_FULL_NEW = 60            # новых оценок для полного обучения
 SMART_FULL_HOURS = 2           # и не чаще этого
+NIGHT_FINISH = 3600            # за сколько секунд до утра ночь переходит к полному обучению
 SMART_QUIET = 180              # сек без действий: можно менять рейтинг, пока открыты «Лучшие»
 BIG_TOP = 1000                 # сильная нейросеть смотрит оценённые фото и столько лучших новых
 PHONE_TOP = 1500               # быстрая нейросеть: новые и столько лучших по рейтингу, а не вся галерея
@@ -1174,6 +1175,11 @@ def phone_vectors(store):
     return PHONE_VECS
 
 
+def night_active(store):
+    """Идёт «Ночная учёба»: времени много, поэтому смотрим все оценённые и всю галерею, а не часть."""
+    return bool((store.get("night") or {}).get("stage"))
+
+
 def rated_for_vectors(store, done):
     """Оценённые фото, которым нужен вектор: последние оценки и постоянная выборка из остальных."""
     db, paths = store.db, {}
@@ -1185,7 +1191,7 @@ def rated_for_vectors(store, done):
         "SELECT dhash FROM ratings WHERE dhash!='' ORDER BY ts DESC LIMIT ?", (VEC_RECENT,))}
     # порядок случайный, но постоянный: доля лайков в выборке такая же, как у вас
     order = sorted(paths, key=lambda h: (h not in recent, zlib.crc32(h.encode())))
-    enough = max(VEC_RATED, len(paths) * 2 // 5) - len(done & set(paths))
+    enough = len(paths) if night_active(store) else max(VEC_RATED, len(paths) * 2 // 5) - len(done & set(paths))
     todo = [h for h in order if h not in done]
     return {h: paths[h] for n, h in enumerate(todo) if n < enough or h in recent}, set(paths)
 
@@ -1202,13 +1208,14 @@ def phone_vector_targets(store):
     emb = (store.get("model") or {}).get("emb")
     if emb and not emb.get("both"):
         done |= {r[0] for r in db.execute("SELECT dhash FROM photo_vectors")}
+    limit = None if night_active(store) else PHONE_TOP
     scores, fresh, known = load_scores(store), {}, {}
     for hsh, path in db.execute("SELECT dhash,path FROM photos WHERE feats IS NOT NULL AND dhash!='' "
                                 "ORDER BY mtime DESC"):       # новые (из парсера) раньше старых
         if hsh not in all_rated:
             (known if path in scores else fresh).setdefault(hsh, []).append(path)
-    top = sorted(known, key=lambda h: -max(scores[p][0] for p in known[h]))[:PHONE_TOP]
-    rest = {h: fresh[h] for h in list(fresh)[:PHONE_TOP] if h not in done and h not in known}
+    top = sorted(known, key=lambda h: -max(scores[p][0] for p in known[h]))[:limit]
+    rest = {h: fresh[h] for h in list(fresh)[:limit] if h not in done and h not in known}
     rest.update((h, known[h]) for h in top if h not in done)
     return rated, rest
 
@@ -1281,7 +1288,7 @@ def big_vector_targets(store):
     for path, hsh in db.execute("SELECT path,dhash FROM photos WHERE feats IS NOT NULL AND dhash!=''"):
         if path in scores and hsh not in all_rated:
             hashes.setdefault(hsh, []).append(path)
-    top = sorted(hashes, key=lambda h: -max(scores[p][0] for p in hashes[h]))[:BIG_TOP]
+    top = sorted(hashes, key=lambda h: -max(scores[p][0] for p in hashes[h]))[:None if night_active(store) else BIG_TOP]
     return rated, {h: hashes[h] for h in top if h not in done}
 
 
@@ -4484,7 +4491,10 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="row one"><b>ИСТОЧНИК</b>
 <div id="source_label" style="color:#93a0bb">загрузка…</div></div>
 <div class="row one"><select id="focus"></select></div>
-<div class="card"><button id="smart_btn" style="width:100%">🧠 Умный режим</button>
+<div class="card"><div class="row"><button id="n_btn">🌙 Ночная учёба</button>
+<select id="n_hour" aria-label="До какого часа"><option value="5">до 5:00</option><option value="6">до 6:00</option><option value="7" selected>до 7:00</option><option value="8">до 8:00</option><option value="9">до 9:00</option><option value="10">до 10:00</option></select></div>
+<div id="n_text" style="font-size:14px;color:#9be7a5;margin:6px 2px;white-space:pre-line"></div>
+<button id="smart_btn" style="width:100%">🧠 Умный режим</button>
 <div id="smart_text" style="font-size:13px;color:#9be7a5;margin:6px 2px;white-space:pre-line"></div>
 <textarea class="sin" id="s_links" rows="3" style="margin-top:8px" placeholder="Ссылки, по одной в строке. Можно вместе:&#10;https://сайт/ (весь сайт)&#10;https://сайт/tag/ (все теги)&#10;https://сайт/tag/название (один тег)&#10;Пусто: сам выберу теги по вашему вкусу"></textarea>
 <button id="v_open" class="yes" style="width:100%;margin-top:8px">🌐 Смотреть сайт и лайкать</button>
@@ -4706,6 +4716,7 @@ async function poll(){
   try{const d=await api('/status',{tags_rev:tagsRev});if(d.tags){renderTags(d.tags)}if(typeof d.tags_rev==='number')tagsRev=d.tags_rev;
    $('h_state').textContent=d.harvest&&d.harvest.text?(d.harvest.running?'🌐 ':'')+d.harvest.text:'';
    $('c_state').textContent=d.circle||'';
+   if(d.night){$('n_btn').textContent=d.night.on?'🌙 Остановить ночь':'🌙 Ночная учёба';$('n_btn').className=d.night.on?'yes on':'';$('n_hour').disabled=d.night.on;$('n_text').textContent=d.night.text}
    if(d.smart){$('smart_btn').textContent='🧠 Умный режим: '+(d.smart.on?'ВКЛ':'ВЫКЛ, нажмите');$('smart_btn').className=d.smart.on?'yes on':'';smartShow(d.smart)}
    $('big_btn').style.display=d.big?'none':''; 
    $('procs').textContent=d.running?('⏳ Сейчас: '+d.running+(d.waiting&&d.waiting.length?' · дальше по очереди: '+d.waiting.join(', '):'')):'Процессов нет — всё свободно';
@@ -4957,6 +4968,7 @@ $('b_all').onclick=()=>bestGo('/bestsave',{chosen:bestShown,shown:bestShown});
 $('b_ok').onclick=()=>{if(bestMore)bestAll=true;const bad=$('b_bad').checked;bestGo(bad?'/bestsave':'/best',{shown:bestShown,rest_bad:bad})};
 $('grab_btn').onclick=()=>{if(!cur)return;const c=cur;grabIt(c.id,r=>{$('msg').textContent=r.msg;
  if(cur===c&&r.on!==null)$('grab_btn').textContent=r.on?'✅ Скачано (нажмите, чтобы отменить)':'⬇ Скачать это фото'})};
+$('n_btn').onclick=()=>call('/act',{mode,act:'night-toggle',hour:$('n_hour').value,links:$('h_links').value});
 $('smart_btn').onclick=()=>call('/act',{mode,act:'smart-toggle',links:$('h_links').value});
 $('autotrain_btn').onclick=()=>call('/act',{mode,act:'autotrain-toggle'});
 $('h_find').onclick=()=>call('/act',{mode,act:'tags-find',links:$('h_links').value});
@@ -5517,6 +5529,8 @@ class Panel:
     def smart_tick(self):
         """Выбрать следующий шаг. Тяжёлые задачи строго по одной; сбор идёт рядом, базу он не трогает."""
         now, state, store = time.time(), self.smart_get(), self.app.store
+        if self.night_tick(now):
+            return
         if not self.smart_on and not state.get("once"):
             return
         if self.smart_on and not self.harvest_running() and now >= state.get("harvest_next", 0):
@@ -5551,7 +5565,9 @@ class Panel:
                 self.start("scores")
                 return
         left = vectors.get("rated", 1) + vectors.get("rest", 1)
-        if seeing and left > 0 and (self.smart_on or not vectors):    # разовому поиску хватает одной порции
+        if self.night().get("stage") and self.job_act == "phone-vec" and self.big_wanted(state, now):
+            self.start("big-vec")                 # ночью нейросети работают по очереди: обе важны
+        elif seeing and left > 0 and (self.smart_on or not vectors):    # разовому поиску хватает одной порции
             self.start("phone-vec")
         elif self.big_wanted(state, now):
             self.start("big-vec")
@@ -5559,6 +5575,117 @@ class Panel:
             self.smart_set(once=False)            # разовый поиск закончен
             self.smart_note = " ".join(x for x in ("Поиск закончен.", self.harvest_last,
                                                    "Рейтинг готов: нажмите «⬇ Лучшие фото: нажал и скачал».") if x)
+
+    # ── «Ночная учёба»: обе нейросети смотрят всё, что успеют, под утро полное обучение и отчёт ──
+    def night(self):
+        return self.app.store.get("night") or {}
+
+    def night_counts(self):
+        one = lambda sql: self.app.store.db.execute(sql).fetchone()[0]
+        return {"seen": one("SELECT COUNT(*) FROM phone_vectors WHERE length(vec)>0")
+                + one("SELECT COUNT(*) FROM photo_vectors WHERE length(vec)>0"),
+                "photos": one("SELECT COUNT(*) FROM photos")}
+
+    def night_quality(self):
+        """Точность вслепую: на незнакомых сериях, если она посчитана, иначе обычная."""
+        metrics = (self.app.store.get("model") or {}).get("metrics") or {}
+        return (metrics.get("check") or {}).get("strict"), metrics.get("pairs")
+
+    def night_toggle(self, data):
+        store, night = self.app.store, self.night()
+        if night.get("stage"):
+            self.night_end(night)
+            return "Ночная учёба остановлена. Всё посчитанное сохранено, текущая порция закончится сама."
+        if not self.model:
+            return "Сначала обучите модель на своих оценках («⚙ Дополнительно» → «🧠 Обучить»)."
+        try:
+            hour = max(0, min(int(data.get("hour", 7)), 23))
+        except (TypeError, ValueError):
+            hour = 7
+        now = time.time()
+        morning = list(time.localtime(now))
+        morning[3:6], morning[8] = [hour, 0, 0], -1
+        until = time.mktime(time.struct_time(morning))
+        if until <= now + NIGHT_FINISH:
+            morning[2] += 1
+            until = time.mktime(time.struct_time(morning))
+        store.put("night", {"stage": "look", "until": until, "smart": self.smart_on, "auto": self.autotrain_on,
+                            "quality": self.night_quality(), **self.night_counts()})
+        store.put("night_model", store.get("model"))    # сравнивать будем с тем, что было вечером
+        store.put("phone_vec", None)              # пересчитать, сколько осталось, уже по ночным правилам
+        store.put("big_vec", None)
+        store.put("night_report", "")
+        self.smart_set(sighted=False)
+        if not self.smart_on:
+            self.smart_toggle(data)
+        else:
+            self.smart_set(harvest_next=0, vision_next=0, big_next=0)
+        return (f"🌙 Учусь до {hour}:00. Поставьте телефон на зарядку, включите Wi-Fi, Termux не закрывайте. "
+                "Утром здесь будет отчёт.")
+
+    def night_end(self, night, report=""):
+        self.app.store.put("night", {})
+        self.app.store.put("night_report", report)
+        self.app.store.put("night_model", None)
+        self.smart_on, self.autotrain_on = bool(night.get("smart")), bool(night.get("auto", True))
+        self.app.store.put("smart_on", self.smart_on)
+        self.app.store.put("autotrain_on", self.autotrain_on)
+
+    def night_tick(self, now):
+        """True: ночь сама решила, что делать, обычному умному режиму пока ждать."""
+        night, store = self.night(), self.app.store
+        stage = night.get("stage")
+        if not stage:
+            return False
+        idle = not (self.busy() or self.pending or self.waiting)
+        if stage == "look":
+            phone, big = store.get("phone_vec") or {}, store.get("big_vec") or {}
+            state = self.smart_get()
+            looked = (idle and phone and phone.get("rated", 0) + phone.get("rest", 0) == 0 and state.get("sighted")
+                      and not self.harvest_running() and now < state.get("harvest_next", 0)
+                      and not state.get("need_scores") and not self.big_wanted(state, now))
+            if now < night["until"] - NIGHT_FINISH and not looked:
+                return False
+            if self.harvest_running():
+                self.harvest_stop()               # скачанное сохраняется; новые фото подхватит сканирование
+            if not idle:
+                return True                       # порция закончится, и начнём обучение
+            store.put("night", {**night, "stage": "train"})
+            self.start_full()
+            return True
+        if not idle:
+            return True
+        old, new = night.get("quality") or [None, None], self.night_quality()
+        kind = 0 if old[0] is not None and new[0] is not None else 1
+        old, new = old[kind], new[kind]
+        failed = self.done.startswith(("Ошибка", "Задача прервана"))
+        if stage == "train" and store.get("night_model") and (
+                failed or old is not None and new is not None and new < old - 0.01):
+            store.put("model", store.get("night_model"))      # утром модель не должна быть хуже, чем вечером
+            self.model = load_model(store)
+            store.put("night", {**night, "stage": "back", "why": self.done[:150] if failed else ""})
+            self.start("scores")
+            return True
+        now_counts = self.night_counts()
+        lines = [f"🌅 Ночь закончена. Нейросети посмотрели фото: {max(0, now_counts['seen'] - night['seen'])}, "
+                 f"новых найдено: {max(0, now_counts['photos'] - night['photos'])}."]
+        if stage == "back":
+            lines.append("Новое обучение не получилось лучше, оставил вечернюю модель. " + night.get("why", ""))
+        elif old is not None and new is not None:
+            lines.append(f"Угадывает ваш вкус вслепую: {old:.1%} → {new:.1%}.")
+        lines.append("Теперь нажмите «⬇ Лучшие фото: нажал и скачал», а потом пройдите «🎓 Урок».")
+        self.night_end(night, "\n".join(x.strip() for x in lines))
+        return False
+
+    def night_info(self):
+        night = self.night()
+        if not night.get("stage"):
+            return {"on": False, "text": self.app.store.get("night_report") or ""}
+        until = time.strftime("%H:%M", time.localtime(night["until"]))
+        seen = max(0, self.night_counts()["seen"] - night["seen"])
+        step = {"look": f"уже посмотрено за ночь: {seen}", "train": "полное обучение",
+                "back": "возвращаю вечернюю модель"}[night["stage"]]
+        return {"on": True, "text": f"🌙 Ночная учёба до {until}: {step}."}
 
     def big_installed(self):
         try:
@@ -6213,7 +6340,7 @@ class Panel:
         return {"job": text, "done": self.done, "state": self.state_label(),
                 "running": names.get(self.job_act, self.job_act) if self.busy() else "",
                 "big": self.big_installed(), "waiting": waiting, "harvest": self.harvest_state(), "circle": self.circle_text(),
-                "smart": self.smart_info(),
+                "smart": self.smart_info(), "night": self.night_info(),
                 "tags_rev": self.tags_rev,
                 "tags": (self.tag_rows() if (data or {}).get("tags_rev") != self.tags_rev else None)}
 
@@ -7187,6 +7314,8 @@ class Panel:
                               if self.autotrain_on else
                               "Автообучение выключено: модель обучается только по кнопке «Обучить» "
                               "и в конце авто-цикла.")
+        if data["act"] == "night-toggle":
+            return self.reply(data["mode"], self.night_toggle(data))
         if data["act"] == "smart-toggle":
             return self.reply(data["mode"], self.smart_toggle(data))
         if data["act"] == "tags-find":
