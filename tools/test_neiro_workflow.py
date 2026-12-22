@@ -2688,6 +2688,7 @@ class SmartModeTests(unittest.TestCase):
         self.assertEqual((len(self.ran), len(self.harvests)), (ran, 1))   # разовый: дальше тишина
         self.panel.smart_config({"links": "https://b.example/x\nhttps://c.example/y", "go": True})
         self.assertIn("https://c.example/y", self.harvests[1]["links"])
+        self.assertTrue(self.harvests[1]["spread"])
         self.assertEqual(self.harvests[1]["speed"], "max")            # настройки запомнились
         fresh = APP.Panel(self.app, self.args)
         self.assertEqual(fresh.smart_settings()["hours"], 5)
@@ -2758,6 +2759,49 @@ class SmartModeTests(unittest.TestCase):
         self.assertFalse(again & {i["path"] for i in items.values()})
         # чужие и повторные номера безопасны
         self.assertNotIn("Скачано", self.panel.best_download({"chosen": chosen + ["x", 5], "shown": []})["msg"])
+
+    def test_tap_downloads_at_once_and_second_tap_cancels(self):
+        self.fake_start("scores")
+        db, ids = self.app.store.db, [x["id"] for x in self.panel.best_grid({})["items"]]
+        item = self.panel.best_items[ids[0]]
+        before = db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        with mock.patch.object(APP.shutil, "which", return_value=None):
+            reply = self.panel.grab({"id": ids[0]})
+            self.assertTrue(reply["on"])
+            dest = Path(db.execute("SELECT dest FROM best_copies WHERE src_path=?", (item["path"],)).fetchone()[0])
+            self.assertEqual(dest.read_bytes(), Path(item["path"]).read_bytes())
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], before + 1)
+            self.assertFalse(self.panel.grab({"id": ids[0]})["on"])
+            self.assertFalse(dest.exists())
+            self.assertTrue(Path(item["path"]).is_file())             # оригинал на месте
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], before)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM best_copies").fetchone()[0], 0)
+            # скачанное не становится дизлайком на следующей странице
+            self.panel.grab({"id": ids[1]})
+            path = self.panel.best_items[ids[1]]["path"]
+            self.panel.best_download({"shown": ids, "rest_bad": True})
+        self.assertEqual(db.execute("SELECT score FROM ratings WHERE path=?", (path,)).fetchone()[0], 9.0)
+        self.assertFalse(self.panel.grab({"id": 5})["on"])
+
+    def test_big_photo_can_be_downloaded_in_any_mode_and_keeps_my_rating(self):
+        db = self.app.store.db
+        with mock.patch.object(APP.shutil, "which", return_value=None):
+            for mode in ("teach", "v_all", "v_disliked"):
+                shown = self.panel.reply(mode)["item"]
+                self.assertTrue(self.panel.grab({"id": shown["id"]})["on"], mode)
+        disliked = self.panel.items[shown["id"]]
+        rows = [r[3] for r in APP.prior_ratings(db, disliked)]
+        self.assertTrue(rows and max(rows) <= 3.5)                    # свой дизлайк не превращается в лайк
+        self.panel.grab({"id": shown["id"]})
+        self.assertTrue(APP.prior_ratings(db, disliked))              # отмена не стирает прежнюю оценку
+
+    def test_grid_works_before_the_first_model(self):
+        self.panel.scores = {}
+        self.assertIn("Рейтинг ещё не посчитан", self.panel.best_grid({})["msg"])
+        self.panel.model = None
+        page = self.panel.best_grid({})
+        self.assertTrue(page["items"])
+        self.assertIn("не обучена", page["msg"])
 
     def test_failed_copy_is_reported_and_not_counted_as_like(self):
         self.fake_start("scores")

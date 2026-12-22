@@ -4132,7 +4132,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 .gridbox .g{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
 .gridbox .g div{position:relative;border:3px solid transparent;border-radius:10px;overflow:hidden;background:#141a29}
 .gridbox .g div.on{border-color:#35d49a}.gridbox .g img{width:100%;height:30vh;object-fit:cover;border-radius:0;display:block}
-.gridbox .g div.on::after{content:"❤";position:absolute;right:6px;top:4px;font-size:22px}
+#bgrid .g div.on::after{content:"✅"!important}.gridbox .g div.on::after{content:"❤";position:absolute;right:6px;top:4px;font-size:22px}
 .gridbox .bar{position:sticky;bottom:0;background:#0b0f19;padding:8px 0;display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .sin{width:100%;background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:12px;padding:12px;font-size:15px}
 .gridbox .g div i{position:absolute;left:5px;bottom:5px;font:600 12px system-ui;background:#0b0f19cc;padding:2px 6px;border-radius:8px}
@@ -4142,16 +4142,15 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="row one"><select id="focus"></select></div>
 <div class="card"><button id="smart_btn" style="width:100%">🧠 Умный режим</button>
 <div id="smart_text" style="font-size:13px;color:#9be7a5;margin:6px 2px;white-space:pre-line"></div>
+<textarea class="sin" id="s_links" rows="3" style="margin-top:8px" placeholder="Ссылки, по одной в строке. Можно вместе:&#10;https://сайт/ (весь сайт)&#10;https://сайт/tag/ (все теги)&#10;https://сайт/tag/название (один тег)&#10;Пусто: сам выберу теги по вашему вкусу"></textarea>
 <div class="row"><button id="s_go" class="yes">🔎 Искать сейчас</button><button id="s_stop">⏹ Стоп</button></div>
 <details><summary>⚙ Настройки поиска</summary>
 <div class="row"><label>Скорость<select id="s_speed"><option value="polite">🐢 Вежливо</option><option value="fast">🚀 Быстро</option><option value="max">⚡ Максимум</option></select></label>
 <label>Фото с каждой ссылки<input class="sin" id="s_count" type="number" min="1" max="50000"></label>
 <label>Тегов за поиск<input class="sin" id="s_tags" type="number" min="1" max="60"></label>
 <label>Автопоиск раз в, часов<input class="sin" id="s_hours" type="number" min="1" max="168"></label></div>
-<label>Где искать: ссылки, по одной в строке. Пусто: сам выберу теги по вашему вкусу.
-<textarea class="sin" id="s_links" rows="3"></textarea></label>
 <small>«Максимум» качает быстрее, но сайт может временно заблокировать ваш IP. Настройки сохраняются сами.</small></details>
-<button id="best_pick" class="yes" style="width:100%;margin-top:8px">⬇ Выбрать и скачать лучшие</button></div>
+<button id="best_pick" class="yes" style="width:100%;margin-top:8px">⬇ Лучшие фото: нажал и скачал</button></div>
 <div class="row one"><button id="auto_mode" class="yes">🔁 Авто-цикл: вы оцениваете, остальное сама</button></div>
 <div class="row one"><button id="autotrain_btn">🤖 Автообучение…</button></div>
 <div class="row one"><button id="grid_btn">🔲 Быстрая сетка: тап по тем, что нравятся</button></div>
@@ -4173,8 +4172,8 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="bar"><button id="grid_undo">↩ Отменить пачку</button><button id="grid_close">✖ Закрыть</button>
 <button id="grid_ok" class="yes" style="grid-column:1/3">✔ Готово: не отмеченные = 👎 · следующая пачка</button></div></div>
 <div id="bgrid" class="gridbox"><div id="b_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="b_cells"></div>
-<div class="bar"><label style="grid-column:1/3;font-size:13px"><input type="checkbox" id="b_bad"> Невыбранные = 👎 (вкус учится быстрее)</label>
-<button id="b_all">Выбрать все</button><button id="b_close">✖ Закрыть</button>
+<div class="bar"><label style="grid-column:1/3;font-size:13px"><input type="checkbox" id="b_bad"> Нескачанные = 👎 (вкус учится быстрее)</label>
+<button id="b_all">⬇ Скачать все</button><button id="b_close">✖ Закрыть</button>
 <button id="b_ok" class="yes" style="grid-column:1/3">Дальше</button></div></div>
 <div id="job"></div><div id="msg"></div>
 <img id="pic" alt="Фото появится здесь" style="display:none"><div id="info">Загрузка фотографии…</div>
@@ -4185,6 +4184,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div id="hint">В режиме «Лучшие фото» можно поставить свою оценку — она станет главным обучающим сигналом.</div>
 <div class="row"><button id="prev_btn">⬅ Назад</button>
 <button id="next_btn">Дальше ➡</button></div>
+<div class="row one"><button id="grab_btn" class="yes">⬇ Скачать это фото</button></div>
 <div class="row"><button data-s="skip">Пропустить</button>
 <button id="undo">↩ Отменить</button></div>
 <div class="card" id="progress">
@@ -4434,6 +4434,7 @@ function show(d){
  $('hint').textContent=mode=='liked'
   ? 'Лайк и дизлайк сохраняются в SQLite и копируются в папки Liked/Disliked. Пропуск не влияет на обучение.'
   : 'Оценки 1–10 сохраняются как обучающие сигналы; крайние оценки копируются в Liked/Disliked.';
+ $('grab_btn').style.display=cur?'':'none';$('grab_btn').textContent='⬇ Скачать это фото';
  if(cur){
   $('pic').style.display='block';$('info').textContent=cur.text;
   $('pic').onload=()=>{$('pic').style.display='block';badInRow=0};
@@ -4491,22 +4492,29 @@ $('s_go').onclick=()=>smartSend(true);
 for(const k of ['speed','count','tags','hours','links'])$('s_'+k).onchange=()=>smartSend(false);
 $('s_stop').onclick=()=>call('/act',{mode,act:'harvest-stop'});
 try{$('b_bad').checked=localStorage.getItem('neiro_rest_bad')==='1'}catch(e){}
-$('b_bad').onchange=()=>{try{localStorage.setItem('neiro_rest_bad',$('b_bad').checked?'1':'0')}catch(e){}bestCount()};
+$('b_bad').onchange=()=>{try{localStorage.setItem('neiro_rest_bad',$('b_bad').checked?'1':'0')}catch(e){}bestLabel()};
 let bestShown=[];
-function bestChosen(){return [...document.querySelectorAll('#b_cells div.on')].map(d=>+d.dataset.id)}
-function bestCount(){const n=bestChosen().length;const bad=$('b_bad').checked?' · остальные 👎':'';$('b_ok').textContent=n?'⬇ Скачать выбранные: '+n+bad:(bad?'Ничего не нравится: все 👎':'Ничего не выбрано · следующая страница');$('b_ok').disabled=!bestShown.length}
-function bestDraw(r){bestShown=r.items.map(x=>x.id);const box=$('b_cells');box.textContent='';
- r.items.forEach(x=>{const d=document.createElement('div');d.dataset.id=x.id;
+let bestAll=false;
+function bestLabel(){const bad=$('b_bad').checked;$('b_ok').disabled=!bestShown.length&&!bestMore;
+ $('b_ok').textContent=bestMore?'Показать остальные фото':bad?'Дальше ➡ (нескачанные = 👎)':'Дальше ➡'}
+let bestMore=false;
+async function grabIt(id,done){try{const r=await api('/grab',{id});done(r)}catch(e){done({on:null,msg:'Ошибка связи. Нажмите ещё раз.'})}}
+function bestDraw(r){bestShown=r.items.map(x=>x.id);bestMore=!!r.more;const box=$('b_cells');box.textContent='';
+ r.items.forEach(x=>{const d=document.createElement('div');d.dataset.id=x.id;let wait=false;
   const im=document.createElement('img');im.src='/img?t='+T+'&id='+x.id+'&s=360';im.loading='lazy';d.appendChild(im);
   if(x.chance!==null&&x.chance!==undefined){const i=document.createElement('i');i.textContent='≈'+x.chance+'%';d.appendChild(i)}
-  d.onclick=()=>{d.classList.toggle('on');bestCount()};box.appendChild(d)});
- $('b_info').textContent=r.msg||'Лучшие новые фото, % = шанс, что понравится. Тапните нужные: они скопируются в NEIRO_Best и засчитаются как лайк.';bestCount()}
+  d.onclick=()=>{if(wait)return;wait=true;d.style.opacity=.5;
+   grabIt(x.id,r=>{wait=false;d.style.opacity=1;if(r.on!==null)d.classList.toggle('on',r.on);$('b_info').textContent=r.msg})};box.appendChild(d)});
+ $('b_info').textContent=r.msg||'Нажмите на фото: оно сразу скачается в NEIRO_Best и засчитается как лайк. Нажмите ещё раз, чтобы отменить. % = шанс, что понравится.';
+ bestLabel();$('bgrid').scrollTop=0}
 async function bestGo(path,body){$('b_info').textContent='Секунду…';$('b_ok').disabled=true;
- try{bestDraw(await api(path,body))}catch(e){$('b_info').textContent='Ошибка связи. Повторите.';$('b_ok').disabled=false}}
-$('best_pick').onclick=()=>{$('bgrid').style.display='block';bestGo('/best',{})};
+ try{bestDraw(await api(path,{...body,all:bestAll}))}catch(e){$('b_info').textContent='Ошибка связи. Повторите.';$('b_ok').disabled=false}}
+$('best_pick').onclick=()=>{bestAll=false;$('bgrid').style.display='block';bestGo('/best',{})};
 $('b_close').onclick=()=>{$('bgrid').style.display='none';call('/next',{mode})};
-$('b_all').onclick=()=>{document.querySelectorAll('#b_cells div').forEach(d=>d.classList.add('on'));bestCount()};
-$('b_ok').onclick=()=>{const c=bestChosen();const bad=$('b_bad').checked;bestGo(c.length||bad?'/bestsave':'/best',{chosen:c,shown:bestShown,rest_bad:bad})};
+$('b_all').onclick=()=>bestGo('/bestsave',{chosen:bestShown,shown:bestShown});
+$('b_ok').onclick=()=>{if(bestMore)bestAll=true;const bad=$('b_bad').checked;bestGo(bad?'/bestsave':'/best',{shown:bestShown,rest_bad:bad})};
+$('grab_btn').onclick=()=>{if(!cur)return;const c=cur;grabIt(c.id,r=>{$('msg').textContent=r.msg;
+ if(cur===c&&r.on!==null)$('grab_btn').textContent=r.on?'✅ Скачано (нажмите, чтобы отменить)':'⬇ Скачать это фото'})};
 $('smart_btn').onclick=()=>call('/act',{mode,act:'smart-toggle',links:$('h_links').value});
 $('autotrain_btn').onclick=()=>call('/act',{mode,act:'autotrain-toggle'});
 $('h_find').onclick=()=>call('/act',{mode,act:'tags-find',links:$('h_links').value});
@@ -4813,6 +4821,8 @@ class Panel:
             except (TypeError, ValueError):
                 value = 0
             command += [flag, str(value)]           # 0 = без ограничения
+        if data.get("spread"):
+            command.append("--spread")
         if data.get("exact"):
             command += ["--exact-tags", "--tags"]   # выбранные теги: открывать галерею по превью, чужие теги не обходить
         if data.get("deep", True) and not data.get("exact"):
@@ -4954,7 +4964,7 @@ class Panel:
         if not self.tag_list and not self.harvest_running() and "http" in str(data.get("links", "")):
             self.tags_find(data)                  # ссылку дали, а тегов ещё нет: находим сами
         self.smart_tick()
-        return ("Умный режим включён. Ставьте лайки; когда захотите, нажмите «⬇ Выбрать и скачать лучшие». "
+        return ("Умный режим включён. Ставьте лайки; когда захотите, нажмите «⬇ Лучшие фото: нажал и скачал». "
                 "Держите телефон на зарядке и Wi-Fi, Termux не закрывайте.")
 
     def smart_settings(self, data=None):
@@ -5091,7 +5101,7 @@ class Panel:
         elif not self.smart_on and self.harvest is None and not state.get("need_scores"):
             self.smart_set(once=False)            # разовый поиск закончен
             self.smart_note = " ".join(x for x in ("Поиск закончен.", self.harvest_last,
-                                                   "Рейтинг готов: нажмите «⬇ Выбрать и скачать лучшие».") if x)
+                                                   "Рейтинг готов: нажмите «⬇ Лучшие фото: нажал и скачал».") if x)
 
     def smart_harvest(self, now):
         chosen, settings = [], self.smart_settings()
@@ -5101,7 +5111,8 @@ class Panel:
             return
         request = {"count": settings["count"], "speed": settings["speed"], "after": False}
         if "http" in settings["links"]:
-            request["links"], where = settings["links"], "по вашим ссылкам"
+            request.update(links=settings["links"], tags=settings["tags"], spread=True)
+            where = "по вашим ссылкам"
         elif self.tag_list:
             chosen, why = self.smart_tags(settings["tags"])
             request.update(tag_idx=chosen, exact=True)
@@ -5154,20 +5165,19 @@ class Panel:
             if item is not None:
                 remember_shown(self.app.store, item)
         self.best_items = {}
-        if not self.model:
-            return {"items": [], "msg": "Модель ещё не обучена: сначала поставьте хотя бы 30 оценок (лайки и дизлайки)."}
+        learned = bool(self.model and self.scores)
         copied = {r[0] for r in self.app.store.db.execute("SELECT src_path FROM best_copies")}
         blocked = blocked_keys(self.app.store)
         with focus_scope(self.app, ""):
-            pool = [i for i in candidates(self.app) if i["path"] in self.scores
+            pool = [i for i in candidates(self.app) if (not learned or i["path"] in self.scores)
                     and i["path"] not in copied and i["key"] not in blocked]
-        for item in pool:
-            item["score"], item["doubt"] = self.scores[item["path"]]
+        for item in pool:                         # модели ещё нет: фото показываем всё равно, просто без рейтинга
+            item["score"], item["doubt"] = self.scores[item["path"]] if learned else (random.random(), 0.0)
         order = sorted((v[0] for v in self.scores.values()), reverse=True)
-        line = order[len(order) * BEST_GRID_TOP // 100] if len(order) >= 200 else 0.0
+        line = order[len(order) * BEST_GRID_TOP // 100] if learned and len(order) >= 200 and not data.get("all") else 0.0
         more = bool(pool)
         pool = sorted((i for i in pool if i["score"] >= line), key=lambda i: -i["score"])
-        series, calib = [], self.model.d.get("calib")
+        series, calib = [], self.model.d.get("calib") if learned else None
         taken, out = HashIndex(disliked_hashes(self.app.store)), []
         for item in pool:
             if len(out) >= 12:
@@ -5188,37 +5198,79 @@ class Panel:
             chance = calib_rate(calib, item["score"])
             out.append({"id": self.grid_serial, "score": round(float(item["score"]), 1),
                         "chance": round(chance * 100) if chance is not None else None})
-        return {"items": out, "msg": "" if out else
-                f"Лучшие {BEST_GRID_TOP}% просмотрены. Нажмите «🔎 Искать сейчас», чтобы найти новые." if more else
+        note = ("" if learned else "Рейтинг ещё не посчитан, поэтому фото пока идут вперемешку." if self.model else
+                "Модель ещё не обучена, поэтому фото идут вперемешку. Скачанные станут первыми лайками.")
+        return {"items": out, "more": more and not out and line > 0, "msg": note if out else
+                f"Лучшие {BEST_GRID_TOP}% просмотрены. Найдите новые («🔎 Искать сейчас») или посмотрите остальные." if more else
                 "Новых лучших фото пока нет: дождитесь подсчёта рейтинга или следующего сбора."}
+
+    def grab_item(self, item):
+        """Скачать одно фото: копия в NEIRO_Best и лайк. Уже поставленная вами оценка не меняется."""
+        db = self.app.store.db
+        before = db.execute("SELECT * FROM best_copies WHERE src_path=?", (item["path"],)).fetchall()
+        created = copy_to_best(self.app, item, Path(item["path"]).stat(), "gallery")
+        dest = db.execute("SELECT dest FROM best_copies WHERE src_path=? ORDER BY ts DESC",
+                          (item["path"],)).fetchone()[0]
+        prior = prior_ratings(db, item)
+        if not prior:
+            item["_prior"] = []
+            add_rating(self.app.store, item, item["path"], self.GRID_LIKE, self.session,
+                       item["score"] if self.model else None, "manual")
+            self.rated += 1
+            self.dirty = True
+        item["_grabbed"] = {"dest": dest if created else None, "before": before, "rated": not prior}
+        if shutil.which("termux-media-scan"):     # чтобы фото сразу появилось в галерее телефона
+            subprocess.Popen(["termux-media-scan", dest], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def ungrab_item(self, item):
+        """Нажали второй раз: убрать только что сделанную копию и лайк. Оригинал не трогается."""
+        done, db = item.pop("_grabbed"), self.app.store.db
+        if done["dest"]:
+            Path(done["dest"]).unlink(missing_ok=True)
+        with db:
+            db.execute("DELETE FROM best_copies WHERE src_path=?", (item["path"],))
+            db.executemany("INSERT OR REPLACE INTO best_copies VALUES(?,?,?,?,?,?)", done["before"])
+            if done["rated"]:
+                db.execute("DELETE FROM ratings WHERE fkey=? AND score=? AND origin='manual'",
+                           (item["key"], self.GRID_LIKE))
+                self.rated -= 1
+
+    def grab(self, data):
+        """Нажали на фото: скачать сразу; нажали ещё раз: отменить. Работает в сетке и под большим фото."""
+        number = data.get("id")
+        item = (self.best_items.get(number) or self.items.get(number)) if isinstance(number, int) else None
+        if item is None:
+            return {"on": False, "msg": "Это фото уже ушло с экрана. Откройте его заново."}
+        name = Path(item["path"]).name
+        try:
+            if item.get("_grabbed"):
+                self.ungrab_item(item)
+                return {"on": False, "msg": f"Отменено: {name}"}
+            self.grab_item(item)
+        except OSError as exc:
+            return {"on": bool(item.get("_grabbed")), "msg": f"⚠ Не получилось, {name}: {exc}"}
+        self.autotrain()
+        return {"on": True, "msg": f"✅ Скачано: {item['_grabbed']['dest'] or self.app.best_dir}"}
 
     def best_download(self, data):
         """Выбранные фото: копия в NEIRO_Best и лайк (9). Невыбранные становятся дизлайком, только если
         человек сам включил rest_bad (вес ниже обычного, как в быстрой сетке)."""
-        saved, failed, paths = 0, [], []
+        saved, failed = 0, []
         for number in data.get("chosen") or []:
             item = self.best_items.get(number) if isinstance(number, int) else None
-            if item is None:
+            if item is None or item.get("_grabbed"):
                 continue
             try:
-                copy_to_best(self.app, item, Path(item["path"]).stat(), "gallery")
+                self.grab_item(item)
+                saved += 1
             except OSError as exc:
                 failed.append(f"{Path(item['path']).name}: {exc}")
-                continue
-            item["_prior"] = prior_ratings(self.app.store.db, item)
-            add_rating(self.app.store, item, item["path"], self.GRID_LIKE, self.session, item["score"], "manual")
-            saved += 1
-            self.rated += 1
-            self.dirty = True
-            paths.append(item["path"])
-        if paths and shutil.which("termux-media-scan"):       # чтобы фото сразу появились в галерее телефона
-            subprocess.Popen(["termux-media-scan", "-r", str(self.app.best_dir)], stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         disliked = 0
         if data.get("rest_bad") and not failed:
             for number in data.get("shown") or []:
                 item = self.best_items.get(number) if isinstance(number, int) else None
-                if item is None or number in (data.get("chosen") or []):
+                if item is None or item.get("_grabbed"):
                     continue
                 item["_prior"] = prior_ratings(self.app.store.db, item)
                 add_rating(self.app.store, item, item["path"], self.GRID_DISLIKE, self.session, item["score"], "grid")
@@ -5228,11 +5280,11 @@ class Panel:
         if saved or disliked:
             self.autotrain()
         if failed:                                # страницу не листаем: можно повторить
-            for number in [n for n, i in self.best_items.items() if i["path"] in paths]:
+            for number in [n for n, i in self.best_items.items() if i.get("_grabbed")]:
                 self.best_items.pop(number)
             page = {"items": [{"id": n, "score": round(float(i["score"]), 1)} for n, i in self.best_items.items()]}
         else:
-            page = self.best_grid({"shown": data.get("shown")})
+            page = self.best_grid(data)
         page["msg"] = " ".join(x for x in (
             f"Скачано {saved} фото в {self.app.best_dir}." if saved else "",
             f"Не понравилось: {disliked}." if disliked else "",
@@ -6510,7 +6562,7 @@ def serve(app, args):
                        "/act": panel.act, "/status": panel.status,
                        "/folder": panel.folder,
                        "/grid": panel.grid, "/gridsave": panel.grid_save, "/gridundo": panel.grid_undo,
-                       "/best": panel.best_grid, "/bestsave": panel.best_download,
+                       "/best": panel.best_grid, "/bestsave": panel.best_download, "/grab": panel.grab,
                        "/smart": panel.smart_config}
             if not ok or route not in actions:
                 return self.send_error(403)

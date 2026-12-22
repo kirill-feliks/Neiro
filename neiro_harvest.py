@@ -1277,6 +1277,16 @@ def looks_like_tag_index(url: str) -> bool:
     return bool(TAG_PATH_RE.search(urllib.parse.urlsplit(url).path))
 
 
+def is_single_tag(url: str) -> bool:
+    """https://сайт/tag/blonde — один тег (а /tag/ и /tag/?page=2 — список всех)."""
+    parts = [p for p in urllib.parse.urlsplit(url).path.split("/") if p]
+    for i, part in enumerate(parts):
+        if TAG_PATH_RE.search(f"/{part}/"):
+            rest = parts[i + 1:]
+            return bool(rest) and rest[0].lower() != "page" and not rest[0].isdigit()
+    return False
+
+
 def run_one(url, folder, number, depth, pages, side, delay, stay, allow_local,
             smart=True, deep=False, best=False, tags=False, per_tag=6, max_tags=30, exact_tag=False,
             log=print, stall_pages=80, workers=1, progress=None, shared=None):
@@ -1378,6 +1388,8 @@ def main(argv=None) -> int:
     parser.add_argument("--no-tags", action="store_true", help="не включать режим тегов автоматически")
     parser.add_argument("--per-tag", type=int, default=0, help="сколько галерей брать с каждого тега (0 = все, по умолчанию)")
     parser.add_argument("--max-tags", type=int, default=0, help="сколько тегов обойти (0 = все, по умолчанию)")
+    parser.add_argument("--spread", action="store_true",
+                        help="список тегов: брать по 2 галереи с тега, чтобы хватило на разные теги")
     parser.add_argument("--exact-tags", action="store_true",
                         help="ссылки — конкретные теги (из списка): ходить только по ним и их страницам")
     parser.add_argument("--list-tags", action="store_true",
@@ -1475,10 +1487,15 @@ def main(argv=None) -> int:
         for number, url in items:
             say(f"\n=== [{number}/{len(links)}] {url} ===")
             tags = args.tags or (not args.no_tags and looks_like_tag_index(url))
-            if tags:
+            # ссылка на один тег: качаем именно его, в соседние теги не уходим
+            exact = args.exact_tags or (tags and not args.tags and is_single_tag(url))
+            per_tag = args.per_tag or (2 if args.spread and tags and not exact else 0)
+            if exact and not args.exact_tags:
+                say("Это один тег: качаю только его.")
+            elif tags:
                 say("Режим «теги → галереи»: захожу в теги, открываю галереи по превью "
                     f"({'все теги' if not args.max_tags else 'до %d тегов' % args.max_tags}, "
-                    f"{'все галереи' if not args.per_tag else 'по %d галерей' % args.per_tag} с каждого тега).")
+                    f"{'все галереи' if not per_tag else 'по %d галерей' % per_tag} с каждого тега).")
             side = args.min_side if args.min_side is not None else (800 if tags else 500)
             key = site.split("#")[0]
             base_saved = {}
@@ -1494,8 +1511,8 @@ def main(argv=None) -> int:
             stats = run_one(url, site_folder, args.max, depth, max(pages, 2000) if tags else pages,
                             side, args.delay, True if tags else not whole, args.allow_local,
                             smart=not args.no_filter, deep=args.deep and not tags, best=args.best,
-                            tags=tags, per_tag=args.per_tag, max_tags=args.max_tags,
-                            exact_tag=args.exact_tags, log=say, stall_pages=args.stall_pages,
+                            tags=tags, per_tag=per_tag, max_tags=args.max_tags,
+                            exact_tag=exact, log=say, stall_pages=args.stall_pages,
                             workers=speed["workers"], progress=on_progress, shared=shared)
             with lock:
                 if not parallel:

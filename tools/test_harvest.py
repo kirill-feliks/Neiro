@@ -393,6 +393,37 @@ class TagModeTests(unittest.TestCase):
         self.assertNotIn("/tag/b", self.hits)
         self.assertNotIn("b1_1.jpg", manifest)
 
+    def run_main(self, *links, extra=()):
+        """Как из панели: несколько ссылок разом через командную строку."""
+        self.hits.clear()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            H.main([*links, "--root", tmp, "--allow-local", "--deep", "--delay", "0", "--min-side", "300",
+                    "--max", "50", *extra])
+            return "".join(p.read_text(encoding="utf-8") for p in Path(tmp).rglob(H.MANIFEST))
+
+    def test_pasted_link_to_one_tag_stays_in_that_tag(self):
+        manifest = self.run_main(self.base + "/tag/a", extra=("--max-tags", "1"))
+        self.assertIn("a3_1.jpg", manifest)
+        self.assertNotIn("/tag/b", self.hits)
+
+    def test_pasted_tag_list_is_spread_over_different_tags(self):
+        manifest = self.run_main(self.base + "/tag/", extra=("--spread",))
+        for name in ("a1", "b1", "c1"):
+            self.assertIn(f"{name}_1.jpg", manifest)
+        self.assertNotIn("a3_1.jpg", manifest)
+
+    def test_several_different_links_work_together(self):
+        manifest = self.run_main(self.base + "/tag/b", self.base + "/tag/c", extra=("--spread",))
+        self.assertIn("b1_1.jpg", manifest)
+        self.assertIn("c1_1.jpg", manifest)
+        self.assertNotIn("a1_1.jpg", manifest)
+
+    def test_single_tag_link_is_told_from_the_list(self):
+        for link in ("https://x.com/tag/red", "https://x.com/en/category/red/", "https://x.com/tag/red/page/2"):
+            self.assertTrue(H.is_single_tag(link), link)
+        for link in ("https://x.com/tag/", "https://x.com/tag/page/2", "https://x.com/tags?page=2", "https://x.com/", "https://x.com/g/1"):
+            self.assertFalse(H.is_single_tag(link), link)
+
     def test_other_tag_section_names_are_detected(self):
         for link in ("https://x.com/niche/blonde/", "https://x.com/genres/", "https://x.com/themes/a"):
             self.assertTrue(H.looks_like_tag_index(link), link)
