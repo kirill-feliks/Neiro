@@ -2203,6 +2203,8 @@ class PhotoTagsPanelTests(unittest.TestCase):
 
     def test_forecast_gets_the_small_tag_shift_only_when_enabled(self):
         class Flat:
+            sees = staticmethod(lambda _dhash: False)
+
             def predict(self, feats, dhash=None):
                 return 5.0, 0.5
 
@@ -2540,8 +2542,8 @@ class NearLikesTests(unittest.TestCase):
             rows = sorted(((model.predict(f, h)[0], t) for f, t, _w, h in fresh), reverse=True)[:80]
             return sum(t > 5 for _p, t in rows) / len(rows)
         model = APP.train(None, quick=True, verbose=False, samples=samples, save=False)
-        self.assertIn("near", model.d["emb2"])
-        with mock.patch.object(APP, "near_fit", return_value=None):
+        self.assertIn("kern", model.d["emb2"])
+        with mock.patch.object(APP, "kernel_blind", return_value={}):
             linear = APP.train(None, quick=True, verbose=False, samples=samples, save=False)
         self.assertGreater(quality(model), 0.9)
         self.assertGreater(quality(model), quality(linear) + 0.1)
@@ -2562,10 +2564,59 @@ class NearLikesTests(unittest.TestCase):
             for _k in range(5):
                 rows.append(base + rng.normal(size=48) * 0.05)
                 y.append(9.0 if like else 1.0)
-        X, yy = np.stack(rows), np.asarray(y)
-        fold = np.arange(500) % 5                         # серия разложена по разным фолдам: худший случай
-        found = APP.near_fit(X, yy, np.ones(500), fold, np.full(500, yy.mean()), list(range(1, 501)))
-        self.assertTrue(found is None or np.corrcoef(found[1], yy)[0, 1] < 0.3)
+        X = np.stack(rows)
+        fold = rng.integers(0, 5, 500)                    # кадры серии попали в разные фолды
+        strict = APP.series_folds(X, fold)
+        self.assertTrue(all(len(set(strict[at:at + 5])) == 1 for at in range(0, 500, 5)))
+        samples = [([], t, 1.0, h) for h, t in enumerate(y, 1)]
+        found = APP.emb_fit(samples, y, [1.0] * 500, fold.tolist(), [0, 1, 2, 3, 4], True, [5.0] * 500,
+                            vectors={h: v for h, v in enumerate(X, 1)})
+        self.assertIsNone(found)                          # вкуса здесь нет, узнавать соседний кадр не засчитывается
+
+    def test_two_networks_work_together_only_if_it_helps(self):
+        rng = random.Random(2)
+        y = [9.0 if i % 2 else 1.0 for i in range(600)]
+        noisy = lambda: {"strict": {i: min(10, max(0, y[i] + rng.gauss(0, 4))) for i in range(600)}}
+        one, two = noisy(), noisy()
+        found = APP.both_fit(one, two, y, [1.0] * 600, [5.0] * 600)
+        self.assertTrue(0.2 <= found["w"] <= 0.8)
+        self.assertIsNone(APP.both_fit(one, one, y, [1.0] * 600, [5.0] * 600))
+
+    def test_quick_training_keeps_the_big_model(self):
+        """Быстрое дообучение обновляет «зрение» на всех оценках и не выбрасывает полную модель."""
+        samples, vecs = self.islands(500, 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = APP.Store(Path(tmp) / "c.db")
+            with store.db:
+                for i, (feats, score, _w, hsh) in enumerate(samples):
+                    store.db.execute("INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)", (
+                        f"k{i}", f"{hsh:016x}", "", score, APP.pack(feats), 1, time.time(), None, "manual",
+                        APP.FEATURE_VERSION))
+                    store.db.execute("INSERT INTO phone_vectors VALUES(?,?,?)", (
+                        f"{hsh:016x}", vecs[hsh].astype("float16").tobytes(), APP.VisionEngine.MODEL_ID))
+            self.assertIsNone(APP.refresh_heads(store))   # полной модели ещё нет
+            APP.train(store, verbose=False)
+            before = store.get("model")
+            store.db.execute("UPDATE ratings SET score=10-score")
+            self.assertIsNotNone(APP.refresh_heads(store))
+            after = store.get("model")
+            store.db.close()
+        self.assertEqual(before["nets"], after["nets"])
+        self.assertEqual(before["emb2"]["share"], after["emb2"]["share"])
+        self.assertGreater(after["stamp"], before["stamp"])
+        feats, score, _w, hsh = samples[0]
+        self.assertNotEqual(APP.Model(before).phone_score(hsh) > 5, APP.Model(after).phone_score(hsh) > 5)
+
+    def test_tags_only_hint_when_the_network_saw_the_photo(self):
+        model = mock.Mock(predict=lambda *_a: (5.0, 0.0))
+        got = []
+        for sees in (True, False):
+            model.sees = lambda _h, s=sees: s
+            item = {"blob": APP.pack([0.0] * len(APP.NAMES)), "dhash": 7}
+            with mock.patch.dict(APP.TAG_ADJUST, {7: 1.0}):
+                APP.apply_model(model, item)
+            got.append(item["score"])
+        self.assertEqual(got, [5.0 + APP.TAG_HELP, 6.0])
 
 
 class SmartModeTests(unittest.TestCase):
@@ -2795,6 +2846,21 @@ class SmartModeTests(unittest.TestCase):
         self.assertTrue(rows and max(rows) <= 3.5)                    # свой дизлайк не превращается в лайк
         self.panel.grab({"id": shown["id"]})
         self.assertTrue(APP.prior_ratings(db, disliked))              # отмена не стирает прежнюю оценку
+
+    def test_recheck_flips_and_remembers_what_is_right(self):
+        db = self.app.store.db
+        hashes = [r[0] for r in db.execute("SELECT DISTINCT dhash FROM ratings ORDER BY dhash LIMIT 3")]
+        self.app.store.put("suspects", hashes)
+        score = lambda h: db.execute("SELECT score FROM ratings WHERE dhash=?", (h,)).fetchone()[0]
+        old = [score(h) for h in hashes]
+        page = self.panel.recheck({})["items"]
+        self.assertEqual([i["like"] for i in page], [v > 5 for v in old])
+        self.assertTrue(self.panel.flip({"id": page[0]["id"]})["changed"])
+        self.assertNotEqual(score(hashes[0]) > 5, old[0] > 5)
+        self.assertFalse(self.panel.flip({"id": page[0]["id"]})["changed"])
+        self.assertEqual(score(hashes[0]), old[0])
+        self.assertEqual(len(self.panel.recheck({})["items"]), 3)      # сетку просто закрыли: ничего не подтверждено
+        self.assertEqual(self.panel.recheck({"done": True})["items"], [])
 
     def test_best_grid_can_show_one_tag(self):
         db = self.app.store.db
