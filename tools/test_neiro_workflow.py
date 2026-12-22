@@ -2886,6 +2886,48 @@ class SmartModeTests(unittest.TestCase):
         self.assertEqual(count(), before)
         self.assertNotEqual(self.panel.versus["now"]["path"], path)
 
+    def test_lesson_records_guesses_trains_and_reports(self):
+        store = self.app.store
+        self.panel.start("scores")
+        self.ran.clear()
+        with mock.patch.multiple(APP, LESSON_TOP=3, LESSON_NEW=0):
+            page = self.panel.versus_step({"lesson": True})
+            self.assertIsNone(page["score"])                    # балл модели до ответа скрыт
+            self.assertIn("Фото 1 из 3", page["msg"])
+            guess = self.panel.versus["now"]["score"]
+            page = self.panel.versus_step({"lesson": True, "answer": "wow", "id": page["now"]["id"]})
+            self.assertEqual(store.get("lesson"), [[round(guess, 2), 10.0, "top"]])
+            self.assertIn("угадала", page["msg"])
+            page = self.panel.versus_step({"lesson": True, "answer": "undo", "id": page["now"]["id"]})
+            self.assertEqual(store.get("lesson"), [])
+            page = self.panel.versus_step({"lesson": True, "answer": "like", "id": page["now"]["id"]})
+            self.panel.versus, self.panel.versus_queue = {}, []      # панель перезапустили посреди урока
+            page = self.panel.versus_step({"lesson": True})
+            self.assertIn("Фото 2 из 3", page["msg"])
+            page = self.panel.versus_step({"lesson": True, "answer": "skip", "id": page["now"]["id"]})
+            self.assertEqual(self.ran, [])                      # во время урока модель не переучивается
+            page = self.panel.versus_step({"lesson": True, "answer": "bad", "id": page["now"]["id"]})
+        self.assertNotIn("now", page)
+        self.assertIn("Урок 1 окончен. Модель выбрала как лучшие 2 фото, вам понравились 1 (50%)", page["msg"])
+        self.assertIn("train-quick", self.ran)
+        self.assertEqual((store.get("lesson"), store.get("lessons")[0]["top"]), ([], [1, 2]))
+        self.assertIn("Фото 1 из", self.panel.versus_step({"lesson": True})["msg"])
+
+    def test_lesson_adds_photos_unlike_everything_rated(self):
+        import numpy as np
+        self.panel.versus_fill()
+        pool = list(self.panel.versus_queue)
+        rated = [int(r[0], 16) for r in self.app.store.db.execute("SELECT dhash FROM ratings")]
+        APP.EMB_VECS.clear()
+        for h in rated + [i["dhash"] for i in pool]:
+            APP.EMB_VECS[h] = np.eye(8, dtype=np.float32)[0]
+        odd = pool[-1]
+        APP.EMB_VECS[odd["dhash"]] = np.eye(8, dtype=np.float32)[5]
+        self.assertEqual(self.panel.unfamiliar(pool)[0]["path"], odd["path"])
+        self.panel.versus_fill([[9.0, 10.0, "new"]] * (APP.LESSON_NEW - 1))
+        self.assertEqual([i["path"] for i in self.panel.versus_queue if i["kind"] == "new"], [odd["path"]])
+        self.assertEqual(len({i["path"] for i in self.panel.versus_queue}), len(self.panel.versus_queue))
+
     def test_comparison_shows_the_most_similar_photos(self):
         import numpy as np
         self.panel.versus_step({})

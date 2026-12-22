@@ -69,6 +69,7 @@ try:                                    # форматы, которые Pillow 
 except Exception:                       # без них просто остаёмся на базовом списке
     pass
 STRONG_PLUS, STRONG_MINUS = 7.5, 3.5
+LESSON_TOP, LESSON_NEW = 30, 10     # урок: лучшие по мнению модели + непохожие на всё оценённое (состав выбран опытом)
 LIKE_LINE = 5.5                # граница «нравится» для метрики точности
 DUP_DISTANCE = 6               # сколько бит dhash могут отличаться у дубля
 MIN_RATINGS = 12               # минимум оценок для первой модели
@@ -1649,6 +1650,18 @@ def train_check(store, samples, final, y, pairs):
     return out
 
 
+def lesson_line(lessons):
+    """Честная оценка по урокам: догадка всегда записана раньше ответа."""
+    share = lambda x: x["top"][0] / x["top"][1] if x["top"][1] else None
+    good, total = lessons[-1]["top"]
+    text = f"Модель выбрала как лучшие {total} фото, вам понравились {good} ({good / total:.0%})." if total else ""
+    known = [share(x) for x in lessons if share(x) is not None][-6:]
+    if len(known) > 1:
+        text += " По урокам: " + " → ".join(f"{x:.0%}" for x in known) + "."
+    good, total = lessons[-1]["new"]
+    return text + (f" Из {total} незнакомых понравились {good}." if total else "")
+
+
 def check_lines(metrics):
     """То же самое словами (для блока «Что с моделью»)."""
     c, lines = metrics.get("check") or {}, []
@@ -2487,6 +2500,8 @@ def model_health(app, window=150):
         b = sum(p["pairs"] for p in full[-6:-3]) / 3
         lines.append(f"Ранжирование по полным обучениям: последние 3 в среднем {a:.0%}, три до них {b:.0%}.")
     lines += check_lines(((store.get("model") or {}).get("metrics")) or {"pairs": 1.0})
+    if store.get("lessons"):
+        lines.append("🎓 Последний урок. " + lesson_line(store.get("lessons")))
     if full and len(full) < 6:
         lines.append(f"Полных обучений: {len(full)}. Для вывода о тренде нужно хотя бы 6.")
     # чего не хватает и что делать
@@ -4459,7 +4474,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 #sgrid .g b{position:absolute;right:0;bottom:0;padding:8px 12px;font-size:24px;line-height:1;background:#0b0f19aa;border-radius:12px 0 0 0;cursor:pointer}
 #sgrid .g u{position:absolute;left:4px;top:4px;text-decoration:none;font-size:16px;background:#0b0f19aa;border-radius:8px;padding:2px 5px}
 .tabs:empty{display:none}.tabs button.sel{background:#175c3b}
-#w_now{width:100%;height:42vh;object-fit:contain}#w_refs{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:6px 0}
+#wgrid.over img,#wgrid.over #w_refs,#wgrid.over [data-w]{display:none}#wgrid.over #w_info{font-size:18px;line-height:1.5;color:#e8eefc!important;margin:24px 8px!important}#w_now{width:100%;height:42vh;object-fit:contain}#w_refs{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:6px 0}
 #w_refs div{position:relative}#w_refs img{width:100%;height:22vh;object-fit:contain}#w_refs i{position:absolute;left:4px;top:4px;background:#0b0f19cc;border-radius:8px;padding:2px 6px;font-style:normal;font-size:13px}
 #zoom{display:none;position:fixed;inset:0;background:#000e;z-index:60}#zoom img{width:100%;height:100%;object-fit:contain}
 #sgrid .g u.got{top:36px;font-size:13px;background:#175c3b;color:#fff}#sgrid .g div[data-state=have]{opacity:.65}#sgrid .g div.on::after{content:none!important}
@@ -4482,6 +4497,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <button id="big_btn" data-act="big-install" style="width:100%;margin:6px 0">💪 Установить сильную нейросеть (скачает 1,2 ГБ, займёт 0,3 ГБ)</button>
 <small>«Максимум» качает быстрее, но сайт может временно заблокировать ваш IP. Настройки сохраняются сами.</small></details>
 <button id="best_pick" class="yes" style="width:100%;margin-top:8px">⬇ Лучшие фото: нажал и скачал</button>
+<button id="l_open" class="yes" style="width:100%;margin-top:8px">🎓 Урок: 40 фото, на которых модель учится лучше всего</button>
 <button id="w_open" style="width:100%;margin-top:8px">⚖ Сравнение: точный балл новым фото</button>
 <button id="d_open" style="width:100%;margin-top:8px">📥 Скачанные фото</button>
 <button id="c_open" style="width:100%;margin-top:8px">🔍 Перепроверить мои оценки (делает умнее)</button></div>
@@ -4885,13 +4901,13 @@ $('v_open').onclick=()=>{const links=$('s_links').value.split(/[\\s,;]+/).filter
 $('v_next').onclick=siteMore;
 $('v_back').onclick=()=>{if(!siteStack.length||siteBusy)return;const o=siteStack.pop();siteCur=o.cur;siteSrc=o.src;siteEnd=o.end;
  $('v_cells').replaceChildren(...o.cells);$('v_tags').replaceChildren(...o.tags);$('v_info').textContent=o.info;favDraw();siteFoot();$('sgrid').scrollTop=o.top};
-let versusId=0,versusBusy=false;
-async function versusGo(answer){if(versusBusy)return;versusBusy=true;try{const r=await api('/versus',{answer,id:versusId});versusId=r.now?r.now.id:0;
+let versusId=0,versusBusy=false,lessonOn=false;
+async function versusGo(answer){if(versusBusy)return;versusBusy=true;try{const r=await api('/versus',{answer,id:versusId,lesson:lessonOn});versusId=r.now?r.now.id:0;
   for(const n of ['now','like','bad']){const im=$('w_'+n);if(r[n])im.src='/img?t='+T+'&id='+r[n].id+(n==='now'?'':'&s=360');else im.removeAttribute('src')}
   const pc=x=>x&&x.same!==null?' · похоже на '+x.same+'%':'';$('w_likes').textContent=r.now?'👍 ваш лайк'+pc(r.like):'';$('w_bads').textContent=r.now?'👎 ваш дизлайк'+pc(r.bad):'';
-  $('w_info').textContent=r.msg||('На что больше похоже по вкусу фото сверху?'+(r.score===null?'':' Модель даёт ему '+r.score+' из 10.'));$('w_undo').disabled=!r.undo;$('wgrid').scrollTop=0}
+  $('wgrid').classList.toggle('over',!r.now);document.querySelectorAll('[data-w]').forEach(b=>{b.disabled=!r.now});$('w_info').textContent=r.msg||('На что больше похоже по вкусу фото сверху?'+(r.score===null?'':' Модель даёт ему '+r.score+' из 10.'));$('w_undo').disabled=!r.undo;$('wgrid').scrollTop=0}
  catch(e){$('w_info').textContent='Ошибка связи. Нажмите ещё раз.'}finally{versusBusy=false}}
-$('w_open').onclick=()=>{$('wgrid').style.display='block';versusGo('')};$('w_close').onclick=()=>{$('wgrid').style.display='none';call('/next',{mode})};
+for(const [n,on] of [['w_open',false],['l_open',true]])$(n).onclick=()=>{lessonOn=on;versusId=0;$('wgrid').style.display='block';versusGo('')};$('w_close').onclick=()=>{$('wgrid').style.display='none';call('/next',{mode})};
 document.querySelectorAll('[data-w]').forEach(b=>{b.onclick=()=>versusGo(b.dataset.w)});
 let savedNext=0,savedBusy=false;
 async function savedGo(first){if(savedBusy||savedNext===null)return;savedBusy=true;try{const r=await api('/saved',{from:savedNext});savedNext=r.next;
@@ -5049,6 +5065,7 @@ class Panel:
         self.smart_on, self.smart_note = bool(app.store.get("smart_on", False)), ""
         self.last_user, self.best_items = 0.0, {}
         self.saved_items = {}                 # сетка «Скачанные»
+        self.lesson_on = False
         self.versus, self.versus_queue, self.versus_refs = {}, [], None    # режим «Сравнение»
         self.check_items = {}                 # сетка «Перепроверить мои оценки»
         try:
@@ -5743,6 +5760,13 @@ class Panel:
 
     def versus_step(self, data):
         """«Сравнение»: новое фото рядом с самым похожим вашим лайком и дизлайком. Ответ даёт ему точный балл."""
+        lesson = bool(data.get("lesson"))
+        if lesson != self.lesson_on:              # урок и свободное сравнение не смешиваются
+            self.lesson_on, self.versus, self.versus_queue = lesson, {}, []
+        if lesson:
+            stop = self.lesson_wait()
+            if stop:
+                return {"msg": stop}
         db, item, msg = self.app.store.db, self.versus.get("now"), ""
         answer = data.get("answer")
         if item and data.get("id") == item["id"] and answer in self.VERSUS:
@@ -5752,7 +5776,10 @@ class Panel:
             self.versus = {"last": item}
             self.rated += 1
             self.dirty = True
-            self.autotrain()
+            if lesson:
+                msg = self.lesson_note(item, self.VERSUS[answer])
+            else:
+                self.autotrain()
         elif item and data.get("id") == item["id"] and answer == "skip":
             remember_shown(self.app.store, item)
             self.versus = {}
@@ -5761,6 +5788,8 @@ class Panel:
             with db:
                 db.execute("DELETE FROM ratings WHERE fkey=?", (last["key"],))
             self.rated -= 1
+            if lesson:
+                self.app.store.put("lesson", self.lesson_rows()[:-1])
             if item:
                 self.versus_queue.insert(0, item)
             self.versus_queue.insert(0, last)
@@ -5768,10 +5797,13 @@ class Panel:
         elif item:                                # открыли заново: то же фото
             self.versus_queue.insert(0, item)
             self.versus = {k: v for k, v in self.versus.items() if k == "last"}
-        if not self.versus_queue:
-            self.versus_fill()
+        rows = self.lesson_rows() if lesson else []
+        if not self.versus_queue and not (rows and answer):
+            self.versus_fill(rows if lesson else None)
         while self.versus_queue and not Path(self.versus_queue[0]["path"]).is_file():
             self.versus_queue.pop(0)
+        if not self.versus_queue and rows:
+            return {"msg": self.lesson_finish(rows)}
         if not self.versus_queue:
             return {"msg": "Новых фото нет: найдите их («🔎 Искать сейчас») или дождитесь рейтинга."}
         item = self.versus_queue.pop(0)
@@ -5779,7 +5811,9 @@ class Panel:
         if not near:
             self.versus_queue.insert(0, item)
             return {"msg": "Сначала поставьте хотя бы один лайк и один дизлайк."}
-        out = {"score": round(float(item["score"]), 1) if self.scores else None, "msg": msg,
+        if lesson:                                # балл модели до ответа не показываем, чтобы не подсказывать
+            msg = f"Фото {len(rows) + 1} из {len(rows) + 1 + len(self.versus_queue)}. " + msg
+        out = {"score": round(float(item["score"]), 1) if self.scores and not lesson else None, "msg": msg,
                "undo": "last" in self.versus}
         for name, photo in (("now", item), ("like", near[0]), ("bad", near[1])):
             self.grid_serial += 1
@@ -5788,21 +5822,91 @@ class Panel:
             out[name] = {"id": photo["id"], "same": photo.get("same")}
         return out
 
-    def versus_fill(self):
-        """Ближайшие 40 лучших неоценённых фото, без почти одинаковых кадров."""
+    def versus_fill(self, rows=None):
+        """40 лучших неоценённых фото без почти одинаковых кадров; для урока ещё и незнакомые модели."""
         blocked, taken = blocked_keys(self.app.store), HashIndex(rated_hashes(self.app.store))
         with focus_scope(self.app, ""):
             pool = [i for i in candidates(self.app) if i["key"] not in blocked]
         for item in pool:
             item["score"], item["doubt"] = (self.scores.get(item["path"]) or [0.0, 0.0])[:2]
         self.versus_queue, self.versus_refs = [], None
-        for item in sorted(pool, key=lambda i: -i["score"]):
-            if len(self.versus_queue) >= 40:
-                break
-            if taken.near(item["dhash"]):
-                continue
-            taken.add(item["dhash"])
-            self.versus_queue.append(item)
+
+        def take(items, count, kind):
+            out = []
+            for item in items:
+                if len(out) >= count:
+                    break
+                if not taken.near(item["dhash"]):
+                    taken.add(item["dhash"])
+                    item["kind"] = kind
+                    out.append(item)
+            return out
+        fresh, total = [], LESSON_TOP + LESSON_NEW
+        if rows is not None:
+            total -= len(rows)
+            fresh = take(self.unfamiliar(pool), max(0, LESSON_NEW - sum(r[2] == "new" for r in rows)), "new")
+            pool = [i for i in pool if i["path"] in self.scores]
+        best = take(sorted(pool, key=lambda i: -i["score"]), max(0, total - len(fresh)), "top")
+        while best or fresh:                      # незнакомые идут вперемешку, примерно каждое четвёртое
+            self.versus_queue += best[:3] + fresh[:1]
+            best, fresh = best[3:], fresh[1:]
+
+    def unfamiliar(self, pool, count=LESSON_NEW * 3):
+        """Фото, меньше всего похожие на всё оценённое и друг на друга: так находятся вкусы, о которых модель не знает."""
+        import numpy as np
+        vectors = max((EMB_VECS, PHONE_VECS), key=lambda known: sum(i["dhash"] in known for i in pool))
+        pool = [i for i in pool if i["dhash"] in vectors]
+        pool = random.sample(pool, min(len(pool), 3000))
+        rated = [int(r[0], 16) for r in self.app.store.db.execute(
+            "SELECT dhash FROM ratings WHERE dhash!='' ORDER BY ts DESC LIMIT 6000")]
+        rated = [h for h in rated if h in vectors]
+        if not pool or not rated:
+            return []
+
+        def unit(hashes):
+            rows = np.stack([vectors[h] for h in hashes]).astype(np.float32)
+            return rows / np.maximum(np.linalg.norm(rows, axis=1, keepdims=True), 1e-6)
+        mine, seen = unit([i["dhash"] for i in pool]), unit(rated)
+        near = np.concatenate([(mine[at:at + 500] @ seen.T).max(axis=1) for at in range(0, len(mine), 500)])
+        out = []
+        for _ in range(min(count, len(pool))):
+            k = int(near.argmin())
+            out.append(pool[k])
+            near = np.maximum(near, mine @ mine[k])
+            near[k] = 9.0
+        return out
+
+    # ── «Урок»: модель сама выбирает фото, до ответа записывает догадку, в конце учится и показывает, сколько угадала ──
+    def lesson_rows(self):
+        return self.app.store.get("lesson") or []
+
+    def lesson_wait(self):
+        """Почему урок сейчас нельзя вести (или пусто)."""
+        self.collect()
+        if not self.model or not self.scores:
+            return "Сначала обучите модель («⚙ Дополнительно» → «🧠 Обучить»), потом начнутся уроки."
+        if (self.busy() and self.job_act == "train-quick") or ("train-quick", ()) in self.waiting:
+            return ("Модель учится на вашем прошлом уроке. Обычно это минута-две; если телефон занят другой задачей, дольше. "
+                    "Потом нажмите «🎓 Урок» снова.")
+        return ""
+
+    def lesson_note(self, item, score):
+        """Записать догадку модели (она сделана до ответа) и сказать, что модель думала."""
+        kind = item.get("kind", "top")
+        self.app.store.put("lesson", self.lesson_rows() + [[round(float(item["score"]), 2), score, kind]])
+        if kind == "new":
+            return "Прошлое фото было из незнакомых: модель узнала о вас новое."
+        return (f"Прошлое: модель дала {item['score']:.1f}, " + ("угадала ✅" if score >= STRONG_PLUS else "ошиблась ❌, запомнит."))
+
+    def lesson_finish(self, rows):
+        store, self.versus = self.app.store, {}
+        count = lambda kind: [sum(r[2] == kind and r[1] >= STRONG_PLUS for r in rows), sum(r[2] == kind for r in rows)]
+        past, now = store.get("lessons") or [], {"ts": time.time(), "top": count("top"), "new": count("new")}
+        store.put("lessons", (past + [now])[-200:])
+        store.put("lesson", [])
+        text = f"🎓 Урок {len(past) + 1} окончен. " + lesson_line(past + [now])
+        waits = self.start("train-quick")
+        return text + (" Обучение начнётся после текущей задачи." if waits else " Модель уже учится на ваших ответах.")
 
     def versus_near(self, item):
         """(похожий лайк, похожий дизлайк) по тому, что видит нейросеть; без векторов — просто ваши последние."""
