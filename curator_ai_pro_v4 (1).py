@@ -92,8 +92,10 @@ BROWSE_MODES = ("v_all", "v_liked", "v_disliked")   # режимы просмо�
 IMPORT_BATCH = 300             # сколько фото из выбранной папки добавлять за один раз
 PHONE_VEC_SECONDS = 600        # векторы на телефоне: одна порция, потом очередь отдаётся обучению
 SMART_TICK = 15                # «Умный режим»: как часто решать, что делать дальше, сек
-SMART_HARVEST_HOURS = 12       # пауза между автоматическими сборами фото
-SMART_TAGS = 10                # тегов за один автоматический сбор
+SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": ""}   # настройки поиска
+SMART_TAG_REST = 3 * 86400     # недавно собранный тег отдыхает, пока есть другие
+BEST_GRID_TOP = 10             # сетка «Выбрать и скачать»: только верхние 10% рейтинга
+NEAR_K, NEAR_REFS = 5, 1500    # сходство: сколько ближайших лайков смотреть и сколько всего помнить
 SMART_FREE_GB = 5              # меньше свободного места: сбор не запускается
 SMART_FULL_NEW = 60            # новых оценок для полного обучения
 SMART_FULL_HOURS = 2           # и не чаще этого
@@ -779,7 +781,7 @@ class Model:
         self.gb = GBoost.from_state(data["gb"]) if data.get("gb") else None
         self._np = None
         self._emb_w = self._emb_mean = self._emb_std = None
-        self._phone = None
+        self._phone, self._near = None, {}
         if self.gb is not None and self.gb.ref:
             try:
                 import numpy as np
@@ -807,7 +809,7 @@ class Model:
             return None
         np = self._np
         z = np.clip((vec.astype(np.float32) - self._emb_mean) / self._emb_std, -4, 4)
-        return clamp(float(z @ self._emb_w) + emb["bias"])
+        return self._with_near(emb, "emb", EMB_VECS, vec, clamp(float(z @ self._emb_w) + emb["bias"]))
 
     def phone_score(self, dhash):
         """То же мнение по векторам, посчитанным на самом телефоне (фото без вектора из Colab)."""
@@ -820,7 +822,28 @@ class Model:
             self._phone = tuple(np.asarray(state[k], dtype=np.float32) for k in ("w", "mean", "std"))
         w, mean, std = self._phone
         z = np.clip((vec.astype(np.float32) - mean) / std, -4, 4)
-        return clamp(float(z @ w) + state["bias"])
+        return self._with_near(state, "emb2", PHONE_VECS, vec, clamp(float(z @ w) + state["bias"]))
+
+    def _with_near(self, state, key, vectors, vec, linear):
+        """Добавить сходство с ближайшими лайками и дизлайками (если оно прошло проверку при обучении)."""
+        near = state.get("near")
+        if not near:
+            return linear
+        import numpy as np
+        if key not in self._near:
+            mean = np.asarray(state["mean"], dtype=np.float32)
+            refs = []
+            for side in ("like", "dislike"):
+                rows = [vectors[h] for h in (int(x, 16) for x in near[side])
+                        if h in vectors and vectors[h].shape == mean.shape]
+                refs.append(near_unit(np.stack(rows), mean) if len(rows) >= NEAR_K else None)
+            self._near[key] = (mean, *refs)
+        mean, like, dislike = self._near[key]
+        if like is None or dislike is None:
+            return linear
+        unit = near_unit(vec[None, :], mean)
+        gap = float(near_top(unit @ like.T)[0] - near_top(unit @ dislike.T)[0])
+        return clamp((1 - near["share"]) * linear + near["share"] * clamp(near["a"] * gap + near["b"]))
 
     def _emb_np(self):
         try:
@@ -1201,6 +1224,63 @@ def _ridge_np(X, y, w, lam):
     return coef, float(ym - xm @ coef)
 
 
+def near_unit(rows, mean):
+    """Векторы относительно «среднего фото», единичной длины: так сходство заметнее."""
+    import numpy as np
+    rows = rows.astype(np.float32) - mean
+    return rows / np.maximum(np.linalg.norm(rows, axis=1, keepdims=True), 1e-6)
+
+
+def near_top(sims):
+    """Среднее сходство с NEAR_K ближайшими в каждой строке."""
+    import numpy as np
+    return np.partition(sims, -NEAR_K, axis=1)[:, -NEAR_K:].mean(1)
+
+
+def near_fit(X, yy, ww, fold, linear, hashes):
+    """Вкус бывает из нескольких «островков»: линейная модель их усредняет, соседи различают.
+
+    Всё считается вслепую: свой фолд и почти такие же кадры серии (SERIES_SIMILAR) не подсказывают.
+    Возвращает (состояние, прогнозы вслепую) или None, если ошибка не стала меньше хотя бы на 1%."""
+    import numpy as np
+    likes = np.flatnonzero(yy >= LIKE_LINE)[:NEAR_REFS]
+    dislikes = np.flatnonzero(yy < LIKE_LINE)[:NEAR_REFS]
+    mean = X.mean(0).astype(np.float32)
+    unit = near_unit(X, mean)
+    raw = X.astype(np.float32)
+    raw /= np.maximum(np.linalg.norm(raw, axis=1, keepdims=True), 1e-6)
+    gap = np.zeros(len(X), dtype=np.float64)
+    known = np.ones(len(X), dtype=bool)
+    for at in range(0, len(X), 500):
+        rows, tops = slice(at, at + 500), []
+        for refs in (likes, dislikes):
+            sims = unit[rows] @ unit[refs].T
+            hidden = (fold[rows][:, None] == fold[refs][None, :]) | (raw[rows] @ raw[refs].T > SERIES_SIMILAR)
+            sims[hidden] = -9.0
+            if sims.shape[1] < NEAR_K:
+                return None
+            tops.append(near_top(sims))
+            known[rows] &= (~hidden).sum(1) >= NEAR_K
+        gap[rows] = tops[0] - tops[1]
+    if known.sum() < 200:
+        return None
+    w, g, t = ww[known], gap[known], yy[known]
+    gm, tm = (w * g).sum() / w.sum(), (w * t).sum() / w.sum()
+    a = float((w * (g - gm) * (t - tm)).sum() / max((w * (g - gm) ** 2).sum(), 1e-9))
+    b = float(tm - a * gm)
+    if a <= 0:
+        return None
+    opinion = np.where(known, np.clip(a * gap + b, 0, 10), linear)
+    errors = {share: float((ww * ((1 - share) * linear + share * opinion - yy) ** 2).sum())
+              for share in (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)}
+    share = min(errors, key=errors.get)
+    if not share or errors[share] > 0.99 * errors[0.0]:
+        return None
+    return ({"like": [f"{hashes[i]:016x}" for i in likes], "dislike": [f"{hashes[i]:016x}" for i in dislikes],
+             "a": round(a, 5), "b": round(b, 5), "share": share},
+            (1 - share) * linear + share * opinion)
+
+
 def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=None):
     """Участник «нейросеть видит фото»: ridge на векторах. Возвращает (состояние, доля, прогнозы вслепую) или None."""
     import numpy as np
@@ -1232,6 +1312,9 @@ def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=No
         if best is None or err < best[0]:
             best = (err, lam, pred)
     _err, lam, oof_have = best
+    near = near_fit(X, yy, ww, fold, oof_have, [samples[i][3] for i in have])
+    if near:
+        near, oof_have = near
     # сами по себе векторы должны отличать лайки от дизлайков вслепую, иначе они не нужны
     order = np.argsort(oof_have, kind="stable")
     ranks = np.empty(len(order))
@@ -1256,7 +1339,7 @@ def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=No
              for i in range(len(final))]
     state = {"w": [round(float(v), 6) for v in coef], "bias": round(bias, 6),
              "mean": [round(float(v), 6) for v in mean], "std": [round(float(v), 6) for v in std],
-             "share": share, "lam": lam, "n": len(have)}
+             "share": share, "lam": lam, "n": len(have), **({"near": near} if near else {})}
     return state, share, blind
 
 
@@ -4051,13 +4134,23 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 .gridbox .g div.on{border-color:#35d49a}.gridbox .g img{width:100%;height:30vh;object-fit:cover;border-radius:0;display:block}
 .gridbox .g div.on::after{content:"❤";position:absolute;right:6px;top:4px;font-size:22px}
 .gridbox .bar{position:sticky;bottom:0;background:#0b0f19;padding:8px 0;display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.sin{width:100%;background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:12px;padding:12px;font-size:15px}
+.gridbox .g div i{position:absolute;left:5px;bottom:5px;font:600 12px system-ui;background:#0b0f19cc;padding:2px 6px;border-radius:8px}
 </style><main>
 <div class="row one"><b>ИСТОЧНИК</b>
 <div id="source_label" style="color:#93a0bb">загрузка…</div></div>
 <div class="row one"><select id="focus"></select></div>
 <div class="card"><button id="smart_btn" style="width:100%">🧠 Умный режим</button>
 <div id="smart_text" style="font-size:13px;color:#9be7a5;margin:6px 2px;white-space:pre-line"></div>
-<label style="font-size:13px">Новых фото с тега за сбор: <input id="smart_count" type="number" min="5" max="500" value="50" style="width:70px"></label>
+<div class="row"><button id="s_go" class="yes">🔎 Искать сейчас</button><button id="s_stop">⏹ Стоп</button></div>
+<details><summary>⚙ Настройки поиска</summary>
+<div class="row"><label>Скорость<select id="s_speed"><option value="polite">🐢 Вежливо</option><option value="fast">🚀 Быстро</option><option value="max">⚡ Максимум</option></select></label>
+<label>Фото с каждой ссылки<input class="sin" id="s_count" type="number" min="1" max="50000"></label>
+<label>Тегов за поиск<input class="sin" id="s_tags" type="number" min="1" max="60"></label>
+<label>Автопоиск раз в, часов<input class="sin" id="s_hours" type="number" min="1" max="168"></label></div>
+<label>Где искать: ссылки, по одной в строке. Пусто: сам выберу теги по вашему вкусу.
+<textarea class="sin" id="s_links" rows="3"></textarea></label>
+<small>«Максимум» качает быстрее, но сайт может временно заблокировать ваш IP. Настройки сохраняются сами.</small></details>
 <button id="best_pick" class="yes" style="width:100%;margin-top:8px">⬇ Выбрать и скачать лучшие</button></div>
 <div class="row one"><button id="auto_mode" class="yes">🔁 Авто-цикл: вы оцениваете, остальное сама</button></div>
 <div class="row one"><button id="autotrain_btn">🤖 Автообучение…</button></div>
@@ -4080,7 +4173,8 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="bar"><button id="grid_undo">↩ Отменить пачку</button><button id="grid_close">✖ Закрыть</button>
 <button id="grid_ok" class="yes" style="grid-column:1/3">✔ Готово: не отмеченные = 👎 · следующая пачка</button></div></div>
 <div id="bgrid" class="gridbox"><div id="b_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="b_cells"></div>
-<div class="bar"><button id="b_all">Выбрать все</button><button id="b_close">✖ Закрыть</button>
+<div class="bar"><label style="grid-column:1/3;font-size:13px"><input type="checkbox" id="b_bad"> Невыбранные = 👎 (вкус учится быстрее)</label>
+<button id="b_all">Выбрать все</button><button id="b_close">✖ Закрыть</button>
 <button id="b_ok" class="yes" style="grid-column:1/3">Дальше</button></div></div>
 <div id="job"></div><div id="msg"></div>
 <img id="pic" alt="Фото появится здесь" style="display:none"><div id="info">Загрузка фотографии…</div>
@@ -4246,7 +4340,7 @@ async function poll(){
   try{const d=await api('/status',{tags_rev:tagsRev});if(d.tags){renderTags(d.tags)}if(typeof d.tags_rev==='number')tagsRev=d.tags_rev;
    $('h_state').textContent=d.harvest&&d.harvest.text?(d.harvest.running?'🌐 ':'')+d.harvest.text:'';
    $('c_state').textContent=d.circle||'';
-   if(d.smart){$('smart_btn').textContent='🧠 Умный режим: '+(d.smart.on?'ВКЛ':'ВЫКЛ, нажмите');$('smart_btn').className=d.smart.on?'yes on':'';$('smart_text').textContent=d.smart.text}
+   if(d.smart){$('smart_btn').textContent='🧠 Умный режим: '+(d.smart.on?'ВКЛ':'ВЫКЛ, нажмите');$('smart_btn').className=d.smart.on?'yes on':'';smartShow(d.smart)}
    $('procs').textContent=d.running?('⏳ Сейчас: '+d.running+(d.waiting&&d.waiting.length?' · дальше по очереди: '+d.waiting.join(', '):'')):'Процессов нет — всё свободно';
    if(d.job)$('job').textContent='⏳ '+(d.state||'Работаю')+': '+d.job+' — можно продолжать оценивать фото; новые задачи встанут в очередь';
    else if(working){$('job').textContent=(d.state=='Ошибка'?'⚠️ ':'✅ ')+d.done;if(!cur)call('/next',{mode})}
@@ -4387,21 +4481,33 @@ $('grid_close').onclick=()=>{$('grid').style.display='none';call('/next',{mode:'
 $('grid_ok').onclick=()=>{const liked=[...document.querySelectorAll('#grid .g div.on')].map(d=>+d.dataset.id);
  gridGo('/gridsave',{shown:gridShown,liked:liked,n:12})};
 $('grid_undo').onclick=()=>gridGo('/gridundo',{n:12});
+let smartLoaded=false;
+function smartShow(m){$('smart_text').textContent=m.text;if(smartLoaded)return;smartLoaded=true;
+ for(const k of ['speed','count','tags','hours','links'])$('s_'+k).value=m.settings[k]}
+function smartRead(){return {speed:$('s_speed').value,count:$('s_count').value,tags:$('s_tags').value,hours:$('s_hours').value,links:$('s_links').value}}
+async function smartSend(go){if(!smartLoaded)return;if(go)$('smart_text').textContent='Запускаю поиск…';
+ try{const r=await api('/smart',{...smartRead(),go});if(go)$('smart_text').textContent=r.msg}catch(e){$('smart_text').textContent='Ошибка связи. Повторите.'}}
+$('s_go').onclick=()=>smartSend(true);
+for(const k of ['speed','count','tags','hours','links'])$('s_'+k).onchange=()=>smartSend(false);
+$('s_stop').onclick=()=>call('/act',{mode,act:'harvest-stop'});
+try{$('b_bad').checked=localStorage.getItem('neiro_rest_bad')==='1'}catch(e){}
+$('b_bad').onchange=()=>{try{localStorage.setItem('neiro_rest_bad',$('b_bad').checked?'1':'0')}catch(e){}bestCount()};
 let bestShown=[];
 function bestChosen(){return [...document.querySelectorAll('#b_cells div.on')].map(d=>+d.dataset.id)}
-function bestCount(){const n=bestChosen().length;$('b_ok').textContent=n?'⬇ Скачать выбранные: '+n:'Ничего не выбрано · следующая страница';$('b_ok').disabled=!bestShown.length}
+function bestCount(){const n=bestChosen().length;const bad=$('b_bad').checked?' · остальные 👎':'';$('b_ok').textContent=n?'⬇ Скачать выбранные: '+n+bad:(bad?'Ничего не нравится: все 👎':'Ничего не выбрано · следующая страница');$('b_ok').disabled=!bestShown.length}
 function bestDraw(r){bestShown=r.items.map(x=>x.id);const box=$('b_cells');box.textContent='';
  r.items.forEach(x=>{const d=document.createElement('div');d.dataset.id=x.id;
   const im=document.createElement('img');im.src='/img?t='+T+'&id='+x.id+'&s=360';im.loading='lazy';d.appendChild(im);
+  if(x.chance!==null&&x.chance!==undefined){const i=document.createElement('i');i.textContent='≈'+x.chance+'%';d.appendChild(i)}
   d.onclick=()=>{d.classList.toggle('on');bestCount()};box.appendChild(d)});
- $('b_info').textContent=r.msg||'Лучшие новые фото. Тапните нужные: они скопируются в NEIRO_Best и засчитаются как лайк.';bestCount()}
+ $('b_info').textContent=r.msg||'Лучшие новые фото, % = шанс, что понравится. Тапните нужные: они скопируются в NEIRO_Best и засчитаются как лайк.';bestCount()}
 async function bestGo(path,body){$('b_info').textContent='Секунду…';$('b_ok').disabled=true;
  try{bestDraw(await api(path,body))}catch(e){$('b_info').textContent='Ошибка связи. Повторите.';$('b_ok').disabled=false}}
 $('best_pick').onclick=()=>{$('bgrid').style.display='block';bestGo('/best',{})};
 $('b_close').onclick=()=>{$('bgrid').style.display='none';call('/next',{mode})};
 $('b_all').onclick=()=>{document.querySelectorAll('#b_cells div').forEach(d=>d.classList.add('on'));bestCount()};
-$('b_ok').onclick=()=>{const c=bestChosen();bestGo(c.length?'/bestsave':'/best',{chosen:c,shown:bestShown})};
-$('smart_btn').onclick=()=>call('/act',{mode,act:'smart-toggle',links:$('h_links').value,count:Number($('smart_count').value)});
+$('b_ok').onclick=()=>{const c=bestChosen();const bad=$('b_bad').checked;bestGo(c.length||bad?'/bestsave':'/best',{chosen:c,shown:bestShown,rest_bad:bad})};
+$('smart_btn').onclick=()=>call('/act',{mode,act:'smart-toggle',links:$('h_links').value});
 $('autotrain_btn').onclick=()=>call('/act',{mode,act:'autotrain-toggle'});
 $('h_find').onclick=()=>call('/act',{mode,act:'tags-find',links:$('h_links').value});
 $('h_tag_all').onclick=()=>{tagChecks().forEach(c=>c.checked=true);tagCount()};
@@ -4773,8 +4879,6 @@ class Panel:
         if not picks:
             picks = [i for i, row in enumerate(self.tag_rows()) if row[5]]
             source = "теги по вашему вкусу"
-        if not picks and data.get("smart"):
-            picks, source = list(range(min(100, len(self.tag_list)))), "популярные теги"
         if not picks:
             return ("Нет любимых тегов (🤍) и нет тегов, где вы часто ставили лайки. Отметьте несколько "
                     "тегов сердечком или поставьте больше оценок, потом запустите круг.")
@@ -4789,13 +4893,11 @@ class Panel:
         copy = number("copy", 100, 1, 500)
         cursor = int(self.app.store.get("circle_cursor", 0) or 0) % len(picks)
         chosen = (picks[cursor:] + picks[:cursor])[:per_round]       # по кругу: каждый круг — следующие теги
-        started = self.harvest_start({"tag_idx": chosen, "count": count, "exact": True, "after": not data.get("smart"),
+        started = self.harvest_start({"tag_idx": chosen, "count": count, "exact": True, "after": True,
                                       "speed": data.get("speed") if data.get("speed") in ("polite", "fast", "max") else "fast"})
         if not started.startswith("Сбор запущен"):
             return started
         self.app.store.put("circle_cursor", (cursor + len(chosen)) % len(picks))
-        if data.get("smart"):                 # дальше ведёт «Умный режим», без Colab
-            return f"Собираю фото: {len(chosen)} тегов ({source}), до {count} новых с каждого."
         self.circle_set(state="harvest", ts=time.time(), copy=copy, tags=len(chosen), vectors=False)
         return (f"🔁 Круг начался: {len(chosen)} ссылок из {len(picks)} ({source}), до {count} новых фото с каждой. "
                 f"После сбора сам посчитаю рейтинг и соберу архив для Colab. Дальше вы: Colab → векторы → «Обучить». "
@@ -4848,16 +4950,85 @@ class Panel:
             return "Умный режим выключен. Текущая задача спокойно закончится, новые сами не начнутся."
         self.autotrain_on = True
         self.app.store.put("autotrain_on", True)
-        try:
-            photos = max(5, min(int(data.get("count", 50)), 500))
-        except (TypeError, ValueError):
-            photos = 50
-        self.smart_set(photos=photos, harvest_next=0, vision_next=0)
+        self.smart_set(harvest_next=0, vision_next=0)
         if not self.tag_list and not self.harvest_running() and "http" in str(data.get("links", "")):
             self.tags_find(data)                  # ссылку дали, а тегов ещё нет: находим сами
         self.smart_tick()
         return ("Умный режим включён. Ставьте лайки; когда захотите, нажмите «⬇ Выбрать и скачать лучшие». "
                 "Держите телефон на зарядке и Wi-Fi, Termux не закрывайте.")
+
+    def smart_settings(self, data=None):
+        """Настройки поиска: общие для кнопки «Искать сейчас» и для автоматического сбора."""
+        saved = {**SMART_DEFAULTS, **(self.smart_get().get("settings") or {})}
+        if data:
+            for key, low, high in (("count", 1, 50000), ("tags", 1, 60), ("hours", 1, 168)):
+                try:
+                    saved[key] = max(low, min(int(data[key]), high))
+                except (KeyError, TypeError, ValueError):
+                    pass
+            if data.get("speed") in ("polite", "fast", "max"):
+                saved["speed"] = data["speed"]
+            if isinstance(data.get("links"), str):
+                saved["links"] = data["links"].strip()[:20000]
+            self.smart_set(settings=saved)
+        return saved
+
+    def smart_config(self, data):
+        """Сохранить настройки; с go=true ещё и начать поиск прямо сейчас (умный режим включать не нужно)."""
+        self.smart_settings(data)
+        msg = "Настройки сохранены."
+        if data.get("go"):
+            if self.harvest_running():
+                msg = "Поиск уже идёт. Дождитесь окончания или нажмите «⏹ Стоп»."
+            else:
+                self.smart_harvest(time.time())
+                msg = self.smart_note
+                if msg.startswith("Собираю"):
+                    self.smart_set(once=True, vision_next=0)
+        return {"msg": msg, "smart": self.smart_info()}
+
+    def smart_tags(self, count):
+        """Какие теги качать: (номера, пояснение). 80% там, где вам нравится, 20% новых на пробу.
+
+        Ценность тега = доля ваших лайков на нём + добавка, если модель часто ставит его фото в верхние 10%,
+        + добавка за 💖. Недавно собранные теги отдыхают."""
+        rows, db = self.tag_rows(), self.app.store.db
+        base = (self.tag_info() or {}).get("base") or 0.25
+        try:
+            norm = _harvest_module().clean_tag
+        except Exception:
+            norm = lambda text: str(text).casefold().strip()
+        found = {}                                # тег → [фото с прогнозом, из них в верхних 10%]
+        if self.scores:
+            order = sorted((v[0] for v in self.scores.values()), reverse=True)
+            line = order[len(order) // 10]
+            for tag, path in db.execute("SELECT t.tag,p.path FROM photo_tags t JOIN photos p ON p.dhash=t.dhash"):
+                if path in self.scores:
+                    cell = found.setdefault(tag, [0, 0])
+                    cell[0] += 1
+                    cell[1] += self.scores[path][0] > line
+        used, now = self.app.store.get("smart_tag_used") or {}, time.time()
+        good, fresh = [], []
+        for i, (name, url, _n, rate, _rated, _likes, mine) in enumerate(rows):
+            seen, top = found.get(norm(name), (0, 0))
+            known = rate is not None or seen >= 10
+            value = (rate / 100 if rate is not None else base) + (0.1 if mine else 0)
+            if seen >= 10:
+                value += max(-0.1, min(0.2, top / seen - 0.1))
+            resting = now - used.get(url, 0) < SMART_TAG_REST
+            if known and value > base or mine:
+                good.append((resting, -value, i))
+            elif not known:
+                fresh.append((resting, i))        # список уже по популярности
+        good.sort()
+        fresh.sort()
+        probe = min(len(fresh), max(1, round(count * 0.2)) if count >= 5 else 0)
+        chosen = [i for *_x, i in good[:count - probe]]
+        proven = len(chosen)
+        chosen += [i for _r, i in fresh[:count - len(chosen)]]
+        if not chosen:                            # всё известно и ничего не выделяется: самые популярные
+            chosen = list(range(min(count, len(rows))))
+        return chosen, f"{proven} по вашему вкусу, {len(chosen) - proven} новых на пробу"
 
     def smart_collect(self):
         """Задача закончилась: запомнить, что изменилось."""
@@ -4882,11 +5053,11 @@ class Panel:
 
     def smart_tick(self):
         """Выбрать следующий шаг. Тяжёлые задачи строго по одной; сбор идёт рядом, базу он не трогает."""
-        if not self.smart_on:
-            return
         now, state, store = time.time(), self.smart_get(), self.app.store
-        if not self.harvest_running() and now >= state.get("harvest_next", 0):
-            self.smart_harvest(state, now)
+        if not self.smart_on and not state.get("once"):
+            return
+        if self.smart_on and not self.harvest_running() and now >= state.get("harvest_next", 0):
+            self.smart_harvest(now)
         if self.busy() or self.pending or self.waiting:
             return
         if not self.model:                        # первую модель обучаем сами, как в авто-цикле
@@ -4910,32 +5081,50 @@ class Panel:
                 self.start_full()
                 return
             stale = now - state.get("scores_ts", 0) >= SMART_FULL_HOURS * 3600
-            if state.get("need_scores") and (stale or not seeing or
+            if state.get("need_scores") and (stale or not seeing or (vectors and not self.smart_on) or
                                              vectors.get("rated", 1) + vectors.get("rest", 1) == 0):
                 self.start("scores")
                 return
-        if seeing and vectors.get("rated", 1) + vectors.get("rest", 1) > 0:
+        left = vectors.get("rated", 1) + vectors.get("rest", 1)
+        if seeing and left > 0 and (self.smart_on or not vectors):    # разовому поиску хватает одной порции
             self.start("phone-vec")
+        elif not self.smart_on and self.harvest is None and not state.get("need_scores"):
+            self.smart_set(once=False)            # разовый поиск закончен
+            self.smart_note = " ".join(x for x in ("Поиск закончен.", self.harvest_last,
+                                                   "Рейтинг готов: нажмите «⬇ Выбрать и скачать лучшие».") if x)
 
-    def smart_harvest(self, state, now):
-        if not self.tag_list:
-            self.smart_note = ("Чтобы я сам искал новые фото, один раз вставьте ссылку на раздел тегов в "
-                               "«🌐 Сбор фото с сайтов» и нажмите «🔎 Найти теги».")
-            return
+    def smart_harvest(self, now):
+        chosen, settings = [], self.smart_settings()
         free = self.smart_free_gb()
         if free < SMART_FREE_GB:
             self.smart_note = f"Сбор на паузе: свободно {free:.1f} ГБ, нужно хотя бы {SMART_FREE_GB}."
             return
-        self.smart_note = self.circle_start({"smart": True, "tags": SMART_TAGS,
-                                             "count": state.get("photos", 50), "speed": "polite"})
-        started = self.smart_note.startswith("Собираю")
-        self.smart_set(harvest_next=now + (SMART_HARVEST_HOURS * 3600 if started else 3600))
+        request = {"count": settings["count"], "speed": settings["speed"], "after": False}
+        if "http" in settings["links"]:
+            request["links"], where = settings["links"], "по вашим ссылкам"
+        elif self.tag_list:
+            chosen, why = self.smart_tags(settings["tags"])
+            request.update(tag_idx=chosen, exact=True)
+            where = f"теги: {why}"
+        else:
+            self.smart_note = ("Чтобы я сам искал новые фото, вставьте ссылки в настройках поиска или один раз найдите "
+                               "теги: «🌐 Сбор фото с сайтов» → «🔎 Найти теги».")
+            return
+        reply = self.harvest_start(request)
+        started = reply.startswith("Сбор запущен")
+        self.smart_note = (f"Собираю фото ({where}), до {settings['count']} новых с каждой ссылки." if started else reply)
+        self.smart_set(harvest_next=now + (settings["hours"] * 3600 if started else 3600))
+        if started and chosen:
+            used = self.app.store.get("smart_tag_used") or {}
+            used.update({self.tag_list[i].get("url", ""): now for i in chosen})
+            self.app.store.put("smart_tag_used", dict(sorted(used.items(), key=lambda kv: -kv[1])[:5000]))
 
     def smart_info(self):
-        if not self.smart_on:
-            return {"on": False, "text": "Включите один раз: сам ищет фото, смотрит их нейросетью, "
-                                         "учится на ваших лайках и собирает лучшие."}
-        state, lines = self.smart_get(), []
+        state, lines, settings = self.smart_get(), [], self.smart_settings()
+        if not self.smart_on and not state.get("once"):
+            return {"on": False, "settings": settings, "text": self.smart_note or
+                    "Включите один раз: сам ищет фото, смотрит их нейросетью, учится на ваших лайках "
+                    "и собирает лучшие. Или нажмите «🔎 Искать сейчас»."}
         vectors = self.app.store.get("phone_vec") or {}
         if vectors.get("rated", 0) + vectors.get("rest", 0):
             lines.append(f"Нейросети осталось посмотреть фото: {vectors['rated'] + vectors['rest']}.")
@@ -4945,12 +5134,17 @@ class Panel:
         if share:
             lines.append(f"Нейросеть телефона участвует в прогнозе: доля {share:.0%}.")
         if self.smart_note and not self.harvest_running():
-            if self.smart_note.startswith("Собираю"):
+            if self.smart_note.startswith("Собираю") and not self.smart_on:
+                lines.append("Готовлю найденные фото: скан, нейросеть, рейтинг…")
+            elif self.smart_note.startswith("Собираю"):
                 hours = max(0.0, state.get("harvest_next", 0) - time.time()) / 3600
                 lines.append(f"Следующий сбор фото примерно через {hours:.0f} ч.")
             else:
                 lines.append(self.smart_note)
-        return {"on": True, "text": "\n".join(lines) or "Работаю. От вас нужны только лайки."}
+        if self.harvest_running():
+            lines.append(self.smart_note or "Идёт сбор фото.")
+        return {"on": self.smart_on, "settings": settings,
+                "text": "\n".join(lines) or "Работаю. От вас нужны только лайки."}
 
     # ── «Выбрать и скачать лучшие» ──
     def best_grid(self, data):
@@ -4969,7 +5163,11 @@ class Panel:
                     and i["path"] not in copied and i["key"] not in blocked]
         for item in pool:
             item["score"], item["doubt"] = self.scores[item["path"]]
-        pool.sort(key=lambda i: -i["score"])
+        order = sorted((v[0] for v in self.scores.values()), reverse=True)
+        line = order[len(order) * BEST_GRID_TOP // 100] if len(order) >= 200 else 0.0
+        more = bool(pool)
+        pool = sorted((i for i in pool if i["score"] >= line), key=lambda i: -i["score"])
+        series, calib = [], self.model.d.get("calib")
         taken, out = HashIndex(disliked_hashes(self.app.store)), []
         for item in pool:
             if len(out) >= 12:
@@ -4977,15 +5175,26 @@ class Panel:
             if (taken.near(item["dhash"]) or not Path(item["path"]).is_file()
                     or technical_quality(unpack(item["blob"]), item["w"], item["h"])[0] < MIN_BEST_QUALITY):
                 continue
+            vec = EMB_VECS.get(item["dhash"])
+            vec = PHONE_VECS.get(item["dhash"]) if vec is None else vec
+            if vec is not None:                   # кадр той же серии: останется для следующей страницы
+                vec = vec.astype("float32")
+                if any(v.shape == vec.shape and float(v @ vec) > SERIES_SIMILAR for v in series):
+                    continue
+                series.append(vec)
             taken.add(item["dhash"])
             self.grid_serial += 1
             self.best_items[self.grid_serial] = item
-            out.append({"id": self.grid_serial, "score": round(float(item["score"]), 1)})
+            chance = calib_rate(calib, item["score"])
+            out.append({"id": self.grid_serial, "score": round(float(item["score"]), 1),
+                        "chance": round(chance * 100) if chance is not None else None})
         return {"items": out, "msg": "" if out else
+                f"Лучшие {BEST_GRID_TOP}% просмотрены. Нажмите «🔎 Искать сейчас», чтобы найти новые." if more else
                 "Новых лучших фото пока нет: дождитесь подсчёта рейтинга или следующего сбора."}
 
     def best_download(self, data):
-        """Выбранные фото: копия в NEIRO_Best и лайк (9). Невыбранные дизлайком не считаются."""
+        """Выбранные фото: копия в NEIRO_Best и лайк (9). Невыбранные становятся дизлайком, только если
+        человек сам включил rest_bad (вес ниже обычного, как в быстрой сетке)."""
         saved, failed, paths = 0, [], []
         for number in data.get("chosen") or []:
             item = self.best_items.get(number) if isinstance(number, int) else None
@@ -5005,7 +5214,18 @@ class Panel:
         if paths and shutil.which("termux-media-scan"):       # чтобы фото сразу появились в галерее телефона
             subprocess.Popen(["termux-media-scan", "-r", str(self.app.best_dir)], stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if saved:
+        disliked = 0
+        if data.get("rest_bad") and not failed:
+            for number in data.get("shown") or []:
+                item = self.best_items.get(number) if isinstance(number, int) else None
+                if item is None or number in (data.get("chosen") or []):
+                    continue
+                item["_prior"] = prior_ratings(self.app.store.db, item)
+                add_rating(self.app.store, item, item["path"], self.GRID_DISLIKE, self.session, item["score"], "grid")
+                disliked += 1
+                self.rated += 1
+                self.dirty = True
+        if saved or disliked:
             self.autotrain()
         if failed:                                # страницу не листаем: можно повторить
             for number in [n for n, i in self.best_items.items() if i["path"] in paths]:
@@ -5015,6 +5235,7 @@ class Panel:
             page = self.best_grid({"shown": data.get("shown")})
         page["msg"] = " ".join(x for x in (
             f"Скачано {saved} фото в {self.app.best_dir}." if saved else "",
+            f"Не понравилось: {disliked}." if disliked else "",
             "Не скопировано: " + "; ".join(failed[:3]) if failed else "", page.get("msg", "")) if x)
         return page
 
@@ -6289,7 +6510,8 @@ def serve(app, args):
                        "/act": panel.act, "/status": panel.status,
                        "/folder": panel.folder,
                        "/grid": panel.grid, "/gridsave": panel.grid_save, "/gridundo": panel.grid_undo,
-                       "/best": panel.best_grid, "/bestsave": panel.best_download}
+                       "/best": panel.best_grid, "/bestsave": panel.best_download,
+                       "/smart": panel.smart_config}
             if not ok or route not in actions:
                 return self.send_error(403)
             try:
@@ -6326,7 +6548,7 @@ def serve(app, args):
         """«Умный режим» живёт в панели, а не в странице: браузер можно закрыть."""
         while not stopping.wait(SMART_TICK):
             with lock:
-                if not panel.smart_on or stopping.is_set():
+                if stopping.is_set() or not (panel.smart_on or panel.smart_get().get("once")):
                     continue
                 try:
                     panel.status({"tags_rev": panel.tags_rev})

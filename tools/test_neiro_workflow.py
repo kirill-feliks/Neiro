@@ -2508,6 +2508,65 @@ class PhoneVectorTests(unittest.TestCase):
         self.assertLessEqual(model.d.get("emb2", {}).get("share", 0.0), 0.2)
 
 
+class NearLikesTests(unittest.TestCase):
+    """Вкус из нескольких «островков»: линейная модель его не видит, сходство с лайками видит."""
+
+    setUp = tearDown = lambda self: PhoneVectorTests.reset()
+
+    @staticmethod
+    def islands(count, seed, dim=48):
+        """Нравятся группы 0, 1, 2; не нравятся 3, 4, 5, лежащие между ними."""
+        import numpy as np
+        rng = np.random.default_rng(seed)
+        axes = np.linalg.qr(np.random.default_rng(0).normal(size=(dim, dim)))[0]
+        a, b = axes[0], axes[1]
+        centers = [a, -a, (a + b) * 0, b, -b, (a + b) * 0.7]
+        samples, vecs = [], {}
+        for _ in range(count):
+            group = int(rng.integers(6))
+            vec = centers[group] * 1.2 + axes[2] * 0.8 + rng.normal(size=dim) * 0.11
+            hsh = int(rng.integers(1, 2 ** 63))
+            vecs[hsh] = (vec / np.linalg.norm(vec)).astype(np.float32)
+            samples.append((rng.random(len(APP.NAMES)).tolist(), 9.0 if group < 3 else 1.0, 1.0, hsh))
+        return samples, vecs
+
+    def test_new_photos_are_ranked_much_better_and_model_survives_storage(self):
+        samples, vecs = self.islands(700, 1)
+        fresh, more = self.islands(400, 2)
+        APP.PHONE_VECS.update({**vecs, **more})
+
+        def quality(model):
+            rows = sorted(((model.predict(f, h)[0], t) for f, t, _w, h in fresh), reverse=True)[:80]
+            return sum(t > 5 for _p, t in rows) / len(rows)
+        model = APP.train(None, quick=True, verbose=False, samples=samples, save=False)
+        self.assertIn("near", model.d["emb2"])
+        with mock.patch.object(APP, "near_fit", return_value=None):
+            linear = APP.train(None, quick=True, verbose=False, samples=samples, save=False)
+        self.assertGreater(quality(model), 0.9)
+        self.assertGreater(quality(model), quality(linear) + 0.1)
+        stored = json.dumps(model.d, default=lambda _cache: None)
+        self.assertLess(len(stored), 3_000_000)          # в модели лежат номера фото, а не сами векторы
+        self.assertAlmostEqual(quality(APP.Model(json.loads(stored))), quality(model), places=2)
+        probe = fresh[0]
+        APP.PHONE_VECS.clear()
+        APP.PHONE_VECS[probe[3]] = more[probe[3]]         # образцы пропали: работает линейная часть
+        self.assertTrue(0 <= APP.Model(model.d).predict(probe[0], probe[3])[0] <= 10)
+
+    def test_series_copies_do_not_fake_the_quality(self):
+        import numpy as np
+        rng = np.random.default_rng(3)
+        rows, y = [], []
+        for _ in range(100):                              # случайный вкус, но каждая серия из 5 почти одинаковых кадров
+            base, like = rng.normal(size=48), rng.random() > 0.5
+            for _k in range(5):
+                rows.append(base + rng.normal(size=48) * 0.05)
+                y.append(9.0 if like else 1.0)
+        X, yy = np.stack(rows), np.asarray(y)
+        fold = np.arange(500) % 5                         # серия разложена по разным фолдам: худший случай
+        found = APP.near_fit(X, yy, np.ones(500), fold, np.full(500, yy.mean()), list(range(1, 501)))
+        self.assertTrue(found is None or np.corrcoef(found[1], yy)[0, 1] < 0.3)
+
+
 class SmartModeTests(unittest.TestCase):
     """«Умный режим»: сам решает, что делать дальше; человек только лайкает и скачивает."""
 
@@ -2560,7 +2619,8 @@ class SmartModeTests(unittest.TestCase):
 
     def test_runs_the_whole_chain_alone_and_then_rests(self):
         self.panel.tag_list = [{"name": n, "url": f"https://a.example/tag/{n}"} for n in "abc"]
-        self.panel.smart_toggle({"count": 40})
+        self.panel.smart_settings({"count": 40, "speed": "fast"})
+        self.panel.smart_toggle({})
         self.spin()
         self.assertEqual(self.ran, ["phone-vec", "train"])            # train сам считает прогнозы для всей галереи
         self.assertEqual(len(self.harvests), 1)
@@ -2607,6 +2667,72 @@ class SmartModeTests(unittest.TestCase):
         self.panel.last_user = 0
         self.spin()
         self.assertTrue({"train", "scores"} & set(self.ran))
+
+    def tags(self, *names):
+        self.panel.tag_list = [{"name": n, "url": f"https://a.example/tag/{n}"} for n in names]
+
+    def test_search_button_works_any_time_with_its_own_settings(self):
+        self.tags("a", "b")
+        reply = self.panel.smart_config({"go": True, "speed": "max", "count": "700", "tags": 1, "hours": 5})
+        self.assertIn("Собираю", reply["msg"])
+        self.assertFalse(self.panel.smart_on)                         # умный режим включать не нужно
+        sent = self.harvests[0]
+        self.assertEqual((sent["speed"], sent["count"], len(sent["tag_idx"])), ("max", 700, 1))
+        self.panel.harvest_last = "Последний сбор: Скачано 0 из 700"
+        self.fake_start("scan")                                       # сбор закончился, панель запустила скан
+        self.spin()
+        self.assertTrue({"train", "scores"} & set(self.ran))
+        self.assertIn("Поиск закончен. Последний сбор: Скачано 0 из 700", self.panel.smart_info()["text"])
+        ran = len(self.ran)
+        self.spin()
+        self.assertEqual((len(self.ran), len(self.harvests)), (ran, 1))   # разовый: дальше тишина
+        self.panel.smart_config({"links": "https://b.example/x\nhttps://c.example/y", "go": True})
+        self.assertIn("https://c.example/y", self.harvests[1]["links"])
+        self.assertEqual(self.harvests[1]["speed"], "max")            # настройки запомнились
+        fresh = APP.Panel(self.app, self.args)
+        self.assertEqual(fresh.smart_settings()["hours"], 5)
+
+    def test_bad_settings_are_clamped_and_running_search_is_not_doubled(self):
+        self.panel.smart_config({"count": "abc", "tags": 999, "hours": -4, "speed": "warp"})
+        self.assertEqual(self.panel.smart_settings(),
+                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": ""})
+        with mock.patch.object(self.panel, "harvest_running", return_value=True):
+            self.assertIn("уже идёт", self.panel.smart_config({"go": True})["msg"])
+        self.assertEqual(self.harvests, [])
+
+    def test_tags_follow_taste_with_some_exploration_and_rest_after_use(self):
+        self.tags(*(f"tag{c}{c}" for c in "abcdefghij"))
+        rates = {"tagcc": (0.7, 40, 28), "tagee": (0.5, 40, 20), "tagaa": (0.05, 40, 2), "tagbb": (0.04, 40, 1)}
+        stats = {"rates": rates, "base": 0.25}
+        with mock.patch.object(self.panel, "tag_info", return_value=stats):
+            chosen, _why = self.panel.smart_tags(5)
+            self.assertEqual(chosen[:2], [2, 4])                      # сначала самые любимые
+            self.assertFalse({0, 1} & set(chosen))                    # где дизлайки, не качаем
+            self.assertEqual(len(chosen), 5)                          # остальное: новые на пробу
+            self.assertEqual(self.panel.smart_tags(1)[0], [2])
+            self.app.store.put("smart_tag_used", {"https://a.example/tag/tagcc": time.time()})
+            self.assertEqual(self.panel.smart_tags(1)[0], [4])        # недавно собранный отдыхает
+
+    def test_model_forecast_reveals_a_good_tag_before_any_rating(self):
+        self.tags("beach", "forest")
+        rows = self.app.store.db.execute("SELECT dhash,path FROM photos").fetchall()
+        with self.app.store.db:
+            self.app.store.db.executemany("INSERT OR IGNORE INTO photo_tags VALUES(?,?)",
+                                          [(h, "forest" if n < 10 else "beach") for n, (h, _p) in enumerate(rows)])
+        self.panel.scores = {p: (9.0 - n / 100 if n < 10 else 3.0, 0) for n, (_h, p) in enumerate(rows)}
+        self.assertEqual(self.panel.smart_tags(1)[0], [1])
+
+    def test_rest_as_dislikes_only_when_asked(self):
+        self.fake_start("scores")
+        page = self.panel.best_grid({})
+        ids, db = [x["id"] for x in page["items"]], self.app.store.db
+        self.assertIsNotNone(page["items"][0]["chance"])
+        before = db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        with mock.patch.object(APP.shutil, "which", return_value=None):
+            reply = self.panel.best_download({"chosen": ids[:1], "shown": ids, "rest_bad": True})
+        self.assertIn(f"Не понравилось: {len(ids) - 1}", reply["msg"])
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], before + len(ids))
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings WHERE origin='grid'").fetchone()[0], len(ids) - 1)
 
     def test_best_grid_downloads_chosen_as_likes_and_never_repeats_a_page(self):
         self.fake_start("scores")
