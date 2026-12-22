@@ -44,6 +44,8 @@ def main(argv=None) -> int:
         ready = set()
     db.close()
     out = Path(args.out).expanduser()
+    part = out.with_name(out.stem + "_not_ready.part")     # недописанный архив не должен попасть в Google Диск
+    part.unlink(missing_ok=True)
     done = set()
     if out.exists():
         try:
@@ -51,7 +53,7 @@ def main(argv=None) -> int:
                 done = {Path(n).stem for n in old.namelist()}
         except zipfile.BadZipFile:                # прошлый запуск оборвался на середине
             done = set()
-        if done <= ready:
+        if done <= ready:                         # сюда же попадает и оборванный архив
             out.unlink()
             done = set()
     todo = {}
@@ -62,8 +64,13 @@ def main(argv=None) -> int:
     if not todo and not done:
         print("Готово: все фото уже посчитаны, архив не нужен.")
         return 0
+    if not todo:
+        print(f"Готово: {out} ({out.stat().st_size // 1_000_000} МБ).")
+        return 0
     bad = 0
-    with zipfile.ZipFile(out, "a", compression=zipfile.ZIP_STORED) as z:
+    if out.exists():
+        out.replace(part)
+    with zipfile.ZipFile(part, "a", compression=zipfile.ZIP_STORED) as z:
         for number, (hsh, path) in enumerate(todo.items(), 1):
             try:
                 with Image.open(path) as img:
@@ -77,6 +84,7 @@ def main(argv=None) -> int:
                 bad += 1
             if number % 500 == 0:
                 print(f"  {number}/{len(todo)}", flush=True)
+    part.replace(out)
     print(f"Готово: {out} ({out.stat().st_size // 1_000_000} МБ). Не прочитано: {bad}.")
     return 0
 

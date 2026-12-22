@@ -19,8 +19,13 @@
 from __future__ import annotations
 
 import argparse
+import shutil
+import struct
 import sys
+import tempfile
 import time
+import zipfile
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -47,6 +52,33 @@ def photo_hash(path: Path) -> tuple[int, Image.Image]:
         for col in range(8):
             value = (value << 1) | (px[row * 9 + col] > px[row * 9 + col + 1])
     return value, full
+
+
+def unpack(archive: Path, folder: Path) -> int:
+    """Фото <отпечаток>.jpg из архива tools/make_thumbs.py. Обрезанный архив (не догрузился) тоже читается:
+    берутся все целые фото, контрольная сумма каждого проверяется."""
+    def keep(name, data):
+        stem = name[:-4]
+        if name.endswith(".jpg") and len(stem) == 16 and all(c in "0123456789abcdef" for c in stem):
+            (folder / name).write_bytes(data)
+            return 1
+        return 0
+    try:
+        with zipfile.ZipFile(archive) as z:
+            return sum(keep(n, z.read(n)) for n in z.namelist())
+    except zipfile.BadZipFile:
+        print("Архив обрезан, достаю из него целые фото…", flush=True)
+    data, at, count = archive.read_bytes(), 0, 0
+    while (at := data.find(b"PK\x03\x04", at)) >= 0 and at + 30 <= len(data):
+        method, _time, _date, crc, size, _full, name_len, extra = struct.unpack("<HHHIIIHH", data[at + 8:at + 30])
+        start = at + 30 + name_len + extra
+        body = data[start:start + size]
+        if method == 0 and size and len(body) == size and zlib.crc32(body) == crc:
+            count += keep(data[at + 30:at + 30 + name_len].decode("ascii", "replace"), body)
+            at = start + size
+        else:
+            at += 4
+    return count
 
 
 class DummyEncoder:
@@ -79,7 +111,7 @@ class ClipEncoder:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Векторы фото для NEIRO")
-    ap.add_argument("folder", help="папка с фото (обходится вместе с подпапками)")
+    ap.add_argument("folder", help="папка с фото (обходится вместе с подпапками) или neiro_thumbs.zip")
     ap.add_argument("-o", "--out", default="neiro_embeddings.npz")
     ap.add_argument("--model", default="ViT-B-32", help="имя модели open_clip или dummy")
     ap.add_argument("--pretrained", default="laion2b_s34b_b79k")
@@ -90,6 +122,19 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     root = Path(args.folder).expanduser()
+    if root.is_file():
+        local = Path(tempfile.mkdtemp(prefix="neiro_"))
+        try:
+            count = unpack(root, local)
+            print(f"Фото в архиве: {count}", flush=True)
+            args.hash_names = True
+            return run(args, local) if count else 1
+        finally:
+            shutil.rmtree(local, ignore_errors=True)
+    return run(args, root)
+
+
+def run(args, root: Path) -> int:
     if not root.is_dir():
         print(f"Папка не найдена: {root}")
         return 2

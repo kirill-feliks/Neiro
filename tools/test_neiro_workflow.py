@@ -3004,6 +3004,17 @@ class ColabArchiveTests(unittest.TestCase):
                 vector(hashes[0])
             self.assertEqual(self.pack(tmp / "c.db", out),
                              [hashes[3], hashes[1], hashes[2]])
+            self.assertEqual([p.name for p in tmp.glob("*.part")], [])
+            cut, npz = tmp / "cut.zip", tmp / "v.npz"         # на Диск попал недогруженный архив
+            whole = out.read_bytes()
+            with zipfile.ZipFile(out) as z:
+                cut.write_bytes(whole[:z.infolist()[2].header_offset + 200])
+            code = subprocess.run([sys.executable, str(APP_FILE.parent / "tools" / "embed_photos.py"), str(cut),
+                                   "-o", str(npz), "--model", "dummy"], capture_output=True, text=True)
+            self.assertEqual(code.returncode, 0, code.stderr)
+            import numpy as np
+            with np.load(npz) as made:
+                self.assertEqual(sorted(made["hashes"]), sorted([hashes[3], hashes[1]]))
             out.write_bytes(out.read_bytes()[:50])            # Android убил процесс посреди записи
             self.assertEqual(len(self.pack(tmp / "c.db", out)), 3)
             with store.db:
