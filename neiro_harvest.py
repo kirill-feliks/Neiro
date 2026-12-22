@@ -158,6 +158,156 @@ class PageParser(HTMLParser):
         return self._base
 
 
+class TileParser(HTMLParser):
+    """Страница так, как её видит человек: превью по порядку, куда они ведут, и ссылка «дальше»."""
+    NEXT_RE = re.compile(r"^(next|следующ\S*|вперед|вперёд|дальше|older|more)\b|^[»›>→]+$", re.I)
+
+    def __init__(self, page_url: str):
+        super().__init__(convert_charrefs=True)
+        self.page = self.base = page_url
+        self.tiles: list[dict] = []               # {"href": страница|None, "src": превью, "text": подпись}
+        self.next: str | None = None
+        self.links: list[tuple[str, str]] = []
+        self._a: dict | None = None
+
+    @staticmethod
+    def _source(a: dict) -> str | None:
+        for name in ("data-src", "data-original", "data-lazy-src", "data-lazy", "data-thumb", "src"):
+            value = a.get(name, "").strip()
+            if value and not value.startswith("data:"):
+                return value
+        srcset = a.get("srcset") or a.get("data-srcset") or ""
+        return srcset.split(",")[0].split()[0] if srcset.strip() else None
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: (v or "") for k, v in attrs}
+        if tag == "base" and a.get("href"):
+            self.base = urllib.parse.urljoin(self.page, a["href"])
+        elif tag == "link" and a.get("rel", "").lower() == "next":
+            self.next = self.next or clean_url(self.base, a.get("href", ""))
+        elif tag == "a":
+            self._a = {"href": clean_url(self.base, a.get("href", "")), "text": [], "tile": None,
+                       "next": "next" in f"{a.get('rel', '')} {a.get('class', '')}".lower().replace("-", " ").split()}
+        style = re.search(r"background(?:-image)?\s*:[^;]*url\(['\"]?([^'\")]+)", a.get("style", ""))
+        raw = self._source(a) if tag == "img" else style.group(1) if style and self._a else None
+        src = clean_url(self.base, raw) if raw else None
+        if not src:
+            return
+        hint = " ".join(a.get(k, "") for k in ("class", "id", "alt", "title")) + " " + src.rsplit("/", 1)[-1]
+        if JUNK_RE.search(hint) or (a.get("width", "").isdigit() and int(a["width"]) < 60):
+            return
+        if self._a and self._a["tile"]:
+            return                                # вторая картинка той же ссылки (кадр при наведении)
+        tile = {"href": self._a["href"] if self._a else None, "src": src, "text": a.get("alt") or a.get("title") or ""}
+        if self._a:
+            if not tile["href"]:
+                return
+            self._a["tile"] = tile
+        self.tiles.append(tile)
+
+    def handle_data(self, data):
+        if self._a is not None:
+            self._a["text"].append(data)
+
+    def handle_endtag(self, tag):
+        if tag != "a" or self._a is None:
+            return
+        a, self._a = self._a, None
+        text = " ".join("".join(a["text"]).split())
+        if a["href"] and text:
+            self.links.append((a["href"], text[:80]))
+        if a["href"] and not a["tile"] and not self.next and (a["next"] or self.NEXT_RE.search(text)):
+            self.next = a["href"]
+
+
+def is_image_link(url: str | None) -> bool:
+    return os.path.splitext(urllib.parse.urlsplit(url or "").path)[1].lower() in IMAGE_EXT
+
+
+def _site_of(url: str) -> str:
+    return ".".join(urllib.parse.urlsplit(url).netloc.lower().split(":")[0].split(".")[-2:])
+
+
+def page_view(html: str, page_url: str) -> dict:
+    """Превью страницы в порядке сайта. kind: photo — сам кадр, page — ссылка на галерею или страницу фото."""
+    parser = TileParser(page_url)
+    try:
+        parser.feed(html)
+    except Exception:
+        pass
+    here, seen, tiles = urllib.parse.urlsplit(page_url), set(), []
+    for tile in parser.tiles:
+        href = tile["href"]
+        photo = href is None or is_image_link(href)
+        key = href or tile["src"]
+        if key in seen:
+            continue
+        if not photo:
+            to = urllib.parse.urlsplit(href)
+            if _site_of(href) != _site_of(page_url) or not to.path.strip("/") \
+                    or (to.path.rstrip("/"), to.query) == (here.path.rstrip("/"), here.query):
+                continue                          # реклама, логотип, ссылка на саму себя
+        seen.add(key)
+        tiles.append({"kind": "photo" if photo else "page", "url": key, "src": tile["src"], "text": tile["text"][:80]})
+    if any(t["kind"] == "page" or is_image_link(t["url"]) and t["url"] != t["src"] for t in tiles):
+        tiles = [t for t in tiles if t["url"] != t["src"]]      # одиночные картинки оформления рядом с настоящими превью
+    if not parser.next:                           # «дальше» не подписано: ищем номер следующей страницы
+        numbers = re.search(r"(?:[?&](?:page|p|paged)=|/page/)(\d+)", page_url)
+        want = int(numbers.group(1)) + 1 if numbers else 2
+        for href, text in parser.links:
+            if text == str(want) and _site_of(href) == _site_of(page_url):
+                parser.next = href
+                break
+    tags = []
+    for href, text in parser.links:
+        if (looks_like_tag_index(href) and is_single_tag(href) and href not in seen and href != parser.next
+                and not text.isdigit() and not TileParser.NEXT_RE.search(text)):
+            seen.add(href)
+            tags.append({"url": href, "name": text})
+    follow = parser.next if parser.next and _site_of(parser.next) == _site_of(page_url) and parser.next != page_url else None
+    return {"url": page_url, "tiles": tiles, "next": follow, "tags": tags[:500]}
+
+
+def full_photos(fetcher, url: str, limit: int = 40, max_pages: int = 5):
+    """Настоящие крупные кадры за превью: [(варианты адреса, страница, теги)].
+
+    Галерея (несколько кадров внутри её пути) отдаёт свои кадры, страница одного фото — один кадр.
+    «Похожие» галереи не открываются."""
+    path = urllib.parse.urlsplit(url).path.rstrip("/")
+    out, queue, opened, taken = [], [url], set(), set()
+    while queue and len(opened) < max_pages and len(out) < limit:
+        page = queue.pop(0)
+        opened.add(page)
+        if not fetcher.allowed(page):
+            raise ValueError("robots.txt сайта запрещает открывать эту страницу")
+        html = fetcher.page(page)
+        if not html:
+            continue
+        parser = PageParser()
+        try:
+            parser.feed(html)
+        except Exception:
+            pass
+        tags, view = extract_page_tags(parser, page), page_view(html, page)
+        shots = [t["url"] for t in view["tiles"] if t["kind"] == "photo"]
+        inner = [t["url"] for t in view["tiles"] if t["kind"] == "page"
+                 and urllib.parse.urlsplit(t["url"]).path.startswith(path + "/")]
+        if len(shots) < 2 and len(inner) < 2 and not out:
+            return [(viewer_images(page)(html), page, tags)]
+        for shot in shots:
+            if shot not in taken:
+                taken.add(shot)
+                out.append(([shot], page, tags))
+        for viewer in inner:
+            if viewer not in taken and len(out) < limit and fetcher.allowed(viewer):
+                taken.add(viewer)
+                out.append((viewer_images(viewer)(fetcher.page(viewer) or ""), viewer, tags))
+        follow = view["next"]
+        if follow and follow not in opened and urllib.parse.urlsplit(follow).path.startswith(path):
+            queue.append(follow)
+    return out[:limit]
+
+
 # ───────────────────────────── сетевое ─────────────────────────────
 class Fetcher:
     def __init__(self, delay: float, allow_local: bool, timeout: float = 20.0, workers: int = 1):

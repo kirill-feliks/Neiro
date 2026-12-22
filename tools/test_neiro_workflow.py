@@ -25,6 +25,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -2812,6 +2813,293 @@ class SmartModeTests(unittest.TestCase):
         self.assertIn("нет места", page["msg"])
         self.assertIn(ids[0], [x["id"] for x in page["items"]])
         self.assertEqual(self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], before)
+
+
+class FakeBig:
+    """Вместо ViT-L-14: 768 чисел, в которых есть тот же признак, что и у FakeVision."""
+
+    def __init__(self, *_a):
+        self.seen = []
+
+    def encode(self, path):
+        import numpy as np
+        self.seen.append(path)
+        vec = np.random.default_rng(zlib.crc32(str(path).encode())).normal(size=768)
+        return (vec / np.linalg.norm(vec)).astype(np.float16).tobytes()
+
+
+class BigModelTests(unittest.TestCase):
+    """Сильная нейросеть: сжатие при скачивании, докачка, проверка файла, порядок фото."""
+
+    def setUp(self):
+        PhoneVectorTests.reset()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.big = APP._big_module()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        PhoneVectorTests.reset()
+
+    def fixture(self):
+        """Маленький «исходный файл» с двумя матрицами (одна повёрнутая) и рецепт к нему."""
+        import hashlib, json, struct
+        import numpy as np
+        rng = np.random.default_rng(3)
+        one, two = rng.normal(size=(6, 4)).astype("<f4"), rng.normal(size=(5, 3)).astype("<f4")
+        source = b"head" + one.tobytes() + b"mid" + two.tobytes() + b"same-bytes" + b"tail"
+        scales = [np.abs(m).max(0).astype("<f4") / 127 for m in (one, two.T)]
+        packed = [np.clip(np.rint(m / k), -128, 127).astype(np.int8).tobytes() for m, k in zip((one, two.T), scales)]
+        out = b"AA" + scales[0].tobytes() + packed[0] + b"BB" + scales[1].tobytes() + packed[1] + b"same-bytes" + b"Z"
+        at = lambda blob: out.index(blob)
+        parts = [[4, one.nbytes, at(packed[0]), at(scales[0].tobytes()), 4, 6, 0],
+                 [4 + one.nbytes + 3, two.nbytes, at(packed[1]), at(scales[1].tobytes()), 5, 3, 1],
+                 [source.index(b"same-bytes"), 10, at(b"same-bytes")]]
+        filler, pos = b"", 0
+        for part in sorted(parts, key=lambda p: p[2]):
+            filler += out[pos:part[2]]
+            pos = part[2] + self.big.part_bytes(part)
+        head = json.dumps({"source_size": len(source), "size": len(out), "parts": parts,
+                           "sha256": hashlib.sha256(out).hexdigest()}).encode()
+        recipe = self.dir / "recipe.bin"
+        recipe.write_bytes(struct.pack("<I", len(head)) + head + zlib.compress(filler + out[pos:]))
+        (self.dir / "source.onnx").write_bytes(source)
+        return out, recipe
+
+    def install(self, recipe, **kw):
+        return self.big.install(self.dir / "m" / "v.onnx", source=str(self.dir / "source.onnx"), recipe=recipe,
+                                say=lambda _s: None, pause=0, **kw)
+
+    def test_streamed_file_is_exact(self):
+        out, recipe = self.fixture()
+        self.assertEqual(self.install(recipe).read_bytes(), out)
+
+    def test_broken_connection_resumes(self):
+        out, recipe = self.fixture()
+        real, calls = self.big.read_exact, []
+
+        def flaky(stream, count):
+            calls.append(count)
+            if len(calls) == 3:
+                raise OSError("обрыв")
+            return real(stream, count)
+        with mock.patch.object(self.big, "read_exact", flaky):
+            self.assertEqual(self.install(recipe).read_bytes(), out)
+
+    def test_wrong_file_is_rejected(self):
+        _out, recipe = self.fixture()
+        source = self.dir / "source.onnx"
+        data = bytearray(source.read_bytes())
+        data[data.index(b"same-bytes")] ^= 1
+        source.write_bytes(bytes(data))
+        with self.assertRaises(OSError):
+            self.install(recipe)
+        self.assertEqual([p.name for p in (self.dir / "m").iterdir()], [])
+
+    def test_shipped_recipe_is_consistent(self):
+        head, filler = self.big.load_recipe()
+        covered = sum(self.big.part_bytes(p) for p in head["parts"])
+        self.assertEqual(covered + len(filler), head["size"])
+        self.assertEqual([p[0] for p in head["parts"]], sorted(p[0] for p in head["parts"]))
+
+    def app_with_model(self):
+        root = self.dir / "JuicyVault"
+        make_gallery(root)
+        app = make_app(self.dir, root)
+        self.addCleanup(app.store.db.close)
+        scan_quietly(app)
+        train_on_gallery(app, 14)
+        with silence():
+            APP.run_job(app, SimpleNamespace(act="scores", folder=None, label=None, scope=None, count=None,
+                                             only_new=False, threshold=0))
+        return app
+
+    def test_all_rated_and_best_new_are_seen_once(self):
+        app = self.app_with_model()
+        rated, top, later = APP.big_vector_targets(app.store)
+        self.assertTrue(rated and top)
+        self.assertFalse(set(rated) & set(top))
+        with mock.patch.object(APP, "BIG_RATED", 3):
+            few, _top, rest = APP.big_vector_targets(app.store)
+        self.assertEqual(set(few) | set(rest), set(rated) | set(later))
+        self.assertTrue(rest)
+        engine = FakeBig()
+        with silence():
+            made, left_rated, left_top = APP.big_vector_index(app, engine)
+        self.assertEqual((made, left_rated, left_top), (len(rated) + len(top), 0, 0))
+        with silence():
+            self.assertEqual(APP.big_vector_index(app, engine)[0], 0)
+        self.assertEqual(len(engine.seen), made)
+
+    def test_other_network_vectors_are_not_deleted(self):
+        app = self.app_with_model()
+        with app.store.db:
+            app.store.db.execute("INSERT INTO photo_vectors VALUES('00ff',?,'ViT-B-32/x')", (b"12",))
+        with self.assertRaises(RuntimeError):
+            APP.big_vector_index(app, FakeBig())
+        self.assertEqual(app.store.db.execute("SELECT COUNT(*) FROM photo_vectors").fetchone()[0], 1)
+
+
+class RankingDropTests(unittest.TestCase):
+    """Число ранжирования: точный счёт и объяснение, почему оно упало."""
+
+    def test_pair_rate_matches_definition(self):
+        rng = random.Random(4)
+        scores = [round(rng.random() * 9) for _ in range(300)]
+        y = [9.0 if rng.random() < s / 12 else 1.0 for s in scores]
+        good = [s for s, t in zip(scores, y) if t > 5]
+        bad = [s for s, t in zip(scores, y) if t < 5]
+        slow = sum((g > b) + 0.5 * (g == b) for g in good for b in bad) / len(good) / len(bad)
+        self.assertAlmostEqual(APP.pair_rate(scores, y), slow, places=9)
+        self.assertIsNone(APP.pair_rate([1, 2], [9.0, 9.0]))
+
+    def check(self, old_quality):
+        rng = random.Random(5)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = APP.Store(Path(tmp) / "c.db")
+            samples, y, final = [], [], []
+            with store.db:
+                for i in range(600):
+                    fresh, like = i >= 400, i % 2 == 0
+                    good = old_quality if not fresh else 0.5
+                    final.append((8 if like else 2) if rng.random() < 2 * good - 1 else rng.random() * 10)
+                    y.append(9.0 if like else 1.0)
+                    samples.append(([], y[-1], 1.0, i + 1))
+                    store.db.execute("INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                     (f"k{i}", f"{i + 1:016x}", "", y[-1], b"", 1, 200 if fresh else 50, None,
+                                      "manual", APP.FEATURE_VERSION))
+            store.put("train_history", [{"ts": 100, "n": 400, "acc": .8, "pairs": .87, "quick": False}])
+            pairs = APP.pair_rate(final, y)
+            got = APP.train_check(store, samples, final, y, pairs)
+            store.db.close()
+        return " ".join(APP.check_lines({"pairs": pairs, "check": got}))
+
+    def test_harder_new_ratings_are_named(self):
+        text = self.check(0.93)
+        self.assertIn("лучшее было 87%", text)
+        self.assertIn("модель не стала хуже", text)
+        self.assertIn("ещё не видела 600 из 600", text)
+
+    def test_real_loss_is_not_hidden(self):
+        self.assertIn("тоже стало хуже", self.check(0.7))
+
+
+class SiteBrowserTests(unittest.TestCase):
+    """Сайт внутри панели: порядок как на сайте, ❤ качает полный размер."""
+
+    def setUp(self):
+        import http.server, io, threading
+        PhoneVectorTests.reset()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        scan_quietly(self.app)
+
+        def jpeg(seed, side):
+            rng = random.Random(seed)
+            small = Image.new("RGB", (9, 9))
+            small.putdata([tuple(rng.randrange(256) for _ in range(3)) for _ in range(81)])
+            buf = io.BytesIO()
+            noise = Image.effect_noise((side, side), 40).convert("RGB")
+            Image.blend(small.resize((side, side)), noise, 0.25).save(buf, "JPEG", quality=85)
+            return buf.getvalue()
+        page = "<html><head></head><body>%s</body></html>"
+        thumb = '<a href="/gallery/%s/"><img src="/t/%s.jpg" alt="set %s"></a>'
+        files = {
+            "/tags/beach/": page % ('<a href="/"><img src="/logo.png"></a>' + "".join(thumb % (n, n, n) for n in "cab")
+                                    + '<a href="/one/7/"><img src="/t/7.jpg"></a>'
+                                    + '<a href="http://ads.example/x"><img src="/t/ad1.jpg"></a>'
+                                    + '<a href="/tags/beach/2/">2</a><a href="/tags/sun/">sun</a>'),
+            "/gallery/c/": page % ("".join(f'<a href="/f/{n}.jpg"><img src="/t/{n}.jpg"></a>' for n in (1, 2, 3))
+                                   + thumb % ("a", "a", "a")),
+            "/one/7/": page % '<img src="/f/7.jpg">', "/private/x/": page % "no",
+            "/robots.txt": "User-agent: *\nDisallow: /private/"}
+        self.hits = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(handler):
+                self.hits.append(handler.path)
+                body, kind = files.get(handler.path), "text/html"
+                if body is None and handler.path.endswith(".jpg"):
+                    body = jpeg(handler.path[3:], 700 if handler.path.startswith("/f/") else 120)
+                    kind = "image/jpeg"
+                if body is None:
+                    return handler.send_error(404)
+                handler.send_response(200)
+                handler.send_header("Content-Type", kind)
+                handler.end_headers()
+                handler.wfile.write(body if isinstance(body, bytes) else body.encode())
+
+            def log_message(self, *a):
+                pass
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.home = f"http://127.0.0.1:{self.server.server_port}"
+        args = SimpleNamespace(db=str(self.app.db_path), threshold=7.0, workers=2, liked_from=None, port=0)
+        self.panel = APP.Panel(self.app, args)
+        self.panel.autotrain = lambda: None
+        with mock.patch.dict(os.environ, {"NEIRO_TEST_LOCAL": "1"}):
+            self.site = APP.SiteBrowser(self.panel, threading.Lock())
+        self.site.fetcher.delay = 0
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.app.store.db.close()
+        self.tmp.cleanup()
+        PhoneVectorTests.reset()
+
+    def wait(self, number):
+        for _ in range(200):
+            state = self.site.states({"ids": [number]})["states"][number]
+            if state[0] != "wait":
+                return state
+            time.sleep(0.05)
+        self.fail("скачивание зависло")
+
+    def test_page_keeps_site_order_without_ads(self):
+        got = self.site.show({"url": self.home + "/tags/beach/"})
+        self.assertEqual([i["text"] for i in got["items"]], ["set c", "set a", "set b", ""])
+        self.assertEqual({i["kind"] for i in got["items"]}, {"page"})
+        self.assertEqual(got["next"], self.home + "/tags/beach/2/")
+        self.assertEqual([t["name"] for t in got["tags"]], ["sun"])
+
+    def test_open_gallery_like_one_and_undo(self):
+        first = self.site.show({"url": self.home + "/tags/beach/"})["items"][0]
+        inside = self.site.show({"id": first["id"]})["items"]
+        self.assertEqual([i["kind"] for i in inside], ["photo"] * 3 + ["page"])
+        one = inside[1]["id"]
+        self.site.like({"id": one})
+        self.assertEqual(self.wait(one)[0], "ok")
+        self.assertIn("/f/2.jpg", self.hits)
+        self.assertNotIn("/f/1.jpg", self.hits)
+        rows = self.app.store.db.execute("SELECT path,score,origin FROM ratings").fetchall()
+        self.assertEqual([r[1:] for r in rows], [(9.0, "manual")])
+        self.assertTrue(Path(rows[0][0]).is_file())
+        self.assertEqual(len(list(self.app.best_dir.rglob("*.jpg"))), 1)
+        scan_quietly(self.app)                    # обычный скан не должен завести файл второй раз
+        self.assertEqual(self.app.store.db.execute(
+            "SELECT COUNT(*) FROM photos WHERE path=?", (rows[0][0],)).fetchone()[0], 1)
+        self.site.like({"id": one})
+        self.assertEqual(self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
+        self.assertEqual(len(list(self.app.best_dir.rglob("*.jpg"))), 0)
+
+    def test_like_on_cover_takes_only_that_gallery(self):
+        items = self.site.show({"url": self.home + "/tags/beach/"})["items"]
+        self.site.like({"id": items[0]["id"]})
+        self.site.like({"id": items[3]["id"]})
+        self.assertEqual(self.wait(items[0]["id"])[0], "ok")
+        self.assertEqual(self.wait(items[3]["id"])[0], "ok")
+        self.assertEqual(sorted(h for h in self.hits if h.startswith("/f/")), ["/f/%d.jpg" % n for n in (1, 2, 3, 7)])
+        self.assertEqual(sorted(self.app.store.db.execute("SELECT score,origin FROM ratings").fetchall()),
+                         [(8.0, "import")] * 3 + [(9.0, "manual")])
+
+    def test_robots_and_bad_links_are_explained(self):
+        self.assertIn("robots", self.site.show({"url": self.home + "/private/x/"})["msg"])
+        self.assertNotIn("/private/x/", self.hits)
+        self.assertIn("не открылась", self.site.show({"url": self.home + "/nope/"})["msg"])
+        self.assertIn("Вставьте", self.site.show({"url": ""})["msg"])
 
 
 class GradientTreesTests(unittest.TestCase):

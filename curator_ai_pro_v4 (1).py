@@ -100,6 +100,9 @@ SMART_FREE_GB = 5              # меньше свободного места: �
 SMART_FULL_NEW = 60            # новых оценок для полного обучения
 SMART_FULL_HOURS = 2           # и не чаще этого
 SMART_QUIET = 180              # сек без действий: можно менять рейтинг, пока открыты «Лучшие»
+BIG_TOP = 1000                 # сильная нейросеть смотрит оценённые фото и столько лучших новых
+BIG_RATED = 4000               # оценённых фото с её вектором хватает для обучения
+SITE_GALLERY = 40              # ❤ на обложке галереи: сколько кадров скачать
 BACKUP_KEEP = 5                # сколько резервных копий базы хранить
 
 Image.MAX_IMAGE_PIXELS = 120_000_000         # ограничиваем риск переполнения памяти на телефоне
@@ -1093,7 +1096,7 @@ def emb_vectors(store):
     if count == _EMB_COUNT[0] and (EMB_VECS or not count):
         return EMB_VECS
     EMB_VECS.clear()
-    for hsh, blob in store.db.execute("SELECT dhash, vec FROM photo_vectors"):
+    for hsh, blob in store.db.execute("SELECT dhash, vec FROM photo_vectors WHERE length(vec)>0"):
         try:
             EMB_VECS[int(hsh, 16)] = np.frombuffer(blob, dtype=np.float16)   # float16: 100 тыс. фото ≈ 150 МБ памяти
         except (ValueError, TypeError):
@@ -1189,6 +1192,79 @@ def phone_vector_index(app, seconds=PHONE_VEC_SECONDS):
     return made, left[0], left[1]
 
 
+def _big_module():
+    """neiro_bigmodel.py рядом с панелью (по пути файла, как и парсер)."""
+    import importlib.util
+    if "neiro_bigmodel" not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            "neiro_bigmodel", Path(__file__).resolve().parent / "neiro_bigmodel.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules["neiro_bigmodel"] = module
+    return sys.modules["neiro_bigmodel"]
+
+
+def big_vector_targets(store):
+    """Что смотреть сильной нейросети: (оценённые для обучения, лучшие новые, остальные оценённые).
+
+    Всю галерею незачем: она медленная."""
+    db, model_id = store.db, _big_module().MODEL_ID
+    done = {r[0] for r in db.execute("SELECT dhash FROM photo_vectors WHERE model=?", (model_id,))}
+    rated = {}
+    for hsh, path in db.execute(
+            "SELECT r.dhash,r.path FROM ratings r WHERE r.dhash!='' AND r.path!='' UNION ALL "
+            "SELECT p.dhash,p.path FROM photos p WHERE p.dhash IN (SELECT dhash FROM ratings)"):
+        rated.setdefault(hsh, []).append(path)
+    enough = max(BIG_RATED, len(rated) * 2 // 5) - len(done & set(rated))
+    # порядок случайный, но постоянный: доля лайков в выборке такая же, как у вас
+    order = sorted((h for h in rated if h not in done), key=lambda h: zlib.crc32(h.encode()))[:max(0, enough)]
+    scores, hashes = load_scores(store), {}
+    for path, hsh in db.execute("SELECT path,dhash FROM photos WHERE feats IS NOT NULL AND dhash!=''"):
+        if path in scores and hsh not in rated:
+            hashes.setdefault(hsh, []).append(path)
+    top = sorted(hashes, key=lambda h: -max(scores[p][0] for p in hashes[h]))[:BIG_TOP]
+    picked = set(order)
+    later = [h for h in rated if h not in done and h not in picked]
+    return {h: rated[h] for h in order}, {h: hashes[h] for h in top if h not in done}, {h: rated[h] for h in later}
+
+
+def big_vector_index(app, engine=None, seconds=PHONE_VEC_SECONDS):
+    """Одна порция сильной нейросети. Пишет туда же, куда векторы из Colab: модель та же самая."""
+    module, store = _big_module(), app.store
+    other = store.db.execute("SELECT COUNT(*) FROM photo_vectors WHERE model!=?", (module.MODEL_ID,)).fetchone()[0]
+    if other:                                     # на них держится нынешний прогноз: сами не удаляем
+        raise RuntimeError(f"В базе {other} векторов другой нейросети из Colab. Сначала импортируйте файл "
+                           "neiro_embeddings_L14.npz, он заменит их.")
+    rated, top, later = big_vector_targets(store)
+    groups = [(rated, 0), (top, 1)]
+    if (store.get("model") or {}).get("emb"):     # уже обучена на этих векторах: сначала свежие кандидаты
+        groups.reverse()
+    groups.append((later, 1))                     # оценённые без вектора тянут прогноз вниз: досматриваем все
+    engine = engine or module.BigVision()
+    started, made, left = time.time(), 0, [0, 0]
+    total, n = len(rated) + len(top) + len(later), 0
+    for group, kind in groups:
+        for hsh, paths in group.items():
+            n += 1
+            path = next((p for p in paths if Path(p).is_file()), None)
+            if path is None:
+                continue
+            if time.time() - started > seconds:
+                left[kind] += 1
+                continue
+            try:
+                vec = engine.encode(path)
+            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+                print(yellow(f"Вектор пропущен, {Path(path).name}: {str(exc)[:100]}"))
+                vec = b""
+            with store.db:
+                store.db.execute("INSERT OR REPLACE INTO photo_vectors VALUES(?,?,?)", (hsh, vec, module.MODEL_ID))
+            made += bool(vec)
+            if n % 5 == 0:
+                progress(n, total, started, "Сильная нейросеть смотрит фото")
+    return made, left[0], left[1]
+
+
 def import_embeddings(store, path):
     """Прочитать файл векторов (npz, его делает tools/embed_photos.py). Только добавляет, ничего не удаляет."""
     import numpy as np
@@ -1197,7 +1273,7 @@ def import_embeddings(store, path):
         model = str(data["model"]) if "model" in data else ""
     if vecs.ndim != 2 or len(hashes) != len(vecs) or not len(hashes):
         raise ValueError("Файл векторов повреждён или пустой.")
-    known = store.db.execute("SELECT vec, model FROM photo_vectors LIMIT 1").fetchone()
+    known = store.db.execute("SELECT vec, model FROM photo_vectors WHERE length(vec)>0 LIMIT 1").fetchone()
     replaced = bool(known) and (len(known[0]) != vecs.shape[1] * 2 or (model and known[1] and known[1] != model))
     rows = [(h.lower(), v.tobytes(), model) for h, v in zip(hashes, vecs)
             if len(h) == 16 and all(c in "0123456789abcdefABCDEF" for c in h)]
@@ -1379,6 +1455,65 @@ def blend_grid(members, quick):
     return walk([], 10, members)
 
 
+def pair_rate(scores, y):
+    """Доля пар «лайк выше дизлайка» по всем оценкам (раньше бралось по 400, и число прыгало на ±3 пункта)."""
+    ranked = sorted(zip(scores, y), key=lambda row: row[0])
+    good = bad = wins = at = 0
+    while at < len(ranked):
+        end = at
+        while end < len(ranked) and ranked[end][0] == ranked[at][0]:
+            end += 1
+        likes = sum(t >= LIKE_LINE for _p, t in ranked[at:end])
+        wins += likes * (bad + (end - at - likes) / 2)
+        good, bad, at = good + likes, bad + end - at - likes, end
+    return wins / (good * bad) if good and bad else None
+
+
+def train_check(store, samples, final, y, pairs):
+    """Почему число изменилось: сравнение с лучшим прошлым обучением на тех же фото, что были тогда."""
+    when = {int(h, 16): ts for h, ts in store.db.execute(
+        "SELECT dhash,MAX(ts) FROM ratings WHERE dhash!='' GROUP BY dhash")}
+
+    def rate(keep):
+        rows = [i for i, smp in enumerate(samples) if keep(smp[3])]
+        likes = sum(y[i] >= LIKE_LINE for i in rows)
+        if min(likes, len(rows) - likes) < 30:
+            return None                           # мало данных: число было бы случайным
+        return round(pair_rate([final[i] for i in rows], [y[i] for i in rows]), 3)
+
+    seen = lambda h: h in EMB_VECS or h in PHONE_VECS
+    out = {"seen": rate(seen), "unseen": rate(lambda h: not seen(h)),
+           "no_vec": sum(not seen(smp[3]) for smp in samples), "n": len(samples)}
+    past = [p for p in (store.get("train_history", []) or []) if not p.get("quick")]
+    best = max(past, key=lambda p: p["pairs"], default=None)
+    if best and best["pairs"] > pairs:
+        out.update(best=best["pairs"], best_ts=best["ts"], best_n=best["n"],
+                   old=rate(lambda h: when.get(h, 0) <= best["ts"]),
+                   new=rate(lambda h: when.get(h, 0) > best["ts"]))
+    return out
+
+
+def check_lines(metrics):
+    """То же самое словами (для блока «Что с моделью»)."""
+    c, lines = metrics.get("check") or {}, []
+    if c.get("best", 0) - metrics["pairs"] >= 0.02:
+        lines.append(f"Ранжирование {metrics['pairs']:.0%}, лучшее было {c['best']:.0%} "
+                     f"({time.strftime('%d.%m', time.localtime(c['best_ts']))}, оценок тогда {c['best_n']}).")
+        if c.get("old") is not None:
+            text = f"На тех же старых фото сейчас {c['old']:.0%}"
+            if c["best"] - c["old"] < 0.03:
+                text += ": модель не стала хуже, число снизили новые, более трудные оценки"
+            else:
+                text += ": на них тоже стало хуже"
+            lines.append(text + (f" (на новых {c['new']:.0%})." if c.get("new") is not None else "."))
+    if c.get("no_vec", 0) >= max(50, c.get("n", 0) // 20):
+        tail = (f" На фото с вектором {c['seen']:.0%}, без него {c['unseen']:.0%}."
+                if c.get("seen") is not None and c.get("unseen") is not None else "")
+        lines.append(f"Нейросеть ещё не видела {c['no_vec']} из {c['n']} оценённых фото.{tail} "
+                     "Включите «🧠 Умный режим»: он досмотрит их сам.")
+    return lines
+
+
 def train(store, quick=False, verbose=True, samples=None, save=True):
     """Кросс-валидация → выбор регуляризации и долей ансамбля → финал."""
     if samples is None:
@@ -1531,10 +1666,10 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
     base = sum(abs(avg - t) for t in y) / len(y) or 1e-9
     accuracy = sum((p >= LIKE_LINE) == (t >= LIKE_LINE)
                    for p, t in zip(final, y)) / len(y)
-    good = [p for p, t in zip(final, y) if t >= LIKE_LINE][:400]
-    bad = [p for p, t in zip(final, y) if t < LIKE_LINE][:400]
-    pairs = (sum((g > b) + 0.5 * (g == b) for g in good for b in bad)
-             / (len(good) * len(bad))) if good and bad else 0.5
+    pairs = pair_rate(final, y)
+    if pairs is None:
+        pairs = 0.5
+    check = train_check(store, samples, final, y, pairs) if store is not None and not quick else None
  
     stage(4, "финальное обучение")
     rel = relevance(z, y, wt)
@@ -1560,6 +1695,8 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
                "trees": round(best_blend[3], 2) if len(best_blend) == 4 else 0.0,
                "emb": emb_state["share"] if emb_state else 0.0,
                "emb2": phone_state["share"] if phone_state else 0.0}
+    if check:
+        metrics["check"] = check
     data = {"ver": FEATURE_VERSION, "mean": mean, "std": std, "ridge": ridge,
             "bias": bias, "rel": rel, "top": top, "nets": nets,
             "blend": best_blend, "metrics": metrics, "count": len(y),
@@ -2190,7 +2327,8 @@ def model_health(app, window=150):
         a = sum(p["pairs"] for p in full[-3:]) / 3
         b = sum(p["pairs"] for p in full[-6:-3]) / 3
         lines.append(f"Ранжирование по полным обучениям: последние 3 в среднем {a:.0%}, три до них {b:.0%}.")
-    elif full:
+    lines += check_lines(((store.get("model") or {}).get("metrics")) or {"pairs": 1.0})
+    if full and len(full) < 6:
         lines.append(f"Полных обучений: {len(full)}. Для вывода о тренде нужно хотя бы 6.")
     # чего не хватает и что делать
     if manual_likes < 300:
@@ -2826,6 +2964,9 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
                if model and model.d.get("emb2") else 0)
     if phone_n:
         phone_vectors(app.store)
+    if model and model.d.get("emb"):
+        emb_vectors(app.store)
+        phone_n = [phone_n, len(EMB_VECS)]
     same = (bool(model) and cache.get("stamp") == model.d.get("stamp")
             and cache.get("phone_n", 0) == phone_n
             and cache.get("sv") == SCORE_VERSION
@@ -3931,6 +4072,21 @@ def _run_job_locked(app, args, act, store, count, before, message):
             added = import_embeddings(store, found)
             message = (f"Векторы фото загружены из {found.name}: {added}. Теперь нажмите «Обучить» — "
                        "модель начнёт использовать их.")
+    elif act == "big-install":
+        module = _big_module()
+        if shutil.disk_usage(Path.home()).free < 1e9:
+            raise OSError("Нужен 1 ГБ свободного места.")
+        set_status("Скачиваю сильную нейросеть…")
+        module.install(say=set_status)
+        set_status("Измеряю скорость на этом телефоне…")
+        speed = module.measure(module.BigVision())
+        store.put("big_speed", round(speed, 2))
+        message = f"Сильная нейросеть установлена: {speed:.1f} с на фото. В «Умном режиме» работает сама."
+    elif act == "big-vec":
+        set_status("Сильная нейросеть смотрит лучшие фото…")
+        made, left_rated, left_top = big_vector_index(app)
+        store.put("big_vec", {"rated": left_rated, "top": left_top, "made": made, "ts": time.time()})
+        message = f"Сильная нейросеть посмотрела фото: {made}. Осталось: {left_rated + left_top}."
     elif act == "phone-vec":
         set_status("Нейросеть смотрит новые фото…")
         made, left_rated, left_rest = phone_vector_index(app)
@@ -4134,6 +4290,9 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 .gridbox .g div.on{border-color:#35d49a}.gridbox .g img{width:100%;height:30vh;object-fit:cover;border-radius:0;display:block}
 #bgrid .g div.on::after{content:"✅"!important}.gridbox .g div.on::after{content:"❤";position:absolute;right:6px;top:4px;font-size:22px}
 .gridbox .bar{position:sticky;bottom:0;background:#0b0f19;padding:8px 0;display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.tabs{display:flex;gap:6px;overflow:auto;padding:2px 0}.tabs button{padding:8px 12px;white-space:nowrap;font-size:13px}
+#sgrid .g b{position:absolute;right:0;bottom:0;padding:8px 12px;font-size:24px;line-height:1;background:#0b0f19aa;border-radius:12px 0 0 0;cursor:pointer}
+#sgrid .g u{position:absolute;left:4px;top:4px;text-decoration:none;font-size:16px;background:#0b0f19aa;border-radius:8px;padding:2px 5px}
 .sin{width:100%;background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:12px;padding:12px;font-size:15px}
 .gridbox .g div i{position:absolute;left:5px;bottom:5px;font:600 12px system-ui;background:#0b0f19cc;padding:2px 6px;border-radius:8px}
 </style><main>
@@ -4143,12 +4302,14 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="card"><button id="smart_btn" style="width:100%">🧠 Умный режим</button>
 <div id="smart_text" style="font-size:13px;color:#9be7a5;margin:6px 2px;white-space:pre-line"></div>
 <textarea class="sin" id="s_links" rows="3" style="margin-top:8px" placeholder="Ссылки, по одной в строке. Можно вместе:&#10;https://сайт/ (весь сайт)&#10;https://сайт/tag/ (все теги)&#10;https://сайт/tag/название (один тег)&#10;Пусто: сам выберу теги по вашему вкусу"></textarea>
+<button id="v_open" class="yes" style="width:100%;margin-top:8px">🌐 Смотреть сайт и лайкать</button>
 <div class="row"><button id="s_go" class="yes">🔎 Искать сейчас</button><button id="s_stop">⏹ Стоп</button></div>
 <details><summary>⚙ Настройки поиска</summary>
 <div class="row"><label>Скорость<select id="s_speed"><option value="polite">🐢 Вежливо</option><option value="fast">🚀 Быстро</option><option value="max">⚡ Максимум</option></select></label>
 <label>Фото с каждой ссылки<input class="sin" id="s_count" type="number" min="1" max="50000"></label>
 <label>Тегов за поиск<input class="sin" id="s_tags" type="number" min="1" max="60"></label>
 <label>Автопоиск раз в, часов<input class="sin" id="s_hours" type="number" min="1" max="168"></label></div>
+<button id="big_btn" data-act="big-install" style="width:100%;margin:6px 0">💪 Установить сильную нейросеть (скачает 1,2 ГБ, займёт 0,3 ГБ)</button>
 <small>«Максимум» качает быстрее, но сайт может временно заблокировать ваш IP. Настройки сохраняются сами.</small></details>
 <button id="best_pick" class="yes" style="width:100%;margin-top:8px">⬇ Лучшие фото: нажал и скачал</button></div>
 <div class="row one"><button id="auto_mode" class="yes">🔁 Авто-цикл: вы оцениваете, остальное сама</button></div>
@@ -4175,6 +4336,10 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="bar"><label style="grid-column:1/3;font-size:13px"><input type="checkbox" id="b_bad"> Нескачанные = 👎 (вкус учится быстрее)</label>
 <button id="b_all">⬇ Скачать все</button><button id="b_close">✖ Закрыть</button>
 <button id="b_ok" class="yes" style="grid-column:1/3">Дальше</button></div></div>
+<div id="sgrid" class="gridbox"><div id="v_tabs" class="tabs"></div><div id="v_info" style="color:#93a0bb;margin:4px 2px"></div>
+<div id="v_tags" class="tabs"></div><div class="g" id="v_cells"></div>
+<div class="bar"><button id="v_back">⬅ Назад</button><button id="v_close">✖ Закрыть</button>
+<button id="v_next" class="yes" style="grid-column:1/3">Следующая страница ➡</button></div></div>
 <div id="job"></div><div id="msg"></div>
 <img id="pic" alt="Фото появится здесь" style="display:none"><div id="info">Загрузка фотографии…</div>
 <div id="liked_path" style="color:#93a0bb;font-size:12px;margin:6px 2px"></div>
@@ -4341,6 +4506,7 @@ async function poll(){
    $('h_state').textContent=d.harvest&&d.harvest.text?(d.harvest.running?'🌐 ':'')+d.harvest.text:'';
    $('c_state').textContent=d.circle||'';
    if(d.smart){$('smart_btn').textContent='🧠 Умный режим: '+(d.smart.on?'ВКЛ':'ВЫКЛ, нажмите');$('smart_btn').className=d.smart.on?'yes on':'';smartShow(d.smart)}
+   $('big_btn').style.display=d.big?'none':''; 
    $('procs').textContent=d.running?('⏳ Сейчас: '+d.running+(d.waiting&&d.waiting.length?' · дальше по очереди: '+d.waiting.join(', '):'')):'Процессов нет — всё свободно';
    if(d.job)$('job').textContent='⏳ '+(d.state||'Работаю')+': '+d.job+' — можно продолжать оценивать фото; новые задачи встанут в очередь';
    else if(working){$('job').textContent=(d.state=='Ошибка'?'⚠️ ':'✅ ')+d.done;if(!cur)call('/next',{mode})}
@@ -4482,6 +4648,36 @@ $('grid_close').onclick=()=>{$('grid').style.display='none';call('/next',{mode:'
 $('grid_ok').onclick=()=>{const liked=[...document.querySelectorAll('#grid .g div.on')].map(d=>+d.dataset.id);
  gridGo('/gridsave',{shown:gridShown,liked:liked,n:12})};
 $('grid_undo').onclick=()=>gridGo('/gridundo',{n:12});
+let siteStack=[],siteCur=null,siteBusy=false;
+const HEART={'':'🤍',wait:'⏳',ok:'❤️',have:'☑️',bad:'⚠️'};
+function siteSet(d,state,note){d.dataset.state=state;d.querySelector('b').textContent=HEART[state]||'🤍';d.classList.toggle('on',state==='ok');if(note)$('v_info').textContent=note}
+function siteDraw(r){siteCur=r;const box=$('v_cells');box.textContent='';$('v_tags').textContent='';
+ (r.tags||[]).forEach(t=>{const b=document.createElement('button');b.textContent=t.name;b.onclick=()=>siteGo({url:t.url});$('v_tags').appendChild(b)});
+ (r.items||[]).forEach(x=>{const d=document.createElement('div');d.dataset.id=x.id;
+  const im=document.createElement('img');im.loading='lazy';im.referrerPolicy='no-referrer';im.src=x.src;im.title=x.text;
+  im.onerror=()=>{im.onerror=null;im.src='/simg?t='+T+'&id='+x.id};d.appendChild(im);
+  const heart=document.createElement('b');d.appendChild(heart);siteSet(d,x.state);
+  const like=async e=>{e.stopPropagation();if(d.dataset.state==='wait')return;siteSet(d,'wait','Качаю в полном размере…');
+   try{const a=await api('/sitelike',{id:x.id});siteSet(d,a.state,a.msg)}catch(err){siteSet(d,'','Ошибка связи. Нажмите ещё раз.')}};
+  heart.onclick=like;
+  if(x.kind==='page'){const u=document.createElement('u');u.textContent='📂';d.appendChild(u);d.onclick=()=>siteGo({id:x.id})}else d.onclick=like;
+  box.appendChild(d)});
+ $('v_info').textContent=r.msg||'Как на сайте, в том же порядке. ❤ скачать. 📂 открыть и выбрать внутри (❤ на 📂 скачает всю галерею, до 40 фото).';
+ $('v_next').disabled=!r.next;$('v_next').textContent=r.next?'Следующая страница ➡':'Это последняя страница';$('v_back').disabled=siteStack.length<2;$('sgrid').scrollTop=0}
+async function siteGo(body,back){if(siteBusy)return;siteBusy=true;$('v_info').textContent='Открываю страницу…';
+ try{const r=await api('/site',body);if(r.url&&!back)siteStack.push(r.url);siteDraw(r)}
+ catch(e){$('v_info').textContent='Страница не ответила. Попробуйте ещё раз.'}finally{siteBusy=false}}
+$('v_open').onclick=()=>{const links=$('s_links').value.split(/[\\s,;]+/).filter(Boolean);
+ $('sgrid').style.display='block';$('v_tabs').textContent='';
+ if(!links.length){siteStack=[];siteDraw({items:[],msg:'Сначала вставьте ссылку на сайт или тег в поле «Ссылки».'});return}
+ links.forEach(l=>{const b=document.createElement('button');b.textContent=l.replace(/^https?:\\/\\//,'').slice(0,40);b.onclick=()=>{siteStack=[];siteGo({url:l})};$('v_tabs').appendChild(b)});
+ siteStack=[];siteGo({url:links[0]})};
+$('v_next').onclick=()=>{if(siteCur&&siteCur.next)siteGo({url:siteCur.next})};
+$('v_back').onclick=()=>{if(siteStack.length>1&&!siteBusy){siteStack.pop();siteGo({url:siteStack[siteStack.length-1]},true)}};
+$('v_close').onclick=()=>{$('sgrid').style.display='none';call('/next',{mode})};
+setInterval(async()=>{const w=[...document.querySelectorAll('#v_cells div')].filter(d=>d.dataset.state==='wait');
+ if(!w.length||siteBusy)return;try{const r=await api('/sitestate',{ids:w.map(d=>+d.dataset.id)});
+  w.forEach(d=>{const s=r.states[d.dataset.id];if(s&&s[0]!=='wait')siteSet(d,s[0],s[1])})}catch(e){}},1500);
 let smartLoaded=false;
 function smartShow(m){$('smart_text').textContent=m.text;if(smartLoaded)return;smartLoaded=true;
  for(const k of ['speed','count','tags','hours','links'])$('s_'+k).value=m.settings[k]}
@@ -4558,7 +4754,7 @@ for(const [id,label,word] of [['as_like','like','лайки'],['as_dislike','dis
 document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
  if(b.id.startsWith('as_')||b.id==='h_start'||b.id==='h_stop')return;
  if(b.id=='auto_mode'){mode='auto';call('/next',{mode})}
- else if(b.id=='teach'||b.id=='fix'||b.id=='best_mode'||b.id.startsWith('v_')||b.id=='show_photos'){
+ else if(b.id=='teach'||b.id=='fix'||b.id=='best_mode'||['v_all','v_liked','v_disliked'].includes(b.id)||b.id=='show_photos'){
   mode=b.id=='best_mode'?'best':(b.id=='show_photos'?'v_all':b.id);call('/next',{mode})}
  else if(b.id=='prev_btn')call('/nav',{mode,dir:-1});
  else if(b.id=='next_btn')call('/nav',{mode,dir:1});
@@ -4994,7 +5190,7 @@ class Panel:
                 self.smart_harvest(time.time())
                 msg = self.smart_note
                 if msg.startswith("Собираю"):
-                    self.smart_set(once=True, vision_next=0)
+                    self.smart_set(once=True, vision_next=0, once_ts=time.time())
         return {"msg": msg, "smart": self.smart_info()}
 
     def smart_tags(self, count):
@@ -5043,7 +5239,14 @@ class Panel:
     def smart_collect(self):
         """Задача закончилась: запомнить, что изменилось."""
         failed = self.done.startswith(("Ошибка", "Задача прервана"))
-        if self.job_act == "phone-vec":
+        if self.job_act in ("big-vec", "big-install"):
+            if failed:
+                pause = 3600 if self.done.startswith("Задача прервана") else 86400
+                self.smart_set(big_next=time.time() + pause, big_error=self.done[:200])
+            else:
+                made = (self.app.store.get("big_vec") or {}).get("made", 0) if self.job_act == "big-vec" else 0
+                self.smart_set(big_error="", big_next=0, **({"need_scores": True} if made else {}))
+        elif self.job_act == "phone-vec":
             if failed:                            # нет onnxruntime/модели или задачу убил Android
                 pause = 3600 if self.done.startswith("Задача прервана") else 86400
                 self.smart_set(vision_next=time.time() + pause, vision_error=self.done[:200])
@@ -5086,8 +5289,10 @@ class Panel:
                                      (self._last_full_ts(),)).fetchone()[0]
             rested = now - state.get("full_ts", 0) >= SMART_FULL_HOURS * 3600
             sighted = vectors.get("rated") == 0 and not state.get("sighted")   # векторы оценённых впервые готовы
-            if sighted or (rested and since >= SMART_FULL_NEW):
-                self.smart_set(full_ts=now, sighted=state.get("sighted") or sighted)
+            big_ready = (store.get("big_vec") or {}).get("rated") == 0 and not state.get("sighted_big")
+            if sighted or big_ready or (rested and since >= SMART_FULL_NEW):
+                self.smart_set(full_ts=now, sighted=state.get("sighted") or sighted,
+                               sighted_big=state.get("sighted_big") or big_ready)
                 self.start_full()
                 return
             stale = now - state.get("scores_ts", 0) >= SMART_FULL_HOURS * 3600
@@ -5098,10 +5303,29 @@ class Panel:
         left = vectors.get("rated", 1) + vectors.get("rest", 1)
         if seeing and left > 0 and (self.smart_on or not vectors):    # разовому поиску хватает одной порции
             self.start("phone-vec")
+        elif self.big_wanted(state, now):
+            self.start("big-vec")
         elif not self.smart_on and self.harvest is None and not state.get("need_scores"):
             self.smart_set(once=False)            # разовый поиск закончен
             self.smart_note = " ".join(x for x in ("Поиск закончен.", self.harvest_last,
                                                    "Рейтинг готов: нажмите «⬇ Лучшие фото: нажал и скачал».") if x)
+
+    def big_installed(self):
+        try:
+            return _big_module().model_path().is_file()
+        except Exception:
+            return False
+
+    def big_wanted(self, state, now):
+        """Сильная нейросеть работает последней: перепроверяет то, что быстрые модели посчитали лучшим."""
+        if not self.scores or now < state.get("big_next", 0) or not self.big_installed():
+            return False
+        big = self.app.store.get("big_vec") or {}
+        if not self.smart_on:                     # разовому поиску одна порция
+            return big.get("ts", 0) < state.get("once_ts", 0)
+        # всё просмотрено: снова только после нового рейтинга, если прошлый заход что-то дал
+        return (not big or big.get("rated", 0) + big.get("top", 0) > 0
+                or state.get("scores_ts", 0) > big.get("ts", 0) and big.get("ts", 0) < now - 60)
 
     def smart_harvest(self, now):
         chosen, settings = [], self.smart_settings()
@@ -5141,6 +5365,15 @@ class Panel:
             lines.append(f"Нейросети осталось посмотреть фото: {vectors['rated'] + vectors['rest']}.")
         if state.get("vision_error"):
             lines.append("⚠ Нейросеть на телефоне не работает, учусь без неё. " + state["vision_error"])
+        big = self.app.store.get("big_vec") or {}
+        if state.get("big_error"):
+            lines.append("⚠ Сильная нейросеть: " + state["big_error"])
+        elif big.get("rated", 0) + big.get("top", 0):
+            left, speed = big["rated"] + big["top"], self.app.store.get("big_speed") or 0
+            lines.append(f"Сильной нейросети осталось фото: {left}" + (f" (≈{left * speed / 3600:.1f} ч)." if speed else "."))
+        strong = ((self.model.d.get("emb") or {}).get("share", 0) if self.model else 0)
+        if strong:
+            lines.append(f"Сильная нейросеть участвует в прогнозе: доля {strong:.0%}.")
         share = ((self.model.d.get("emb2") or {}).get("share", 0) if self.model else 0)
         if share:
             lines.append(f"Нейросеть телефона участвует в прогнозе: доля {share:.0%}.")
@@ -5204,7 +5437,7 @@ class Panel:
                 f"Лучшие {BEST_GRID_TOP}% просмотрены. Найдите новые («🔎 Искать сейчас») или посмотрите остальные." if more else
                 "Новых лучших фото пока нет: дождитесь подсчёта рейтинга или следующего сбора."}
 
-    def grab_item(self, item):
+    def grab_item(self, item, score=9.0, origin="manual"):
         """Скачать одно фото: копия в NEIRO_Best и лайк. Уже поставленная вами оценка не меняется."""
         db = self.app.store.db
         before = db.execute("SELECT * FROM best_copies WHERE src_path=?", (item["path"],)).fetchall()
@@ -5214,11 +5447,11 @@ class Panel:
         prior = prior_ratings(db, item)
         if not prior:
             item["_prior"] = []
-            add_rating(self.app.store, item, item["path"], self.GRID_LIKE, self.session,
-                       item["score"] if self.model else None, "manual")
+            add_rating(self.app.store, item, item["path"], score, self.session,
+                       item["score"] if self.model else None, origin)
             self.rated += 1
             self.dirty = True
-        item["_grabbed"] = {"dest": dest if created else None, "before": before, "rated": not prior}
+        item["_grabbed"] = {"score": score, "origin": origin, "dest": dest if created else None, "before": before, "rated": not prior}
         if shutil.which("termux-media-scan"):     # чтобы фото сразу появилось в галерее телефона
             subprocess.Popen(["termux-media-scan", dest], stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -5232,8 +5465,8 @@ class Panel:
             db.execute("DELETE FROM best_copies WHERE src_path=?", (item["path"],))
             db.executemany("INSERT OR REPLACE INTO best_copies VALUES(?,?,?,?,?,?)", done["before"])
             if done["rated"]:
-                db.execute("DELETE FROM ratings WHERE fkey=? AND score=? AND origin='manual'",
-                           (item["key"], self.GRID_LIKE))
+                db.execute("DELETE FROM ratings WHERE fkey=? AND score=? AND origin=?",
+                           (item["key"], done["score"], done["origin"]))
                 self.rated -= 1
 
     def grab(self, data):
@@ -5465,12 +5698,13 @@ class Panel:
                 pass
             text = text or "Работаю"
         names = {"scan": "поиск новых фото", "import": "учёба на папках", "train": "обучение", "train-quick": "быстрое дообучение",
-                 "self": "самообучение", "diag": "проверка данных", "emb-import": "векторы фото", "vision": "визуальный индекс", "phone-vec": "нейросеть смотрит фото", "pick": "отбор лучших",
+                 "self": "самообучение", "diag": "проверка данных", "emb-import": "векторы фото", "vision": "визуальный индекс", "phone-vec": "нейросеть смотрит фото",
+                 "big-install": "установка сильной нейросети", "big-vec": "сильная нейросеть", "pick": "отбор лучших",
                  "save-best": "сохранение лучших", "scores": "прогнозы", "liked-search": "поиск по лайкам"}
         waiting = [names.get(a, a) for a, _extra in self.waiting]
         return {"job": text, "done": self.done, "state": self.state_label(),
                 "running": names.get(self.job_act, self.job_act) if self.busy() else "",
-                "waiting": waiting, "harvest": self.harvest_state(), "circle": self.circle_text(),
+                "big": self.big_installed(), "waiting": waiting, "harvest": self.harvest_state(), "circle": self.circle_text(),
                 "smart": self.smart_info(),
                 "tags_rev": self.tags_rev,
                 "tags": (self.tag_rows() if (data or {}).get("tags_rev") != self.tags_rev else None)}
@@ -6455,6 +6689,150 @@ class Panel:
         return self.reply(data["mode"], msg)
 
 
+class SiteBrowser:
+    """Сайт внутри панели: те же превью в том же порядке. ❤ — скачать в полном размере и засчитать лайк.
+
+    Сеть работает без общего замка панели (медленный сайт не подвешивает кнопки), база — под ним.
+    robots.txt и паузы между запросами соблюдаются так же, как в парсере."""
+
+    def __init__(self, panel, lock):
+        self.panel, self.lock, self.guard = panel, lock, threading.RLock()
+        self.h = _harvest_module()
+        self.fetcher = self.h.Fetcher(0.5, bool(os.environ.get("NEIRO_TEST_LOCAL")))
+        self.views, self.tiles, self.serial = {}, {}, 0
+        self.queue, self.wake, self.worker = [], threading.Event(), None
+
+    def show(self, data):
+        """Открыть страницу по ссылке или по превью."""
+        tile = self.tiles.get(data.get("id")) if isinstance(data.get("id"), int) else None
+        url = tile["url"] if tile else str(data.get("url", "")).strip()
+        if url and not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        url = self.h.clean_url(url, url) if url else None
+        if not url:
+            return {"items": [], "tags": [], "msg": "Вставьте ссылку на сайт или тег."}
+        view = self.views.get(url)
+        if view is None:
+            try:
+                if not self.fetcher.allowed(url):
+                    raise ValueError("robots.txt сайта запрещает открывать эту страницу")
+                html = self.fetcher.page(url)
+            except (OSError, ValueError) as exc:
+                return {"url": url, "items": [], "tags": [], "msg": f"⚠ Страница не открылась: {str(exc)[:200]}"}
+            view = self.h.page_view(html or "", url)
+            with self.guard:
+                for tile in view["tiles"]:
+                    self.serial += 1
+                    tile.update(id=self.serial, page=url, state="", items=[])
+                    self.tiles[self.serial] = tile
+                self.views[url] = view
+                while len(self.views) > 40:       # память телефона: старые страницы забываем
+                    for tile in self.views.pop(next(iter(self.views)))["tiles"]:
+                        if tile["state"] != "wait":
+                            self.tiles.pop(tile["id"], None)
+        msg = "" if view["tiles"] or view["tags"] else (
+            "На странице не нашлось превью. Так бывает, если сайт рисует фото скриптом или просит войти.")
+        return {"url": url, "next": view["next"], "tags": view["tags"], "msg": msg,
+                "items": [{k: t[k] for k in ("id", "kind", "src", "text", "state")} for t in view["tiles"]]}
+
+    def preview(self, number):
+        """Превью через панель: для сайтов, которые не отдают картинки без своей страницы."""
+        tile = self.tiles.get(number)
+        if not tile or not self.fetcher.allowed(tile["src"]):
+            return None
+        data, kind = self.fetcher.image(tile["src"], tile["page"])
+        return (data, kind.split(";")[0]) if kind.lower().startswith("image/") and "svg" not in kind else None
+
+    def like(self, data):
+        """❤: поставить в очередь на скачивание; ❤ на скачанном — отменить."""
+        tile = self.tiles.get(data.get("id")) if isinstance(data.get("id"), int) else None
+        if tile is None:
+            return {"state": "", "msg": "Страница устарела, откройте её заново."}
+        with self.guard:
+            if tile["state"] == "ok" and tile["items"]:
+                with self.lock:
+                    for item in tile["items"]:
+                        self.panel.ungrab_item(item)
+                tile.update(state="", items=[])
+                return {"state": "", "msg": "Отменено: убрал из NEIRO_Best и из лайков."}
+            if tile["state"] != "wait":
+                tile["state"] = "wait"
+                self.queue.append(tile)
+                if self.worker is None or not self.worker.is_alive():
+                    self.worker = threading.Thread(target=self.work, daemon=True)
+                    self.worker.start()
+        return {"state": "wait", "msg": "Качаю…"}
+
+    def states(self, data):
+        ids = [i for i in data.get("ids") or [] if isinstance(i, int)][:500]
+        return {"states": {i: [self.tiles[i]["state"], self.tiles[i].get("note", "")] for i in ids if i in self.tiles}}
+
+    def work(self):
+        while True:
+            with self.guard:
+                if not self.queue:
+                    self.worker = None
+                    return
+                tile = self.queue.pop(0)
+            try:
+                self.download(tile)
+            except Exception as exc:              # один сбой не останавливает очередь
+                tile.update(state="bad", note=f"⚠ Не скачалось: {str(exc)[:160]}")
+
+    def download(self, tile):
+        h, app = self.h, self.panel.app
+        shots = ([([tile["url"], tile["src"]], tile["page"], [])] if tile["kind"] == "photo"
+                 else h.full_photos(self.fetcher, tile["url"], SITE_GALLERY))
+        site = h.safe_name(urlparse(tile["page"]).netloc)
+        folder = Path(app.source) / "Harvest" / site / "liked"
+        folder.mkdir(parents=True, exist_ok=True)
+        manifest, stats = h.Manifest(folder), dict.fromkeys(
+            ("saved", "small", "duplicates", "broken", "errors", "junk"), 0)
+        source = [h.slug_tag(tile["page"])] if h.is_single_tag(tile["page"]) else []
+        group = len(shots) > 1
+        for urls, page, tags in shots:
+            for url in dict.fromkeys(urls):
+                if not self.fetcher.allowed(url):
+                    continue
+                name = h.save_image(self.fetcher, url, page, folder, manifest, site, 400, 8000, stats,
+                                    tags=tags, source_tags=source)
+                if name:
+                    self.adopt(folder / name.split(" (")[0], tile, group)
+                    break
+            if tile["items"]:
+                tile["note"] = f"Скачано {len(tile['items'])} из {len(shots)}…"
+        if tile["items"]:
+            tile.update(state="ok", note=f"✅ Скачано: {len(tile['items'])} в NEIRO_Best")
+        elif stats["duplicates"]:
+            tile.update(state="have", note="Это фото уже скачано раньше.")
+        else:
+            why = ("сайт отдал только маленькую картинку" if stats["small"] else
+                   "сайт не отдал файл" if stats["errors"] else "крупное фото на странице не найдено")
+            tile.update(state="bad", note=f"⚠ Не скачалось: {why}.")
+
+    def adopt(self, path, tile, group):
+        """Новый файл сразу попадает в базу, в NEIRO_Best и в лайки (без общего сканирования)."""
+        st = path.stat()
+        key = (str(path), st.st_size, int(st.st_mtime))
+        _item, found, error = safe_extract(key)
+        if not found:
+            raise OSError(error or "файл не читается")
+        feats, hsh, w, height = found
+        app, panel = self.panel.app, self.panel
+        with self.lock:
+            with app.store.db:
+                app.store.db.execute("INSERT OR REPLACE INTO photos VALUES(?,?,?,?,?,?,?,?,?)",
+                                     (*key, FEATURE_VERSION, pack(feats), hsh, w, height, None))
+            item = {"path": key[0], "key": file_key(key[1], key[2], key[0]), "blob": pack(feats),
+                    "dhash": int(hsh, 16), "w": w, "h": height, "score": 5.0, "doubt": 0.0}
+            if panel.model:
+                apply_model(panel.model, item)
+            # лайк обложки относится ко всей галерее, поэтому каждому её кадру он весит меньше
+            panel.grab_item(item, *((8.0, "import") if group else ()))
+            tile["items"].append(item)
+            panel.autotrain()
+
+
 def serve(app, args):
     """Панель доступна только с этого телефона и только по секретной ссылке."""
     instance = single_instance(app.db_path, "panel")
@@ -6470,6 +6848,7 @@ def serve(app, args):
     if shutil.which("termux-wake-lock"):
         subprocess.run(["termux-wake-lock"], check=False)
     lock = threading.Lock()
+    site = SiteBrowser(panel, lock)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -6517,6 +6896,11 @@ def serve(app, args):
                     except Exception as exc:
                         print(yellow(f"Превью не удалось: {type(exc).__name__}: {exc}"))
                         return self.send_error(415, "Cannot decode image")
+                elif route == "/simg":
+                    found = site.preview(int(q.get("id", 0)))
+                    if not found:
+                        return self.send_error(404)
+                    self.send(*found)
                 elif route == "/pic":
                     # Крупное фото из отчёта. Только файлы, известные индексу: произвольные пути не отдаём.
                     requested = q.get("p", "")
@@ -6564,6 +6948,8 @@ def serve(app, args):
                        "/grid": panel.grid, "/gridsave": panel.grid_save, "/gridundo": panel.grid_undo,
                        "/best": panel.best_grid, "/bestsave": panel.best_download, "/grab": panel.grab,
                        "/smart": panel.smart_config}
+            outside = {"/site": site.show, "/sitelike": site.like, "/sitestate": site.states}   # сеть: без общего замка
+            actions.update(outside)
             if not ok or route not in actions:
                 return self.send_error(403)
             try:
@@ -6579,6 +6965,14 @@ def serve(app, args):
                 if len(body) < size:                  # браузер оборвал запрос: тихо, без ошибки в консоли
                     return
                 data = json.loads(body)
+                if route in outside:
+                    panel.last_user = time.time()
+                    try:
+                        result = outside[route](data)
+                    except Exception as exc:
+                        print(red(f"Просмотр сайта: {type(exc).__name__}: {exc}"))
+                        result = {"items": [], "tags": [], "msg": f"Ошибка: {exc}"}
+                    return self.send(json.dumps(result).encode(), "application/json")
                 with lock:
                     if route != "/status":
                         panel.last_user = time.time()

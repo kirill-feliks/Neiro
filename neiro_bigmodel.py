@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Сильная нейросеть для NEIRO: CLIP ViT-L-14 (laion2b_s32b_b82k), зрительная часть.
+
+Та же модель, что считает векторы в блокноте Colab, поэтому векторы взаимозаменяемы.
+Официальный файл весит 1,2 ГБ и на телефоне занял бы около 1,8 ГБ памяти. Здесь он скачивается потоком
+и сразу сжимается до 309 МБ (числа в 1 байт вместо 4): на диск большой файл не попадает.
+Рецепт сжатия лежит в tools/vit_l14_recipe.bin, итог сверяется по SHA-256.
+
+Запуск вручную:  python neiro_bigmodel.py            (скачать, проверить, измерить скорость)
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import struct
+import sys
+import time
+import urllib.error
+import urllib.request
+import zlib
+from pathlib import Path
+
+from PIL import Image, ImageOps
+
+MODEL_ID = "ViT-L-14/laion2b_s32b_b82k"       # так же называет её tools/embed_photos.py
+SOURCE = ("https://clip-as-service.s3.us-east-2.amazonaws.com/models-436c69702d61732d53657276696365/"
+          "onnx/ViT-L-14-laion2b-s32b-b82k/visual.onnx")
+RECIPE = Path(__file__).resolve().parent / "tools" / "vit_l14_recipe.bin"
+DIM, SIDE = 768, 224
+
+
+def model_path() -> Path:
+    return Path.home() / "curator_models" / "vit_l14" / "vision_int8.onnx"
+
+
+def load_recipe(path=RECIPE):
+    data = Path(path).read_bytes()
+    size = struct.unpack("<I", data[:4])[0]
+    return json.loads(data[4:4 + size]), zlib.decompress(data[4 + size:])
+
+
+def part_bytes(part) -> int:
+    """Сколько места часть занимает в сжатом файле (4 байта исходного числа → 1)."""
+    return part[1] // 4 if len(part) > 3 else part[1]
+
+
+def open_at(source: str, offset: int):
+    """Поток исходного файла с нужного места (обрыв связи не заставляет качать заново)."""
+    if not source.startswith("https://"):
+        handle = open(source, "rb")
+        handle.seek(offset)
+        return handle
+    request = urllib.request.Request(source, headers={"Range": f"bytes={offset}-", "User-Agent": "neiro"})
+    answer = urllib.request.urlopen(request, timeout=30)
+    if offset and answer.status != 206:
+        answer.close()
+        raise OSError("сервер не умеет докачивать")
+    return answer
+
+
+def read_exact(stream, count: int) -> bytes:
+    pieces, left = [], count
+    while left:
+        piece = stream.read(min(left, 1 << 20))
+        if not piece:
+            raise OSError("связь оборвалась")
+        pieces.append(piece)
+        left -= len(piece)
+    return b"".join(pieces)
+
+
+def install(target: Path | None = None, source: str = SOURCE, recipe=RECIPE, say=print, retries: int = 8, pause=3.0) -> Path:
+    """Скачать и сжать. Готовый проверенный файл повторно не качается; прерванный продолжается."""
+    import numpy as np
+    target = Path(target or model_path())
+    head, filler = load_recipe(recipe)
+    if target.is_file() and target.stat().st_size == head["size"]:
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    draft, mark = target.with_suffix(".part"), target.with_suffix(".progress")
+    parts = head["parts"]                       # по порядку исходного файла
+    try:
+        saved = json.loads(mark.read_text())
+        done = saved["done"] if saved["sha256"] == head["sha256"] and draft.stat().st_size == head["size"] else 0
+    except (OSError, ValueError, KeyError):
+        done = 0
+    if not done:
+        with open(draft, "wb") as out:          # всё, кроме больших матриц, уже есть в рецепте
+            out.truncate(head["size"])
+            at = used = 0
+            for part in sorted(parts, key=lambda p: p[2]):
+                out.seek(at)
+                out.write(filler[used:used + part[2] - at])
+                used += part[2] - at
+                at = part[2] + part_bytes(part)
+            out.seek(at)
+            out.write(filler[used:])
+    failures, stream, where, started = 0, None, 0, time.time()
+    with open(draft, "r+b") as out:
+        while done < len(parts):
+            part = parts[done]
+            try:
+                if stream is None:
+                    where = part[0]
+                    stream = open_at(source, where)
+                if part[0] > where:
+                    read_exact(stream, part[0] - where)
+                raw = read_exact(stream, part[1])
+                where = part[0] + part[1]
+            except (urllib.error.URLError, OSError) as exc:
+                if stream is not None:
+                    stream.close()
+                stream, failures = None, failures + 1
+                if failures > retries:
+                    raise OSError(f"Загрузка прервалась ({exc}). Нажмите кнопку ещё раз: продолжу с этого места.") from exc
+                time.sleep(pause * failures)
+                continue
+            if len(part) > 3:
+                out.seek(part[3])
+                scale = np.frombuffer(out.read(part[4] * 4), dtype="<f4")
+                rows, turned = part[5], part[6]
+                matrix = np.frombuffer(raw, dtype="<f4")
+                matrix = matrix.reshape(-1, rows).T if turned else matrix.reshape(rows, -1)
+                raw = np.clip(np.rint(matrix / scale), -128, 127).astype(np.int8).tobytes()
+            out.seek(part[2])
+            out.write(raw)
+            done, failures = done + 1, 0
+            if done % 4 == 0 or done == len(parts):
+                out.flush()
+                os.fsync(out.fileno())
+                mark.write_text(json.dumps({"sha256": head["sha256"], "done": done}))
+                say(f"Сильная нейросеть: скачано {where / 1e6:.0f} из {head['source_size'] / 1e6:.0f} МБ "
+                    f"({time.time() - started:.0f} с)")
+    if stream is not None:
+        stream.close()
+    digest = hashlib.sha256()
+    with open(draft, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    mark.unlink(missing_ok=True)
+    if digest.hexdigest() != head["sha256"]:
+        draft.unlink(missing_ok=True)
+        raise OSError("Файл не прошёл проверку SHA-256 и удалён. Попробуйте ещё раз.")
+    os.replace(draft, target)
+    return target
+
+
+class BigVision:
+    """Вектор фото (768 чисел, float16), совместимый с neiro_embeddings_L14.npz из Colab."""
+    MODEL_ID = MODEL_ID
+
+    def __init__(self, path: Path | None = None):
+        import numpy as np
+        import onnxruntime as ort
+        path = Path(path or model_path())
+        if not path.is_file():
+            raise RuntimeError("Сильная нейросеть не установлена.")
+        options = ort.SessionOptions()
+        try:
+            threads = int(os.environ.get("NEIRO_VISION_THREADS", "") or min(4, os.cpu_count() or 2))
+        except ValueError:
+            threads = 2
+        options.intra_op_num_threads = max(1, min(threads, 8))
+        options.inter_op_num_threads = 1
+        self.np = np
+        self.session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+        self.name = self.session.get_inputs()[0].name
+
+    def encode(self, path) -> bytes:
+        np = self.np
+        with Image.open(path) as im:
+            im.draft("RGB", (SIDE * 2, SIDE * 2))
+            im = ImageOps.exif_transpose(im)
+            if im.mode in ("RGBA", "LA", "P"):
+                rgba = im.convert("RGBA")
+                im = Image.alpha_composite(Image.new("RGBA", rgba.size, "white"), rgba)
+            im = im.convert("RGB")
+            w, h = im.size
+            zoom = SIDE / min(w, h)
+            im = im.resize((max(SIDE, round(w * zoom)), max(SIDE, round(h * zoom))), Image.Resampling.BICUBIC)
+            left, top = (im.width - SIDE) // 2, (im.height - SIDE) // 2
+            x = np.asarray(im.crop((left, top, left + SIDE, top + SIDE)), dtype=np.float32)
+        # у этой модели нормализация 0.5/0.5 (open_clip: INCEPTION_MEAN/STD), а не обычная для CLIP
+        x = ((x / 255.0 - 0.5) / 0.5).transpose(2, 0, 1)[None]
+        vec = np.asarray(self.session.run(None, {self.name: x})[0], dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(vec))
+        if vec.size != DIM or not np.isfinite(vec).all() or norm < 1e-9:
+            raise RuntimeError("Сильная нейросеть вернула некорректный вектор.")
+        return (vec / norm).astype(np.float16).tobytes()
+
+
+def measure(engine, count: int = 3) -> float:
+    """Секунд на одно фото (первый прогон не считается: он разогревает)."""
+    np = engine.np
+    x = np.zeros((1, 3, SIDE, SIDE), dtype=np.float32)
+    engine.session.run(None, {engine.name: x})
+    started = time.time()
+    for _ in range(count):
+        engine.session.run(None, {engine.name: x})
+    return (time.time() - started) / count
+
+
+if __name__ == "__main__":
+    try:
+        ready = install()
+        print(f"Готово: {ready}")
+        print(f"Скорость: {measure(BigVision(ready)):.1f} с на фото")
+    except (OSError, RuntimeError, ImportError) as problem:
+        sys.exit(f"Ошибка: {problem}")
