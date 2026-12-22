@@ -316,6 +316,20 @@ class BestFolderTests(unittest.TestCase):
         self.assertGreater(result["copied"], 0)
         self.assertEqual(self.originals(), before)           # ни изменено, ни удалено, ни перенесено
 
+    def test_only_new_never_copies_photos_you_already_rated(self):
+        rated = {r[0] for r in self.app.store.db.execute("SELECT path FROM ratings")}
+        self.assertTrue(rated)
+        with silence():
+            result = APP.save_best(self.app, "gallery", 50, 0.0, only_new=True)
+        self.assertTrue(result["ok"])
+        lines = (self.root / "NEIRO_Best" / "manifest.jsonl").read_text(encoding="utf-8").splitlines() \
+            if (self.root / "NEIRO_Best" / "manifest.jsonl").exists() else []
+        sources = {json.loads(x)["source"] for x in lines}
+        self.assertFalse(sources & rated)
+        with silence():
+            everything = APP.save_best(self.app, "gallery", 50, 0.0)
+        self.assertGreater(everything["copied"], 0)           # без only_new оценённые тоже берутся
+
     def test_manifest_records_source_destination_and_score(self):
         with silence():
             result = APP.save_best(self.app, "gallery", 5, 0.0)
@@ -1673,6 +1687,71 @@ class HarvestPanelTests(unittest.TestCase):
         self.assertNotIn("--deep", command)
         self.assertEqual(command[command.index("--per-tag") + 1], "20")
 
+
+    def _circle_panel(self, names=("alpha", "beta", "gamma", "delta"), liked=("alpha", "gamma", "delta")):
+        self.panel.tag_list = [{"name": n, "url": f"https://a.example/tag/{n}"} for n in names]
+        self.app.store.put("liked_tags", list(liked))
+        return self.panel
+
+    def test_circle_takes_next_liked_tags_each_time_and_wraps_around(self):
+        self._circle_panel()
+        seen = []
+        for _ in range(3):
+            with mock.patch.object(APP.subprocess, "Popen") as popen:
+                popen.return_value = mock.Mock(poll=lambda: None)
+                self.assertIn("Круг начался", self.panel.circle_start({"tags": 2, "count": 25, "copy": 40}))
+            command = popen.call_args[0][0]
+            seen.append(Path(command[command.index("--list") + 1]).read_text(encoding="utf-8").split())
+            self.assertEqual(command[command.index("--max") + 1], "25")
+            self.assertIn("--exact-tags", command)
+            self.panel.harvest = None                           # считаем, что сбор закончился
+        urls = lambda *n: [f"https://a.example/tag/{x}" for x in n]
+        self.assertEqual(seen, [urls("alpha", "gamma"), urls("delta", "alpha"), urls("gamma", "delta")])
+        self.assertEqual(self.panel.circle_get()["copy"], 40)
+        self.assertNotIn("beta", " ".join(map(" ".join, seen)))   # не любимый тег в круг не попал
+
+    def test_circle_needs_tags_and_does_not_start_twice(self):
+        self.assertIn("Найти теги", self.panel.circle_start({}))
+        self._circle_panel(liked=())
+        self.panel.tag_rows = lambda: [[n, "", None, None, 0, 0, 0] for n in ("alpha", "beta")]
+        self.assertIn("Нет любимых", self.panel.circle_start({}))
+        self.panel.tag_rows = lambda: [["alpha", "", None, 80, 9, 1, 0], ["beta", "", None, 10, 9, 0, 0]]
+        with mock.patch.object(APP.subprocess, "Popen") as popen:
+            popen.return_value = mock.Mock(poll=lambda: None)
+            self.assertIn("теги по вашему вкусу", self.panel.circle_start({"tags": 5}))
+            self.assertIn("уже идёт", self.panel.circle_start({}))     # второй сбор рядом не стартует
+
+    def test_circle_copies_best_only_after_vectors_and_full_training(self):
+        self.panel.circle_set(state="colab", copy=77, vectors=False)
+        self.panel.job_act = "train"
+        self.assertIsNone(self.panel.circle_advance())              # обучение без векторов копию не запускает
+        self.panel.job_act = "emb-import"
+        self.assertIsNone(self.panel.circle_advance())
+        self.assertTrue(self.panel.circle_get()["vectors"])
+        self.assertIn("Обучить", self.panel.circle_text())
+        self.panel.job_act = "train-quick"
+        self.assertIsNone(self.panel.circle_advance())              # быстрое дообучение тоже не считается
+        self.panel.job_act = "train"
+        act, extra = self.panel.circle_advance()
+        self.assertEqual(act, "save-best")
+        self.assertIn("--only-new", extra)
+        self.assertEqual(extra[extra.index("--count") + 1], "77")
+        self.assertIn("копирую", self.panel.circle_text())
+        self.panel.job_act, self.panel.done = "save-best", "В NEIRO_Best скопировано: 12."
+        self.assertIsNone(self.panel.circle_advance())
+        self.assertEqual(self.panel.circle_get()["state"], "done")
+        self.assertIn("скопировано: 12", self.panel.circle_text())
+
+    def test_finished_harvest_inside_a_circle_moves_it_to_the_colab_step(self):
+        self.panel.circle_set(state="harvest", copy=10, vectors=False)
+        proc = mock.Mock(returncode=0)
+        proc.poll.return_value = 0
+        self.panel.harvest = {"proc": proc, "log": Path(self.tmp.name) / "h.log", "count": 5, "links": 1,
+                              "live": Path(self.tmp.name) / "live.json", "samples": [], "after": True}
+        with mock.patch.object(self.panel, "start", return_value=""):
+            self.panel.harvest_state()
+        self.assertEqual(self.panel.circle_get()["state"], "colab")
+        self.assertIn("Colab", self.panel.circle_text())
 
     def test_second_start_while_running_is_refused_and_stop_works(self):
         fake = mock.Mock()

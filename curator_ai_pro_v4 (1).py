@@ -3503,8 +3503,10 @@ def best_subdir(app, path, scope):
     return parts[0] if len(parts) > 1 else "_root"
 
 
-def save_best(app, scope="folder", count=50, threshold=7.0):
-    """Копирует лучшие фото в NEIRO_Best. Оригиналы не меняются. Возвращает отчёт."""
+def save_best(app, scope="folder", count=50, threshold=7.0, only_new=False):
+    """Копирует лучшие фото в NEIRO_Best. Оригиналы не меняются. Возвращает отчёт.
+
+    only_new: брать только ещё не оценённые вами фото (для «круга»: ваши прежние лайки не копируются)."""
     report_data = {"copied": 0, "existing": 0, "failed": [], "low_quality": 0,
                    "folder": str(app.best_dir), "ok": False}
     model = load_model(app.store)
@@ -3512,7 +3514,7 @@ def save_best(app, scope="folder", count=50, threshold=7.0):
         report_data["msg"] = "Модели ещё нет: сначала оцените фото и обучите её."
         return report_data
     with focus_scope(app, "" if scope == "gallery" else None):
-        items = score_all(app, model, "Лучшие", include_rated=True)
+        items = score_all(app, model, "Лучшие", include_rated=not only_new)
     db = app.store.db
     saved = {(r[0], r[1], r[2]) for r in db.execute(
         "SELECT src_path,size,mtime FROM best_copies")}
@@ -3708,7 +3710,8 @@ def _run_job_locked(app, args, act, store, count, before, message):
     elif act == "save-best":
         set_status("Выбираю и копирую лучшие фото…")
         result = save_best(app, args.scope or "folder",
-                           max(1, min(int(args.count or 50), 500)), args.threshold)
+                           max(1, min(int(args.count or 50), 500)), args.threshold,
+                           only_new=bool(getattr(args, "only_new", False)))
         message = result["msg"]
         if result["failed"]:
             message += " Не скопировано: " + "; ".join(result["failed"][:3])
@@ -3951,6 +3954,15 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div id="h_taglist" style="max-height:240px;overflow:auto;border:1px solid #2b3652;border-radius:10px;padding:6px;font-size:14px"></div>
 <div class="row"><button id="h_go_tags" class="yes">🌐 Собрать выбранные</button></div>
 <small id="h_tag_n"></small></div>
+<details style="margin:6px 0"><summary>🔁 Круг по любимым тегам (почти автомат)</summary>
+<small>Берёт следующие любимые теги 💖 (если их нет — теги по вашему вкусу), качает новые фото, считает рейтинг и собирает архив для Colab. Colab и «Обучить» вы делаете сами, после этого лучшие новые фото копируются в NEIRO_Best (ваша ручная папка best не трогается).</small>
+<div class="row"><input id="c_tags" type="number" min="1" max="60" value="10" title="Сколько тегов за круг">
+<input id="c_count" type="number" min="1" max="5000" value="300" title="Сколько новых фото с каждого тега">
+<input id="c_copy" type="number" min="1" max="500" value="100" title="Сколько лучших новых фото скопировать в NEIRO_Best"></div>
+<small>Слева: тегов за круг · по центру: фото с тега · справа: сколько лучших скопировать.</small>
+<div class="row one"><button id="c_go" class="yes">🔁 Запустить круг</button></div>
+<div class="row one"><button id="c_copy_btn">🏆 Отобрать лучшие новые в NEIRO_Best (сейчас)</button></div>
+<div id="c_state" style="font-size:13px;color:#9be7a5;min-height:16px;white-space:pre-line"></div></details>
 <div id="h_state" style="font-size:13px;color:#ffc857;min-height:16px"></div>
 <div class="row"><button id="h_stop">⏹ Остановить сбор</button></div>
 <small>Берёт самые крупные и качественные кадры, без логотипов и дублей (и без фото, которые уже есть в вашей галерее). Потом откройте папку Harvest/… вверху и нажмите «⭐ Лучшие фото».</small></div>
@@ -4074,6 +4086,7 @@ async function poll(){
  if(!statusBusy){statusBusy=true;
   try{const d=await api('/status',{tags_rev:tagsRev});if(d.tags){renderTags(d.tags)}if(typeof d.tags_rev==='number')tagsRev=d.tags_rev;
    $('h_state').textContent=d.harvest&&d.harvest.text?(d.harvest.running?'🌐 ':'')+d.harvest.text:'';
+   $('c_state').textContent=d.circle||'';
    $('procs').textContent=d.running?('⏳ Сейчас: '+d.running+(d.waiting&&d.waiting.length?' · дальше по очереди: '+d.waiting.join(', '):'')):'Процессов нет — всё свободно';
    if(d.job)$('job').textContent='⏳ '+(d.state||'Работаю')+': '+d.job+' — можно продолжать оценивать фото; новые задачи встанут в очередь';
    else if(working){$('job').textContent=(d.state=='Ошибка'?'⚠️ ':'✅ ')+d.done;if(!cur)call('/next',{mode})}
@@ -4230,6 +4243,8 @@ $('h_go_tags').onclick=()=>{const idx=tagChecks().filter(c=>c.checked).map(c=>Nu
  call('/act',{mode,act:'harvest',tag_idx:idx,exact:true,count:Number($('h_count').value),per_tag:Number($('h_per').value),speed:$('h_speed').value,after:$('h_after').checked})};
 $('h_start').onclick=()=>call('/act',{mode,act:'harvest',links:$('h_links').value,count:Number($('h_count').value),tags:Number($('h_tags').value),per_tag:Number($('h_per').value),speed:$('h_speed').value,after:$('h_after').checked});
 $('h_stop').onclick=()=>call('/act',{mode,act:'harvest-stop'});
+$('c_go').onclick=()=>call('/act',{mode,act:'circle',tags:Number($('c_tags').value),count:Number($('c_count').value),copy:Number($('c_copy').value),speed:$('h_speed').value});
+$('c_copy_btn').onclick=()=>call('/act',{mode,act:'circle-copy',count:Number($('c_copy').value)});
 $('best_top').onchange=()=>call('/next',{mode:'best',best_top:Number($('best_top').value)});
 $('best_auto').onchange=()=>call('/next',{mode:'best',best_auto:$('best_auto').checked});
 $('best_scope').onchange=()=>call('/next',{mode:'best',best_scope:$('best_scope').value});
@@ -4388,6 +4403,9 @@ class Panel:
             if self.after_harvest and self.job_act == "scores":
                 self.after_harvest = False
                 self.make_thumbs()
+            follow = self.circle_advance()
+            if follow:
+                self.waiting.insert(0, follow)
             if self.waiting:
                 self.start(*self.waiting.pop(0))
             else:
@@ -4545,6 +4563,90 @@ class Panel:
         self.done += (f" Готовлю архив для Colab: {out}. Когда будет готов, загрузите его в Google Диск "
                       "и запустите блокнот (векторы нужны новым фото).")
 
+    # ── «круг»: сбор по любимым тегам → скан → прогнозы → архив → (вы: Colab) → обучение → копия лучшего ──
+    def circle_get(self):
+        try:
+            data = self.app.store.get("circle")
+        except Exception:
+            data = None
+        return data if isinstance(data, dict) else {}
+
+    def circle_set(self, **kw):
+        data = self.circle_get()
+        data.update(kw)
+        self.app.store.put("circle", data)
+        return data
+
+    def circle_start(self, data):
+        """Один круг: берёт следующие N любимых тегов (💖; если их нет — теги «по вкусу») и качает с них."""
+        if self.harvest_running():
+            return "Сбор уже идёт. Дождитесь окончания или нажмите «Остановить»."
+        if not self.tag_list:
+            return "Сначала нажмите «🔎 Найти теги» (список тегов сайта), потом отметьте любимые 🤍 и запустите круг."
+        try:
+            norm = _harvest_module().clean_tag
+        except Exception:
+            norm = lambda text: str(text).casefold().strip()
+        mine = self.liked_tags()
+        picks = [i for i, t in enumerate(self.tag_list) if norm(t.get("name", "")) in mine]
+        source = "любимые 💖"
+        if not picks:
+            picks = [i for i, row in enumerate(self.tag_rows()) if row[5]]
+            source = "теги по вашему вкусу"
+        if not picks:
+            return ("Нет любимых тегов (🤍) и нет тегов, где вы часто ставили лайки. Отметьте несколько "
+                    "тегов сердечком или поставьте больше оценок, потом запустите круг.")
+
+        def number(key, default, low, high):
+            try:
+                return max(low, min(int(data.get(key, default)), high))
+            except (TypeError, ValueError):
+                return default
+        per_round = number("tags", 10, 1, 60)
+        count = number("count", 300, 1, 5000)
+        copy = number("copy", 100, 1, 500)
+        cursor = int(self.app.store.get("circle_cursor", 0) or 0) % len(picks)
+        chosen = (picks[cursor:] + picks[:cursor])[:per_round]       # по кругу: каждый круг — следующие теги
+        started = self.harvest_start({"tag_idx": chosen, "count": count, "exact": True, "after": True,
+                                      "speed": data.get("speed") if data.get("speed") in ("polite", "fast", "max") else "fast"})
+        if not started.startswith("Сбор запущен"):
+            return started
+        self.app.store.put("circle_cursor", (cursor + len(chosen)) % len(picks))
+        self.circle_set(state="harvest", ts=time.time(), copy=copy, tags=len(chosen), vectors=False)
+        return (f"🔁 Круг начался: {len(chosen)} ссылок из {len(picks)} ({source}), до {count} новых фото с каждой. "
+                f"После сбора сам посчитаю рейтинг и соберу архив для Colab. Дальше вы: Colab → векторы → «Обучить». "
+                f"Потом лучшие {copy} новых фото скопируются в {BEST_DIR_NAME}.")
+
+    def circle_text(self):
+        data = self.circle_get()
+        state = data.get("state")
+        if state == "harvest":
+            return "🔁 Круг: идёт сбор и подготовка (скан, рейтинг, архив для Colab)…"
+        if state == "colab":
+            step = ("векторы подключены, нажмите «Обучить»: после него лучшее скопируется само"
+                    if data.get("vectors") else
+                    "загрузите архив в Google Диск → Colab → скачайте npz → «🧠 Подключить векторы» → «Обучить»")
+            return "🔁 Круг: сбор готов. Дальше: " + step + "."
+        if state == "copying":
+            return f"🔁 Круг: копирую лучшие новые фото в {BEST_DIR_NAME}…"
+        if state == "done" and data.get("result"):
+            return "🔁 Последний круг: " + str(data["result"])
+        return ""
+
+    def circle_advance(self):
+        """Вызывается после каждой завершённой задачи: двигает круг дальше. Возвращает задачу для очереди или None."""
+        data = self.circle_get()
+        state = data.get("state")
+        if state == "colab" and self.job_act == "emb-import":
+            self.circle_set(vectors=True)
+        elif state == "colab" and data.get("vectors") and self.job_act == "train":
+            self.circle_set(state="copying")
+            return ("save-best", ("--scope", "gallery", "--count", str(int(data.get("copy", 100))),
+                                  "--threshold", "0", "--only-new"))
+        elif state == "copying" and self.job_act == "save-best":
+            self.circle_set(state="done", result=(self.done or "")[:200], vectors=False)
+        return None
+
     def harvest_stop(self):
         if self.harvest_running():
             self.harvest["proc"].terminate()
@@ -4636,6 +4738,8 @@ class Panel:
         self.done = ("✅ Сбор фото завершён. " if code == 0 else "⚠ Сбор фото завершился с ошибкой. ") + \
                     (summary or tail) + " Ищу новые фото в галерее…"
         self.harvest_last = ("Последний сбор: " + (summary or tail)) if (summary or tail) else ""
+        if self.circle_get().get("state") == "harvest":
+            self.circle_set(state="colab")
         self.start("scan")
         if after:
             self.after_harvest = True             # после скана: рейтинг + архив миниатюр для Colab
@@ -4722,7 +4826,7 @@ class Panel:
         waiting = [names.get(a, a) for a, _extra in self.waiting]
         return {"job": text, "done": self.done, "state": self.state_label(),
                 "running": names.get(self.job_act, self.job_act) if self.busy() else "",
-                "waiting": waiting, "harvest": self.harvest_state(),
+                "waiting": waiting, "harvest": self.harvest_state(), "circle": self.circle_text(),
                 "tags_rev": self.tags_rev,
                 "tags": (self.tag_rows() if (data or {}).get("tags_rev") != self.tags_rev else None)}
 
@@ -5670,6 +5774,16 @@ class Panel:
             return self.reply(data["mode"], self.tags_find(data))
         if data["act"] == "harvest-stop":
             return self.reply(data["mode"], self.harvest_stop())
+        if data["act"] == "circle":
+            return self.reply(data["mode"], self.circle_start(data))
+        if data["act"] == "circle-copy":
+            try:
+                number = max(1, min(int(data.get("count", 100)), 500))
+            except (TypeError, ValueError):
+                number = 100
+            msg = self.start("save-best", ("--scope", "gallery", "--count", str(number),
+                                           "--threshold", "0", "--only-new"))
+            return self.reply(data["mode"], msg or f"Отбираю лучшие {number} новых (ещё не оценённых) фото в {BEST_DIR_NAME}…")
         if data["act"] == "tag-like":
             return self.reply(data["mode"], self.tag_like(data))
         if data["act"] == "new-round":
@@ -5870,6 +5984,7 @@ def build_parser():
     p.add_argument("--label", help=argparse.SUPPRESS)
     p.add_argument("--scope", help=argparse.SUPPRESS)
     p.add_argument("--count", type=int, help=argparse.SUPPRESS)
+    p.add_argument("--only-new", dest="only_new", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--liked", dest="liked_from",
                    help="папка с вашими лайкнутыми (для import)")
