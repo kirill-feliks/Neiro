@@ -103,6 +103,7 @@ TAG_HELP = 0.35                # фото видела нейросеть: те�
 SMART_FREE_GB = 5              # меньше свободного места: сбор не запускается
 SMART_FULL_NEW = 60            # новых оценок для полного обучения
 SMART_FULL_HOURS = 2           # и не чаще этого
+VEC_DAY = 200                  # днём ради меньшего числа оценённых фото просмотр не запускается
 NIGHT_FINISH = 3600            # за сколько секунд до утра ночь переходит к полному обучению
 SMART_QUIET = 180              # сек без действий: можно менять рейтинг, пока открыты «Лучшие»
 BIG_TOP = 1000                 # сильная нейросеть смотрит оценённые фото и столько лучших новых
@@ -1204,11 +1205,15 @@ def phone_vector_targets(store):
     db = store.db
     done = {r[0] for r in db.execute("SELECT dhash FROM phone_vectors")}
     rated, all_rated = rated_for_vectors(store, done)
+    night = night_active(store)
+    if not night and len(rated) < VEC_DAY and len(done & all_rated) >= 300:
+        rated = {}                                # пара уроков: подождут, пока накопится, или до ночи
     # Второй вектор фото с вектором ViT-L-14 нужен, только если проверка показала, что вдвоём сети точнее.
+    # Днём его не считаем вовсе: рейтинг меняется после каждого обучения, и в «лучших» всегда новые сотни фото.
     emb = (store.get("model") or {}).get("emb")
-    if emb and not emb.get("both"):
+    if emb and not (night and emb.get("both")):
         done |= {r[0] for r in db.execute("SELECT dhash FROM photo_vectors")}
-    limit = None if night_active(store) else PHONE_TOP
+    limit = None if night else PHONE_TOP
     scores, fresh, known = load_scores(store), {}, {}
     for hsh, path in db.execute("SELECT dhash,path FROM photos WHERE feats IS NOT NULL AND dhash!='' "
                                 "ORDER BY mtime DESC"):       # новые (из парсера) раньше старых
@@ -4492,7 +4497,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div id="source_label" style="color:#93a0bb">загрузка…</div></div>
 <div class="row one"><select id="focus"></select></div>
 <div class="card"><div class="row"><button id="n_btn">🌙 Ночная учёба</button>
-<select id="n_hour" aria-label="До какого часа"><option value="5">до 5:00</option><option value="6">до 6:00</option><option value="7" selected>до 7:00</option><option value="8">до 8:00</option><option value="9">до 9:00</option><option value="10">до 10:00</option></select></div>
+<select id="n_hour" aria-label="До какого часа"><option value="0">проверка, 20 минут</option><option value="5">до 5:00</option><option value="6">до 6:00</option><option value="7" selected>до 7:00</option><option value="8">до 8:00</option><option value="9">до 9:00</option><option value="10">до 10:00</option></select></div>
 <div id="n_text" style="font-size:14px;color:#9be7a5;margin:6px 2px;white-space:pre-line"></div>
 <button id="smart_btn" style="width:100%">🧠 Умный режим</button>
 <div id="smart_text" style="font-size:13px;color:#9be7a5;margin:6px 2px;white-space:pre-line"></div>
@@ -5598,6 +5603,7 @@ class Panel:
             return "Ночная учёба остановлена. Всё посчитанное сохранено, текущая порция закончится сама."
         if not self.model:
             return "Сначала обучите модель на своих оценках («⚙ Дополнительно» → «🧠 Обучить»)."
+        trial = str(data.get("hour")) == "0"       # проверка: 10 минут просмотра и сразу обучение
         try:
             hour = max(0, min(int(data.get("hour", 7)), 23))
         except (TypeError, ValueError):
@@ -5609,7 +5615,10 @@ class Panel:
         if until <= now + NIGHT_FINISH:
             morning[2] += 1
             until = time.mktime(time.struct_time(morning))
-        store.put("night", {"stage": "look", "until": until, "smart": self.smart_on, "auto": self.autotrain_on,
+        if trial:
+            until = now + 1200
+        store.put("night", {"stage": "look", "until": until, "finish": 600 if trial else NIGHT_FINISH,
+                            "smart": self.smart_on, "auto": self.autotrain_on,
                             "quality": self.night_quality(), **self.night_counts()})
         store.put("night_model", store.get("model"))    # сравнивать будем с тем, что было вечером
         store.put("phone_vec", None)              # пересчитать, сколько осталось, уже по ночным правилам
@@ -5620,6 +5629,9 @@ class Panel:
             self.smart_toggle(data)
         else:
             self.smart_set(harvest_next=0, vision_next=0, big_next=0)
+        if trial:
+            return ("🌙 Проверка ночи: около 10 минут просмотра, потом обучение и отчёт здесь же. "
+                    "Обычная ночь делает то же самое, только дольше.")
         return (f"🌙 Учусь до {hour}:00. Поставьте телефон на зарядку, включите Wi-Fi, Termux не закрывайте. "
                 "Утром здесь будет отчёт.")
 
@@ -5644,7 +5656,7 @@ class Panel:
             looked = (idle and phone and phone.get("rated", 0) + phone.get("rest", 0) == 0 and state.get("sighted")
                       and not self.harvest_running() and now < state.get("harvest_next", 0)
                       and not state.get("need_scores") and not self.big_wanted(state, now))
-            if now < night["until"] - NIGHT_FINISH and not looked:
+            if now < night["until"] - night.get("finish", NIGHT_FINISH) and not looked:
                 return False
             if self.harvest_running():
                 self.harvest_stop()               # скачанное сохраняется; новые фото подхватит сканирование

@@ -2927,7 +2927,7 @@ class SmartModeTests(unittest.TestCase):
         self.assertEqual(time.localtime(night["until"])[3:5], (7, 0))
         self.spin(12)
         self.ran.clear()
-        store.put("night", {**store.get("night"), "stage": "look", "until": time.time() + 60})
+        store.put("night", {**store.get("night"), "stage": "look", "until": time.time() + 60, "finish": 3600})
         self.spin(3)
         self.assertEqual(self.ran[0], "train")
         report = self.panel.night_info()
@@ -2940,13 +2940,31 @@ class SmartModeTests(unittest.TestCase):
         evening = store.get("model")
         with mock.patch.object(self.panel, "night_quality", side_effect=[(None, 0.9), (None, 0.8), (None, 0.9)]):
             self.panel.night_toggle({"hour": 7})
-            store.put("night", {**store.get("night"), "stage": "look", "until": time.time() + 60})
+            store.put("night", {**store.get("night"), "stage": "look", "until": time.time() + 60, "finish": 3600})
             self.spin(1)
             kept = store.get("night_model")
             self.assertEqual(store.get("night")["stage"], "train")
             self.spin(2)
         self.assertEqual((store.get("model")["stamp"], kept["stamp"]), (evening["stamp"],) * 2)
         self.assertIn("оставил вечернюю", self.panel.night_info()["text"])
+
+    def test_day_does_not_look_again_at_photos_colab_has_seen(self):
+        store = self.app.store
+        targets = lambda: APP.phone_vector_targets(store)[1]
+        some = list(targets())[:2]
+        self.assertEqual(len(some), 2)
+        with store.db:
+            store.db.executemany("INSERT INTO photo_vectors VALUES(?,?,?)", [(h, b"12", "m") for h in some])
+        store.put("model", {**store.get("model"), "emb": {"share": 0.5, "both": {"w": 0.5, "share": 0.5}}})
+        self.assertFalse(set(some) & set(targets()))             # днём хватает мнения сильной нейросети
+        store.put("night", {"stage": "look"})
+        self.assertTrue(set(some) <= set(targets()))             # ночью нужно второе
+
+    def test_night_trial_is_short(self):
+        self.panel.night_toggle({"hour": "0"})
+        night = self.app.store.get("night")
+        self.assertAlmostEqual(night["until"] - time.time(), 1200, delta=5)
+        self.assertEqual(night["finish"], 600)
 
     def test_night_can_be_stopped(self):
         self.panel.night_toggle({"hour": 6})
