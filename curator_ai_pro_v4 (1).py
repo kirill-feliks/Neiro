@@ -4428,7 +4428,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 .gridbox .g{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
 .gridbox .g div{position:relative;border:3px solid transparent;border-radius:10px;overflow:hidden;background:#141a29}
 .gridbox .g div.on{border-color:#35d49a}.gridbox .g img{width:100%;height:30vh;object-fit:cover;border-radius:0;display:block}
-#bgrid .g div.on::after{content:"✅"!important}.gridbox .g div.on::after{content:"❤";position:absolute;right:6px;top:4px;font-size:22px}
+#bgrid .g div.on::after{content:"✅"!important}#cgrid .g div.on::after{content:"✏️"!important}.gridbox .g div.on::after{content:"❤";position:absolute;right:6px;top:4px;font-size:22px}
 .gridbox .bar{position:sticky;bottom:0;background:#0b0f19;padding:8px 0;display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .tabs{display:flex;gap:6px;overflow:auto;padding:2px 0}.tabs button{padding:8px 12px;white-space:nowrap;font-size:13px}
 #sgrid .g b{position:absolute;right:0;bottom:0;padding:8px 12px;font-size:24px;line-height:1;background:#0b0f19aa;border-radius:12px 0 0 0;cursor:pointer}
