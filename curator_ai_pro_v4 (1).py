@@ -4513,6 +4513,8 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 .tabs:empty{display:none}.tabs button.sel{background:#175c3b}
 #wgrid.over img,#wgrid.over #w_refs,#wgrid.over [data-w]{display:none}#wgrid.over #w_info{font-size:18px;line-height:1.5;color:#e8eefc!important;margin:24px 8px!important}#w_now{width:100%;height:42vh;object-fit:contain}#w_refs{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:6px 0}
 #w_refs div{position:relative}#w_refs img{width:100%;height:22vh;object-fit:contain}#w_refs i{position:absolute;left:4px;top:4px;background:#0b0f19cc;border-radius:8px;padding:2px 6px;font-style:normal;font-size:13px}
+#f_cells{grid-template-columns:1fr 1fr}#f_cells p{display:grid;grid-template-columns:repeat(4,1fr);margin:0}#f_cells p b{text-align:center;padding:9px 0;font-size:20px;opacity:.4;cursor:pointer}
+#f_cells p b.me{opacity:1;background:#175c3b;border-radius:8px}#f_cells div i{top:5px;bottom:auto}
 #zoom{display:none;position:fixed;inset:0;background:#000e;z-index:60}#zoom img{width:100%;height:100%;object-fit:contain}
 #sgrid .g u.got{top:36px;font-size:13px;background:#175c3b;color:#fff}#sgrid .g div[data-state=have]{opacity:.65}#sgrid .g div.on::after{content:none!important}
 .sin{width:100%;background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:12px;padding:12px;font-size:15px}
@@ -4540,6 +4542,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <button id="best_pick" class="yes" style="width:100%;margin-top:8px">⬇ Лучшие фото: нажал и скачал</button>
 <button id="l_open" class="yes" style="width:100%;margin-top:8px">🎓 Урок: 40 фото, на которых модель учится лучше всего</button>
 <button id="w_open" style="width:100%;margin-top:8px">⚖ Сравнение: точный балл новым фото</button>
+<button id="f_open" style="width:100%;margin-top:8px">🆕 Новые фото: посмотреть и исправить оценки</button>
 <button id="d_open" style="width:100%;margin-top:8px">📥 Скачанные фото</button>
 <button id="c_open" style="width:100%;margin-top:8px">🔍 Перепроверить мои оценки (делает умнее)</button></div>
 <div class="row one"><button id="auto_mode" class="yes">🔁 Авто-цикл: вы оцениваете, остальное сама</button></div>
@@ -4567,6 +4570,8 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="bar"><label style="grid-column:1/3;font-size:13px"><input type="checkbox" id="b_bad"> Нескачанные = 👎 (вкус учится быстрее)</label>
 <button id="b_all">⬇ Скачать все</button><button id="b_close">✖ Закрыть</button>
 <button id="b_ok" class="yes" style="grid-column:1/3">Дальше</button></div></div>
+<div id="fgrid" class="gridbox"><div id="f_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="f_cells"></div>
+<div class="bar"><button id="f_close" style="grid-column:1/3">✖ Закрыть</button></div></div>
 <div id="dgrid" class="gridbox"><div id="d_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="d_cells"></div>
 <div class="bar"><button id="d_close" style="grid-column:1/3">✖ Закрыть</button></div></div>
 <div id="wgrid" class="gridbox"><div id="w_info" style="color:#93a0bb;margin:4px 2px"></div>
@@ -4952,6 +4957,17 @@ async function versusGo(answer){if(versusBusy)return;versusBusy=true;try{const r
  catch(e){$('w_info').textContent='Ошибка связи. Нажмите ещё раз.'}finally{versusBusy=false}}
 for(const [n,on] of [['w_open',false],['l_open',true]])$(n).onclick=()=>{lessonOn=on;versusId=0;$('wgrid').style.display='block';versusGo('')};$('w_close').onclick=()=>{$('wgrid').style.display='none';call('/next',{mode})};
 document.querySelectorAll('[data-w]').forEach(b=>{b.onclick=()=>versusGo(b.dataset.w)});
+let freshNext=0,freshBusy=false;const freshMarks={wow:'🔥',like:'👍',mid:'👌',bad:'👎'};
+async function freshGo(first){if(freshBusy||freshNext===null)return;freshBusy=true;try{const r=await api('/recent',{from:freshNext});freshNext=r.next;if(first)$('f_cells').textContent='';
+  r.items.forEach(x=>{const d=document.createElement('div'),im=document.createElement('img'),i=document.createElement('i'),p=document.createElement('p');im.loading='lazy';im.src='/img?t='+T+'&id='+x.id+'&s=360';
+   im.onclick=()=>{$('zoom').firstChild.src='/img?t='+T+'&id='+x.id;$('zoom').style.display='block'};i.textContent=x.score!==null?'модель: '+x.score:x.mine?'оценено вами':'ещё без балла';
+   const mark=m=>[...p.children].forEach(b=>b.classList.toggle('me',b.dataset.f===m));
+   for(const k in freshMarks){const b=document.createElement('b');b.dataset.f=k;b.textContent=freshMarks[k];b.onclick=async()=>{try{const a=await api('/recentrate',{id:x.id,answer:k});mark(a.mine);if(a.msg)$('f_info').textContent=a.msg}catch(e){$('f_info').textContent='Ошибка связи. Нажмите ещё раз.'}};p.appendChild(b)}
+   mark(x.mine);d.append(im,i,p);$('f_cells').appendChild(d)});
+  if(first)$('f_info').textContent=r.items.length?'Свежие сверху. 🔥 лучше лайка, 👍 нравится, 👌 нормально, 👎 нет. Ещё раз по той же: отменить.':'Новых фото пока нет.';
+  if(!r.items.length&&freshNext!==null)setTimeout(()=>freshGo(false),50)}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{freshBusy=false}}
+$('f_open').onclick=()=>{freshNext=0;$('fgrid').style.display='block';freshGo(true)};$('f_close').onclick=()=>{$('fgrid').style.display='none';call('/next',{mode})};
+$('fgrid').addEventListener('scroll',()=>{const g=$('fgrid');if(g.scrollTop+g.clientHeight>g.scrollHeight-900)freshGo(false)});
 let savedNext=0,savedBusy=false;
 async function savedGo(first){if(savedBusy||savedNext===null)return;savedBusy=true;try{const r=await api('/saved',{from:savedNext});savedNext=r.next;
   if(first)$('d_cells').textContent='';r.items.forEach(id=>{const d=document.createElement('div'),im=document.createElement('img');im.loading='lazy';im.src='/img?t='+T+'&id='+id+'&s=360';d.appendChild(im);
@@ -5110,6 +5126,7 @@ class Panel:
         self.smart_on, self.smart_note = bool(app.store.get("smart_on", False)), ""
         self.last_user, self.best_items = 0.0, {}
         self.saved_items = {}                 # сетка «Скачанные»
+        self.recent_items = {}                # сетка «Новые фото»
         self.lesson_on, self.best_opened = False, time.time()
         self.versus, self.versus_queue, self.versus_refs = {}, [], None    # режим «Сравнение»
         self.check_items = {}                 # сетка «Перепроверить мои оценки»
@@ -6195,6 +6212,53 @@ class Panel:
                 out.append(self.grid_serial)
         return {"items": out, "next": at + 30 if len(rows) == 30 else None,
                 "total": db.execute("SELECT COUNT(*) FROM best_copies").fetchone()[0]}
+
+    def recent_photos(self, data):
+        """Недавно появившиеся фото, новые первыми: балл модели и ваша оценка, которую можно поставить или исправить."""
+        at = data.get("from") if isinstance(data.get("from"), int) and data["from"] > 0 else 0
+        db, service = self.app.store.db, tuple(excluded_prefixes(self.app))
+        if not at:
+            self.recent_items = {}
+        rows = db.execute("SELECT path,size,mtime,feats,dhash,w,h FROM photos WHERE feats IS NOT NULL AND ver=? "
+                          "ORDER BY mtime DESC,path LIMIT 30 OFFSET ?", (FEATURE_VERSION, at)).fetchall()
+        shown, out = {i["dhash"] for i in self.recent_items.values()}, []
+        for path, size, mtime, blob, hsh, w, h in rows:
+            if path.startswith(service) or int(hsh, 16) in shown or not Path(path).is_file():
+                continue
+            shown.add(int(hsh, 16))
+            mine = db.execute("SELECT score FROM ratings WHERE dhash=? ORDER BY ts DESC", (hsh,)).fetchone()
+            guess = self.scores.get(path)
+            self.grid_serial += 1
+            self.recent_items[self.grid_serial] = {"path": path, "key": file_key(size, mtime, path), "blob": blob,
+                                                   "dhash": int(hsh, 16), "w": w, "h": h, "score": guess and guess[0]}
+            out.append({"id": self.grid_serial, "score": round(guess[0], 1) if guess else None,
+                        "mine": self.recent_mark(mine[0]) if mine else ""})
+        return {"items": out, "next": at + 30 if len(rows) == 30 else None}
+
+    def recent_mark(self, score):
+        return "wow" if score >= 9.5 else "like" if score >= STRONG_PLUS else "bad" if score <= STRONG_MINUS else "mid"
+
+    def recent_rate(self, data):
+        """Поставить или исправить оценку. Та же кнопка ещё раз возвращает то, что было до правки."""
+        item, answer = self.recent_items.get(data.get("id")), data.get("answer")
+        if item is None or answer not in self.VERSUS:
+            return {"mine": "", "msg": "Список устарел, откройте его заново."}
+        db = self.app.store.db
+        if item.get("_mine") == answer:
+            with db:
+                db.execute("DELETE FROM ratings WHERE fkey=?", (item["key"],))
+                db.executemany("INSERT OR REPLACE INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)", item["_was"])
+            item["_mine"] = ""
+            self.dirty = True
+            was = item["_was"][0][3] if item["_was"] else None
+            return {"mine": self.recent_mark(was) if was is not None else "", "msg": "Отменено."}
+        item["_prior"] = prior_ratings(db, item)
+        item.setdefault("_was", item["_prior"])
+        add_rating(self.app.store, item, item["path"], self.VERSUS[answer], self.session, item["score"], "manual")
+        item["_mine"] = answer
+        self.dirty = True
+        self.autotrain()
+        return {"mine": answer, "msg": ""}
 
     def recheck(self, data):
         """Сетка сомнительных оценок. Показанные и не изменённые считаются подтверждёнными и не возвращаются."""
@@ -7798,7 +7862,7 @@ def serve(app, args):
                         wanted = int(q.get("id", 0))
                         item = (panel.items.get(wanted) or panel.grid_items.get(wanted)
                                 or panel.best_items.get(wanted) or panel.check_items.get(wanted) or panel.saved_items.get(wanted)
-                                or panel.versus.get(wanted))
+                                or panel.versus.get(wanted) or panel.recent_items.get(wanted))
                         path = item["path"] if item else None
                     side = 360 if q.get("s") == "360" else 1000          # миниатюры сетки меньше
                     if not path:
@@ -7862,7 +7926,7 @@ def serve(app, args):
                        "/folder": panel.folder,
                        "/grid": panel.grid, "/gridsave": panel.grid_save, "/gridundo": panel.grid_undo,
                        "/best": panel.best_grid, "/bestsave": panel.best_download, "/grab": panel.grab,
-                       "/smart": panel.smart_config, "/versus": panel.versus_step, "/saved": panel.saved_photos, "/recheck": panel.recheck, "/flip": panel.flip,
+                       "/smart": panel.smart_config, "/versus": panel.versus_step, "/recent": panel.recent_photos, "/recentrate": panel.recent_rate, "/saved": panel.saved_photos, "/recheck": panel.recheck, "/flip": panel.flip,
                        "/favtags": panel.fav_tags, "/tagfav": panel.tag_fav}
             outside = {"/site": site.show, "/sitemore": site.more, "/sitelike": site.like, "/sitestate": site.states}   # сеть: без общего замка
             actions.update(outside)

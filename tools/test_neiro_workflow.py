@@ -3039,6 +3039,29 @@ class SmartModeTests(unittest.TestCase):
         panel.pilot_toggle({})
         self.assertFalse(panel.smart_on or panel.smart_info().get("pilot"))
 
+    def test_new_photos_are_listed_first_and_scores_can_be_corrected(self):
+        db, panel = self.app.store.db, self.panel
+        panel.start("scores")
+        with db:
+            db.execute("UPDATE photos SET mtime=mtime+99999 WHERE path=(SELECT path FROM photos WHERE dhash NOT IN "
+                       "(SELECT dhash FROM ratings) ORDER BY path LIMIT 1)")
+        newest = db.execute("SELECT path FROM photos ORDER BY mtime DESC").fetchone()[0]
+        items = panel.recent_photos({})["items"]
+        first = items[0]
+        self.assertEqual((panel.recent_items[first["id"]]["path"], first["mine"]), (newest, ""))
+        count = lambda: db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        before = count()
+        self.assertEqual(panel.recent_rate({"id": first["id"], "answer": "wow"})["mine"], "wow")
+        self.assertEqual(panel.recent_rate({"id": first["id"], "answer": "bad"})["mine"], "bad")    # передумали
+        self.assertEqual(count(), before + 1)
+        self.assertEqual(panel.recent_rate({"id": first["id"], "answer": "bad"})["mine"], "")       # отменили
+        self.assertEqual(count(), before)
+        old = next(x for x in items if x["mine"])                # уже оценённое тоже можно исправить и вернуть
+        other = "bad" if old["mine"] != "bad" else "like"
+        self.assertEqual(panel.recent_rate({"id": old["id"], "answer": other})["mine"], other)
+        self.assertEqual(panel.recent_rate({"id": old["id"], "answer": other})["mine"], old["mine"])
+        self.assertEqual(count(), before)
+
     def test_night_can_be_stopped(self):
         self.panel.night_toggle({"hour": 6})
         self.assertTrue(self.panel.night_info()["on"])
