@@ -2974,6 +2974,48 @@ class SmartModeTests(unittest.TestCase):
         self.app.store.put("lessons", [{"ts": 1, "top": [20, 30], "new": [n, 10]} for n in (4, 2)])
         self.assertEqual(self.panel.lesson_new(), 10)
 
+    def test_copy_of_a_liked_photo_is_not_offered_again(self):
+        """Тот же кадр под другим именем (скачан с другого сайта) не должен вернуться в «Лучшие»."""
+        page = self.panel.best_grid({})["items"]
+        item = self.panel.best_items[page[0]["id"]]
+        with self.app.store.db as db:
+            db.execute("INSERT INTO ratings VALUES('other',?,?,9,?,1,1,NULL,'manual',?)",
+                       (f"{item['dhash'] ^ 1:016x}", "/elsewhere.jpg", b"", APP.FEATURE_VERSION))
+        shown = [self.panel.best_items[x["id"]]["path"] for x in self.panel.best_grid({})["items"]]
+        self.assertNotIn(item["path"], shown)
+
+    def test_seen_but_not_downloaded_photos_are_remembered_as_weak_hints(self):
+        self.panel.start("scores")
+        db = self.app.store.db
+        ids = [x["id"] for x in self.panel.best_grid({})["items"]]
+        items = [self.panel.best_items[i] for i in ids]
+        self.panel.best_grid({"shown": []})                      # новая страница, первая ушла без просмотра
+        ids = [x["id"] for x in self.panel.best_grid({})["items"]]
+        items = [self.panel.best_items[i] for i in ids]
+        ratings = db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        self.panel.grab({"id": ids[0]})
+        self.panel.best_opened -= 10
+        self.panel.best_grid({"shown": ids})
+        seen = APP.ignored_photos(self.app.store)
+        self.assertEqual(set(seen), {i["dhash"] for i in items[1:]} - {items[0]["dhash"]})
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], ratings + 1)   # это не оценки
+        page = [x["id"] for x in self.panel.best_grid({})["items"]]
+        self.panel.best_grid({"shown": page})                    # промелькнула меньше чем за 4 секунды
+        self.assertEqual(APP.ignored_photos(self.app.store), seen)
+
+    def test_ignored_photos_pull_similar_ones_down(self):
+        import numpy as np
+        rng = np.random.default_rng(1)
+        X = rng.normal(size=(90, 6))
+        y = np.where(X[:, 0] > 0, 9.0, 1.0)
+        spot = np.array([2.0, 3.0, 0, 0, 0, 0])
+        vectors = {n: (spot + rng.normal(size=6) * 0.1) for n in range(1000, 1020)}
+        fit = lambda ignored: APP.head_state(X, y, np.ones(90), list(range(90)), 1.0, None, vectors, ignored)
+        score = lambda s: float((spot - s["mean"]) / np.array(s["std"]) @ s["w"] + s["bias"])
+        plain, taught = fit(()), fit(list(vectors))
+        self.assertLess(score(taught), score(plain))
+        self.assertEqual(taught["n"], 90)
+
     def test_night_can_be_stopped(self):
         self.panel.night_toggle({"hour": 6})
         self.assertTrue(self.panel.night_info()["on"])

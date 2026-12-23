@@ -70,6 +70,7 @@ except Exception:                       # без них просто остаё�
     pass
 STRONG_PLUS, STRONG_MINUS = 7.5, 3.5
 LESSON_TOP, LESSON_NEW = 30, 10     # урок: лучшие по мнению модели + непохожие на всё оценённое (состав выбран опытом)
+IGNORED_SCORE, IGNORED_WEIGHT = 3.0, 0.3      # увидели в «Лучших» и не скачали: слабое «не совсем» (числа из опыта)
 LIKE_LINE = 5.5                # граница «нравится» для метрики точности
 DUP_DISTANCE = 6               # сколько бит dhash могут отличаться у дубля
 MIN_RATINGS = 12               # минимум оценок для первой модели
@@ -239,6 +240,7 @@ CREATE INDEX IF NOT EXISTS photos_key ON photos(size, mtime);
 CREATE TABLE IF NOT EXISTS ratings(
     fkey TEXT PRIMARY KEY, dhash TEXT, path TEXT, score REAL, feats BLOB,
     session INTEGER, ts REAL, pred REAL, origin TEXT, ver INTEGER);
+CREATE TABLE IF NOT EXISTS ignored(dhash TEXT PRIMARY KEY, ts REAL);
 CREATE TABLE IF NOT EXISTS offered(fkey TEXT PRIMARY KEY, kind TEXT, ts REAL);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS vision_embeddings(
@@ -1426,14 +1428,31 @@ def head_rows(X, mean, marks, gamma):
     return K, square
 
 
-def head_state(X, yy, ww, hashes, lam, kern):
-    """Обучить участника на всех оценках с уже выбранными настройками."""
+def ignored_photos(store):
+    """Отпечатки фото, которые вы видели в «Лучших», но не скачали и не оценили. Новые первыми."""
+    return [int(r[0], 16) for r in store.db.execute(
+        "SELECT dhash FROM ignored WHERE dhash NOT IN (SELECT dhash FROM ratings WHERE dhash IS NOT NULL) "
+        "ORDER BY ts DESC LIMIT 3000")] if store is not None else []
+
+
+def head_state(X, yy, ww, hashes, lam, kern, vectors=None, ignored=()):
+    """Обучить участника на всех оценках с уже выбранными настройками.
+
+    Увиденное, но не скачанное участвует только здесь: на проверку точности оно не влияет."""
     import numpy as np
+    rated = len(X)
+    # не больше трети от настоящих оценок, чтобы догадки не перевесили ваши ответы
+    weak = [h for h in ignored if h in vectors and vectors[h].shape == X[0].shape][:rated // 3] if ignored else []
+    if weak:
+        X = np.concatenate([X, np.stack([vectors[h] for h in weak]).astype(np.float64)])
+        ww = np.concatenate([ww, np.full(len(weak), IGNORED_WEIGHT * float(np.median(ww)))])
+        yy = np.concatenate([yy, np.full(len(weak), IGNORED_SCORE)])
+        hashes = list(hashes) + weak
     mean, std = X.mean(0), np.maximum(X.std(0), 1e-6)
     coef, bias = _ridge_np(np.clip((X - mean) / std, -4, 4), yy, ww, lam)
     state = {"w": [round(float(v), 6) for v in coef], "bias": round(bias, 6),
              "mean": [round(float(v), 6) for v in mean], "std": [round(float(v), 6) for v in std],
-             "lam": lam, "n": len(X)}
+             "lam": lam, "n": rated}
     if kern:
         marks = kernel_marks(yy, kern["count"])
         K, square = head_rows(X, mean.astype(np.float32), marks, kern["gamma"])
@@ -1461,7 +1480,7 @@ def best_share(base, opinion, y, wt, ids):
     return share, errors[share], errors[0.0]
 
 
-def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=None):
+def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=None, ignored=()):
     """Участник «нейросеть видит фото»: линейная часть + «островки вкуса» (ядро RBF).
 
     Настройки и доля выбираются на строгой проверке (серия целиком в одном фолде), поэтому узнавание
@@ -1525,7 +1544,7 @@ def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=No
             pred = ((1 - kern["mix"]) * pred
                     + kern["mix"] * kernel_blind(*rows, yy, ww, fold, used, (kern["lam"],))[kern["lam"]])
         plain = {i: float(p) for i, p in zip(have, pred)}
-    state = {**head_state(X, yy, ww, [samples[i][3] for i in have], lam, kern), "share": share}
+    state = {**head_state(X, yy, ww, [samples[i][3] for i in have], lam, kern, vectors, ignored), "share": share}
     return {"state": state, "strict": own, "plain": plain}
 
 
@@ -1566,7 +1585,7 @@ def refresh_heads(store):
         kern = {k: old["kern"][k] for k in ("gamma", "lam", "mix", "count")} if old.get("kern") else None
         state = head_state(np.stack([vectors[r[3]] for r in rows]).astype(np.float64),
                            np.asarray([r[1] for r in rows]), np.asarray([r[2] for r in rows]),
-                           [r[3] for r in rows], old["lam"], kern)
+                           [r[3] for r in rows], old["lam"], kern, vectors, ignored_photos(store))
         data[key] = {**state, "share": old["share"], **({"both": old["both"]} if old.get("both") else {})}
         done = True
     if not done:
@@ -1821,7 +1840,8 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
         try:
             if store is not None:
                 loader(store)
-            found = emb_fit(samples, y, wt, folds, used, quick, before_emb, vectors=vectors) if k >= 2 else None
+            found = emb_fit(samples, y, wt, folds, used, quick, before_emb, vectors=vectors,
+                            ignored=ignored_photos(store)) if k >= 2 else None
             if found:
                 members[key] = found
                 if verbose:
@@ -5082,7 +5102,7 @@ class Panel:
         self.smart_on, self.smart_note = bool(app.store.get("smart_on", False)), ""
         self.last_user, self.best_items = 0.0, {}
         self.saved_items = {}                 # сетка «Скачанные»
-        self.lesson_on = False
+        self.lesson_on, self.best_opened = False, time.time()
         self.versus, self.versus_queue, self.versus_refs = {}, [], None    # режим «Сравнение»
         self.check_items = {}                 # сетка «Перепроверить мои оценки»
         try:
@@ -5786,10 +5806,15 @@ class Panel:
     # ── «Выбрать и скачать лучшие» ──
     def best_grid(self, data):
         """Следующая страница лучших новых фото. Показанное на прошлой странице больше не повторяется."""
+        looked = time.time() - self.best_opened >= 4      # промелькнувшая страница ни о чём не говорит
         for shown in data.get("shown") or []:
             item = self.best_items.get(shown) if isinstance(shown, int) else None
             if item is not None:
                 remember_shown(self.app.store, item)
+                if looked and self.scores and not item.get("_grabbed"):
+                    with self.app.store.db as db:
+                        db.execute("INSERT OR REPLACE INTO ignored VALUES(?,?)", (f"{item['dhash']:016x}", time.time()))
+        self.best_opened = time.time()
         self.best_items = {}
         learned = bool(self.model and self.scores)
         copied = {r[0] for r in self.app.store.db.execute("SELECT src_path FROM best_copies")}
@@ -5817,7 +5842,7 @@ class Panel:
         more = bool(pool)
         pool = sorted((i for i in pool if i["score"] >= line), key=lambda i: -i["score"])
         series, calib = [], self.model.d.get("calib") if learned else None
-        taken, out = HashIndex(disliked_hashes(self.app.store)), []
+        taken, out = HashIndex(rated_hashes(self.app.store)), []     # оценённое и его копии больше не предлагаем
         for item in pool:
             if len(out) >= 12:
                 break
