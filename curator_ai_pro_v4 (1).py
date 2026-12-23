@@ -5681,6 +5681,8 @@ class Panel:
         now_counts = self.night_counts()
         lines = [f"🌅 Ночь закончена. Нейросети посмотрели фото: {max(0, now_counts['seen'] - night['seen'])}, "
                  f"новых найдено: {max(0, now_counts['photos'] - night['photos'])}."]
+        if now_counts["photos"] <= night["photos"]:
+            lines.append("Почему нет новых: " + (self.harvest_last or self.smart_note or "сбор не запускался."))
         if stage == "back":
             lines.append("Новое обучение не получилось лучше, оставил вечернюю модель. " + night.get("why", ""))
         elif old is not None and new is not None:
@@ -5983,7 +5985,7 @@ class Panel:
         fresh, total = [], LESSON_TOP + LESSON_NEW
         if rows is not None:
             total -= len(rows)
-            fresh = take(self.unfamiliar(pool), max(0, LESSON_NEW - sum(r[2] == "new" for r in rows)), "new")
+            fresh = take(self.unfamiliar(pool), max(0, self.lesson_new() - sum(r[2] == "new" for r in rows)), "new")
             pool = [i for i in pool if i["path"] in self.scores]
         best = take(sorted(pool, key=lambda i: -i["score"]), max(0, total - len(fresh)), "top")
         while best or fresh:                      # незнакомые идут вперемешку, примерно каждое четвёртое
@@ -6018,6 +6020,13 @@ class Panel:
     # ── «Урок»: модель сама выбирает фото, до ответа записывает догадку, в конце учится и показывает, сколько угадала ──
     def lesson_rows(self):
         return self.app.store.get("lesson") or []
+
+    def lesson_new(self):
+        """Сколько незнакомых фото дать: если они раз за разом не нравятся, почти все места отдаём лучшим."""
+        good = total = 0
+        for lesson in (self.app.store.get("lessons") or [])[-4:]:
+            good, total = good + lesson["new"][0], total + lesson["new"][1]
+        return min(3, LESSON_NEW) if total >= 20 and good <= total * 0.1 else LESSON_NEW
 
     def lesson_wait(self):
         """Почему урок сейчас нельзя вести (или пусто)."""
@@ -7782,7 +7791,7 @@ def serve(app, args):
         """«Умный режим» живёт в панели, а не в странице: браузер можно закрыть."""
         while not stopping.wait(SMART_TICK):
             with lock:
-                if stopping.is_set() or not (panel.smart_on or panel.smart_get().get("once")):
+                if stopping.is_set() or not (panel.smart_on or panel.smart_get().get("once") or panel.night().get("stage")):
                     continue
                 try:
                     panel.status({"tags_rev": panel.tags_rev})

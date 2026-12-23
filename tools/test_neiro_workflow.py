@@ -2933,6 +2933,7 @@ class SmartModeTests(unittest.TestCase):
         report = self.panel.night_info()
         self.assertFalse(report["on"])
         self.assertIn("Угадывает ваш вкус вслепую", report["text"])
+        self.assertIn("Почему нет новых: ", report["text"])
         self.assertFalse(self.panel.smart_on)                    # вернулось, как было вечером
 
     def test_night_keeps_the_evening_model_when_training_got_worse(self):
@@ -2965,6 +2966,13 @@ class SmartModeTests(unittest.TestCase):
         night = self.app.store.get("night")
         self.assertAlmostEqual(night["until"] - time.time(), 1200, delta=5)
         self.assertEqual(night["finish"], 600)
+
+    def test_lessons_show_fewer_unfamiliar_photos_when_they_are_disliked(self):
+        self.assertEqual(self.panel.lesson_new(), 10)
+        self.app.store.put("lessons", [{"ts": 1, "top": [20, 30], "new": [n, 10]} for n in (1, 0, 0)])
+        self.assertEqual(self.panel.lesson_new(), 3)
+        self.app.store.put("lessons", [{"ts": 1, "top": [20, 30], "new": [n, 10]} for n in (4, 2)])
+        self.assertEqual(self.panel.lesson_new(), 10)
 
     def test_night_can_be_stopped(self):
         self.panel.night_toggle({"hour": 6})
