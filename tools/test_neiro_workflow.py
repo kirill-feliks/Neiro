@@ -3016,6 +3016,29 @@ class SmartModeTests(unittest.TestCase):
         self.assertLess(score(taught), score(plain))
         self.assertEqual(taught["n"], 90)
 
+    def test_autopilot_puts_the_best_new_photos_into_a_folder(self):
+        store, panel = self.app.store, self.panel
+        panel.start("scores")
+        rated = {r[0] for r in store.db.execute("SELECT path FROM ratings")}
+        ratings = store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        self.assertEqual(panel.auto_pick(), 0)                   # выключен: ничего не копирует
+        with mock.patch.multiple(APP, AUTO_PICK=3, SERIES_SIMILAR=2.0, AUTO_PICK_FROM=5, AUTO_PICK_TOP=60), mock.patch.object(APP, "MIN_BEST_QUALITY", -1):
+            self.assertIn("негде искать", panel.pilot_toggle({}))
+            files = sorted(self.app.best_dir.glob("Авто */*"))
+            self.assertTrue(0 < len(files) <= 3)
+            self.assertEqual(len(store.get("auto_picked")), len(files))
+            source = next(p for p in panel.scores if Path(p).read_bytes() == files[0].read_bytes())
+            self.assertNotIn(source, rated)
+            self.assertEqual(panel.auto_pick(), 0)               # раз в день
+            panel.smart_set(pick_ts=0)
+            panel.auto_pick()
+            again = store.get("auto_picked")
+            self.assertEqual(len(again), len(set(again)))        # уже отложенное не повторяется
+        self.assertEqual(store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], ratings)   # это не лайки
+        self.assertTrue(panel.smart_info()["pilot"])
+        panel.pilot_toggle({})
+        self.assertFalse(panel.smart_on or panel.smart_info().get("pilot"))
+
     def test_night_can_be_stopped(self):
         self.panel.night_toggle({"hour": 6})
         self.assertTrue(self.panel.night_info()["on"])

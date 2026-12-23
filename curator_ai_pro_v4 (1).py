@@ -105,6 +105,8 @@ SMART_FREE_GB = 5              # меньше свободного места: �
 SMART_FULL_NEW = 60            # новых оценок для полного обучения
 SMART_FULL_HOURS = 2           # и не чаще этого
 VEC_DAY = 200                  # днём ради меньшего числа оценённых фото просмотр не запускается
+AUTO_PICK, AUTO_PICK_HOURS, AUTO_PICK_TOP = 30, 20, 3   # автопилот: сколько фото, раз в сколько часов, из верхних N%
+AUTO_PICK_FROM = 200           # пока оценённых моделью фото меньше, «верхние 3%» ничего не значат
 NIGHT_FINISH = 3600            # за сколько секунд до утра ночь переходит к полному обучению
 SMART_QUIET = 180              # сек без действий: можно менять рейтинг, пока открыты «Лучшие»
 BIG_TOP = 1000                 # сильная нейросеть смотрит оценённые фото и столько лучших новых
@@ -4519,7 +4521,8 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="row one"><b>ИСТОЧНИК</b>
 <div id="source_label" style="color:#93a0bb">загрузка…</div></div>
 <div class="row one"><select id="focus"></select></div>
-<div class="card"><div class="row"><button id="n_btn">🌙 Ночная учёба</button>
+<div class="card"><button id="p_btn" style="width:100%;margin-bottom:8px">🤖 Автопилот</button>
+<div class="row"><button id="n_btn">🌙 Ночная учёба</button>
 <select id="n_hour" aria-label="До какого часа"><option value="0">проверка, 20 минут</option><option value="5">до 5:00</option><option value="6">до 6:00</option><option value="7" selected>до 7:00</option><option value="8">до 8:00</option><option value="9">до 9:00</option><option value="10">до 10:00</option></select></div>
 <div id="n_text" style="font-size:14px;color:#9be7a5;margin:6px 2px;white-space:pre-line"></div>
 <button id="smart_btn" style="width:100%">🧠 Умный режим</button>
@@ -4745,6 +4748,7 @@ async function poll(){
    $('h_state').textContent=d.harvest&&d.harvest.text?(d.harvest.running?'🌐 ':'')+d.harvest.text:'';
    $('c_state').textContent=d.circle||'';
    if(d.night){$('n_btn').textContent=d.night.on?'🌙 Остановить ночь':'🌙 Ночная учёба';$('n_btn').className=d.night.on?'yes on':'';$('n_hour').disabled=d.night.on;$('n_text').textContent=d.night.text}
+   if(d.smart){$('p_btn').textContent='🤖 Автопилот: '+(d.smart.pilot?'ВКЛ':'ВЫКЛ, нажмите');$('p_btn').className=d.smart.pilot?'yes on':''}
    if(d.smart){$('smart_btn').textContent='🧠 Умный режим: '+(d.smart.on?'ВКЛ':'ВЫКЛ, нажмите');$('smart_btn').className=d.smart.on?'yes on':'';smartShow(d.smart)}
    $('big_btn').style.display=d.big?'none':''; 
    $('procs').textContent=d.running?('⏳ Сейчас: '+d.running+(d.waiting&&d.waiting.length?' · дальше по очереди: '+d.waiting.join(', '):'')):'Процессов нет — всё свободно';
@@ -4996,6 +5000,7 @@ $('b_all').onclick=()=>bestGo('/bestsave',{chosen:bestShown,shown:bestShown});
 $('b_ok').onclick=()=>{if(bestMore)bestAll=true;const bad=$('b_bad').checked;bestGo(bad?'/bestsave':'/best',{shown:bestShown,rest_bad:bad})};
 $('grab_btn').onclick=()=>{if(!cur)return;const c=cur;grabIt(c.id,r=>{$('msg').textContent=r.msg;
  if(cur===c&&r.on!==null)$('grab_btn').textContent=r.on?'✅ Скачано (нажмите, чтобы отменить)':'⬇ Скачать это фото'})};
+$('p_btn').onclick=async()=>{await smartSend(false);call('/act',{mode,act:'pilot-toggle',links:$('h_links').value})};
 $('n_btn').onclick=()=>call('/act',{mode,act:'night-toggle',hour:$('n_hour').value,links:$('h_links').value});
 $('smart_btn').onclick=()=>call('/act',{mode,act:'smart-toggle',links:$('h_links').value});
 $('autotrain_btn').onclick=()=>call('/act',{mode,act:'autotrain-toggle'});
@@ -5453,6 +5458,67 @@ class Panel:
         return ("Умный режим включён. Ставьте лайки; когда захотите, нажмите «⬇ Лучшие фото: нажал и скачал». "
                 "Держите телефон на зарядке и Wi-Fi, Termux не закрывайте.")
 
+    # ── «Автопилот»: умный режим + раз в день лучшие новые фото сами ложатся в отдельную папку ──
+    def pilot_toggle(self, data):
+        on = not (self.smart_on and self.smart_get().get("pilot"))
+        self.smart_set(pilot=on)
+        if on != self.smart_on:
+            self.smart_toggle(data)
+        if not on:
+            return "Автопилот выключен. Отобранные фото остались в папке."
+        self.auto_pick()
+        ready = "http" in self.smart_settings()["links"] or self.tag_list
+        return ("🤖 Автопилот включён: ищу, качаю, оцениваю, учусь и раз в день откладываю лучшие новые фото. "
+                + ("Держите телефон на зарядке и Wi-Fi, Termux не закрывайте." if ready else
+                   "⚠ Вставьте ссылки на теги или сайты в поле ниже: без них мне негде искать."))
+
+    def auto_pick(self):
+        """Скопировать лучшие новые фото в NEIRO_Best/Авто <дата>. Это не лайки: оценку им по-прежнему ставите вы."""
+        state, store, now = self.smart_get(), self.app.store, time.time()
+        if not (self.smart_on and state.get("pilot") and self.model and len(self.scores) >= AUTO_PICK_FROM
+                and now - state.get("pick_ts", 0) >= AUTO_PICK_HOURS * 3600):
+            return 0
+        before = store.get("auto_picked") or []
+        taken = HashIndex(rated_hashes(store) + [int(h, 16) for h in before])
+        copied = {r[0] for r in store.db.execute("SELECT src_path FROM best_copies")}
+        order = sorted((v[0] for v in self.scores.values()), reverse=True)
+        line = order[len(order) * AUTO_PICK_TOP // 100]
+        with focus_scope(self.app, ""):
+            pool = [(self.scores[i["path"]][0], i) for i in candidates(self.app)
+                    if i["path"] in self.scores and i["path"] not in copied and self.scores[i["path"]][0] >= line]
+        folder = self.app.best_dir / time.strftime("Авто %Y-%m-%d")
+        done, series = [], []
+        for _score, item in sorted(pool, key=lambda row: -row[0]):
+            if len(done) >= AUTO_PICK:
+                break
+            source = Path(item["path"])
+            if (taken.near(item["dhash"]) or not source.is_file()
+                    or technical_quality(unpack(item["blob"]), item["w"], item["h"])[0] < MIN_BEST_QUALITY):
+                continue
+            vec = EMB_VECS.get(item["dhash"])
+            vec = PHONE_VECS.get(item["dhash"]) if vec is None else vec
+            if vec is not None:                   # из одной серии хватит одного кадра
+                vec = vec.astype("float32")
+                if any(v.shape == vec.shape and float(v @ vec) > SERIES_SIMILAR for v in series):
+                    continue
+                series.append(vec)
+            taken.add(item["dhash"])
+            code = f"{item['dhash']:016x}"
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                target = folder / f"{len(done) + 1:02d}_{code[:6]}_{source.name[-80:]}"
+                part = target.with_name(target.name + ".part")
+                shutil.copyfile(source, part)
+                part.replace(target)
+            except OSError as exc:
+                self.smart_set(pick_note=f"⚠ Не смог отложить лучшие фото: {str(exc)[:120]}")
+                break
+            done.append(code)
+        if done:
+            store.put("auto_picked", (before + done)[-20000:])
+            self.smart_set(pick_ts=now, pick_note=f"Отложил лучших новых фото: {len(done)}, папка {BEST_DIR_NAME}/{folder.name}.")
+        return len(done)
+
     def smart_settings(self, data=None):
         """Настройки поиска: общие для кнопки «Искать сейчас» и для автоматического сбора."""
         saved = {**SMART_DEFAULTS, **(self.smart_get().get("settings") or {})}
@@ -5547,6 +5613,7 @@ class Panel:
             self.app.store.put("phone_vec", None)
         elif self.job_act in ("train", "train-quick", "self", "scores") and not failed:
             self.smart_set(need_scores=False, scores_ts=time.time())
+            self.auto_pick()
 
     def smart_free_gb(self):
         try:
@@ -5803,7 +5870,9 @@ class Panel:
                 lines.append(self.smart_note)
         if self.harvest_running():
             lines.append(self.smart_note or "Идёт сбор фото.")
-        return {"on": self.smart_on, "settings": settings,
+        if state.get("pilot") and state.get("pick_note"):
+            lines.append(state["pick_note"])
+        return {"on": self.smart_on, "pilot": bool(self.smart_on and state.get("pilot")), "settings": settings,
                 "text": "\n".join(lines) or "Работаю. От вас нужны только лайки."}
 
     # ── «Выбрать и скачать лучшие» ──
@@ -7363,6 +7432,8 @@ class Panel:
                               if self.autotrain_on else
                               "Автообучение выключено: модель обучается только по кнопке «Обучить» "
                               "и в конце авто-цикла.")
+        if data["act"] == "pilot-toggle":
+            return self.reply(data["mode"], self.pilot_toggle(data))
         if data["act"] == "night-toggle":
             return self.reply(data["mode"], self.night_toggle(data))
         if data["act"] == "smart-toggle":
