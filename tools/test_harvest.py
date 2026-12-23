@@ -947,6 +947,11 @@ class PageViewTests(unittest.TestCase):
         self.assertEqual(H.next_guesses("https://a.example/tag/x/?page=2"), ["https://a.example/tag/x/?page=3"])
         self.assertEqual(H.next_guesses("https://a.example/tag/x/4/"), ["https://a.example/tag/x/5/"])
         self.assertIn("https://a.example/tag/x/page/2/", H.next_guesses("https://a.example/tag/x/"))
+        self.assertEqual(H.next_guesses("https://a.example/x?start=20", 20), ["https://a.example/x?start=40"])
+        self.assertEqual(H.next_guesses("https://a.example/x-2.html"), ["https://a.example/x-3.html"])
+        self.assertNotIn("https://a.example/gallery/1235/", H.next_guesses("https://a.example/gallery/1234/"))
+        code = '<a data-u="/tag/x/2/"></a><script src="/tag/x/2/a.js"></script><a data-u="/other/2/"></a>'
+        self.assertEqual(H.next_hints(code, "https://a.example/tag/x/"), ["https://a.example/tag/x/2/"])
 
 
 if __name__ == "__main__":

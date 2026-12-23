@@ -98,7 +98,7 @@ SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "link
 SMART_TAG_REST = 3 * 86400     # недавно собранный тег отдыхает, пока есть другие
 BEST_GRID_TOP = 10             # сетка «Выбрать и скачать»: только верхние 10% рейтинга
 NEAR_K = 5                     # модели, обученные раньше: сколько ближайших лайков смотреть
-KERN_MARKS = 1500              # «островки вкуса»: с какими оценёнными фото сравнивать каждое новое
+KERN_MARKS = 2500              # «островки вкуса»: с какими оценёнными фото сравнивать каждое новое
 SUSPECTS = 60                  # сколько подозрительных оценок предлагать перепроверить
 TAG_HELP = 0.35                # фото видела нейросеть: теги только подсказывают (поправка втрое меньше)
 SMART_FREE_GB = 5              # меньше свободного места: сбор не запускается
@@ -1401,14 +1401,17 @@ def series_folds(X, fold):
 def kernel_blind(K, square, yy, ww, fold, used, lams):
     """Прогнозы вслепую для нескольких регуляризаций сразу: {lam: прогнозы}."""
     import numpy as np
-    parts = []
+    def sums(rows):
+        k, w, y = K[rows].astype(np.float64), ww[rows], yy[rows]
+        return k.T @ (w[:, None] * k), k.T @ (w * y), k.T @ w, w.sum(), w @ y
+    # Матрицы большие: в памяти только общая и одного фолда, а не всех пяти сразу (телефон).
+    total = None
     for f in used:
-        k, w = K[fold == f].astype(np.float64), ww[fold == f]
-        parts.append((k.T @ (w[:, None] * k), k.T @ (w * yy[fold == f]), k.T @ w, w.sum(), w @ yy[fold == f]))
-    total = [sum(p[i] for p in parts) for i in range(5)]
+        part = sums(fold == f)
+        total = part if total is None else tuple(t + p for t, p in zip(total, part))
     out = {lam: np.full(len(yy), total[4] / total[3]) for lam in lams}
-    for f, part in zip(used, parts):
-        gram_, target, ones, weight, summed = (t - p for t, p in zip(total, part))
+    for f in used:
+        gram_, target, ones, weight, summed = (t - p for t, p in zip(total, sums(fold == f)))
         here = fold == f
         if weight <= 0 or not here.any():
             continue
@@ -4915,7 +4918,7 @@ function siteCell(x){const d=document.createElement('div');d.dataset.id=x.id;
   if(x.kind==='page'){const u=document.createElement('u');u.textContent='📂';d.appendChild(u);d.onclick=()=>siteGo({id:x.id})}else d.onclick=like;
   return d}
 function siteAdd(r){let n=0;(r.items||[]).forEach(x=>{if(siteSrc.has(x.src))return;siteSrc.add(x.src);$('v_cells').appendChild(siteCell(x));n++});return n}
-function siteFoot(){$('v_next').disabled=siteEnd||!siteCur||!siteCur.url;$('v_next').textContent=siteMoreBusy?'Загружаю ещё…':siteEnd?'Это всё':'Показать ещё ⬇';$('v_back').disabled=!siteStack.length}
+function siteFoot(){$('v_next').disabled=siteEnd||!siteCur||!siteCur.url;$('v_next').textContent=siteMoreBusy?'Загружаю ещё…':siteEnd?(siteCur&&siteCur.why||'Это всё'):'Показать ещё ⬇';$('v_back').disabled=!siteStack.length}
 function siteDraw(r){siteCur=r;siteEnd=!(r.items||[]).length;siteSrc=new Set();favDraw();$('v_cells').textContent='';$('v_tags').textContent='';
  (r.tags||[]).forEach(t=>{const b=document.createElement('button');b.textContent=t.name;b.onclick=()=>siteGo({url:t.url});$('v_tags').appendChild(b)});
  siteAdd(r);$('v_info').textContent=r.msg||'Листайте вниз, фото подгружаются сами. ❤ скачать. 📂 открыть галерею (❤ на 📂 скачает всю, до 40 фото). ✅ вы уже скачали, ☑ уже есть на телефоне.';
@@ -4926,7 +4929,7 @@ async function siteGo(body){if(siteBusy)return;siteBusy=true;const said=$('v_inf
  catch(e){$('v_info').textContent='Страница не ответила. Попробуйте ещё раз.'}finally{siteBusy=false}}
 async function siteMore(){if(siteMoreBusy||siteBusy||siteEnd||!siteCur||!siteCur.url)return;siteMoreBusy=true;siteFoot();const page=siteCur;
  try{const r=await api('/sitemore',{url:page.last||page.url});if(siteCur!==page)return;
-  if(r.url)page.last=r.url;const n=siteAdd(r);page.empty=n?0:(page.empty||0)+1;if(!r.url||page.empty>1)siteEnd=true;if(r.msg)$('v_info').textContent=r.msg}
+  if(r.url)page.last=r.url;const n=siteAdd(r);page.empty=n?0:(page.empty||0)+1;if(!r.url||page.empty>1){siteEnd=true;page.why=r.msg}}
  catch(e){$('v_info').textContent='Не загрузилось. Нажмите «Показать ещё».'}finally{siteMoreBusy=false;siteFoot()}}
 $('sgrid').addEventListener('scroll',()=>{const g=$('sgrid');if(g.scrollTop+g.clientHeight>g.scrollHeight-900)siteMore()});
 $('v_open').onclick=()=>{const links=$('s_links').value.split(/[\\s,;]+/).filter(Boolean);
@@ -7421,7 +7424,7 @@ class SiteBrowser:
         self.fetcher = self.h.Fetcher(0.5, local)
         self.thumbs = self.h.Fetcher(0.1, local, timeout=10.0)    # мелкие превью: своя очередь, страницы их не ждут
         self.views, self.tiles, self.serial = {}, {}, 0
-        self.queue, self.worker = [], None
+        self.queue, self.worker, self.habits = [], None, {}
         self.saved, self.pages, self.read = {}, {}, 0.0    # что уже скачано: адрес фото → файл, страница → файлы
 
     def remember(self, url, page, path):
@@ -7482,19 +7485,39 @@ class SiteBrowser:
         view = self.views.get(str(data.get("url", "")))
         if view is None:
             return {"items": [], "tags": [], "next": None, "msg": "Страница устарела, откройте её заново."}
-        if view["next"]:
-            return self.show({"url": view["next"], "tag": view.get("tag", "")})
-        if view.get("ended") or sum(t["kind"] == "page" for t in view["tiles"]) < 6:
-            return {"items": [], "tags": [], "next": None, "msg": ""}
-        seen = {t["url"] for v in list(self.views.values()) for t in v["tiles"]}
-        for url in self.h.next_guesses(view["url"]):
+        blank = lambda msg: {"items": [], "tags": [], "next": None, "msg": msg}
+        if view.get("ended") or len(view["tiles"]) < 6 and not view["next"]:
+            return blank(view.get("ended") or "Больше фото на этой странице сайта нет.")
+        chain = view.setdefault("chain", [view["url"]])       # страницы одной ленты: сравниваем только с ними
+        seen = {t["url"] for u in chain for t in (self.views.get(u) or {"tiles": []})["tiles"]}
+        guesses = self.h.next_guesses(view["url"], len(view["tiles"]))
+        site = urlparse(view["url"]).netloc
+        habit = self.habits.get(site)                         # какой адрес подошёл этому сайту в прошлый раз
+        if habit is not None and len(guesses) > habit:
+            guesses.insert(0, guesses.pop(habit))
+        closed = tried = 0
+        for url in dict.fromkeys(x for x in ([view["next"]] + view.get("hints", []) + guesses) if x):
+            if url in chain:
+                continue
+            tried += 1
+            if not self.fetcher.allowed(url):
+                closed += 1
+                continue
             found = self.show({"url": url, "tag": view.get("tag", "")})
-            fresh = [t for t in (self.views.get(url) or {"tiles": []})["tiles"] if t["url"] not in seen]
-            if len(fresh) >= 3:                   # сайт без такой страницы часто отдаёт первую ещё раз
-                view["next"] = url
+            new = self.views.get(url) or {"tiles": []}
+            fresh = {t["id"] for t in new["tiles"] if t["url"] not in seen}
+            # сайт без такой страницы часто отдаёт первую ещё раз; своей ссылке «дальше» верим и при 1 новом фото
+            if len(fresh) >= (1 if url == view["next"] else 3):
+                usual = self.h.next_guesses(view["url"], len(view["tiles"]))
+                if len(usual) > 1 and url in usual:
+                    self.habits[site] = usual.index(url)
+                view["next"], new["chain"] = url, chain + [url]
+                found["items"] = [t for t in found["items"] if t["id"] in fresh]
                 return found
-        view["ended"] = True
-        return {"items": [], "tags": [], "next": None, "msg": ""}
+        view["ended"] = ("Сайт запрещает роботам открывать следующие страницы (robots.txt)." if closed and closed == tried else
+                         "Дальше фото не нашлось: либо это конец, либо сайт догружает их скриптом. "
+                         "Откройте другой тег или пришлите мне эту ссылку.")
+        return blank(view["ended"])
 
     def show(self, data):
         """Открыть страницу по ссылке или по превью."""

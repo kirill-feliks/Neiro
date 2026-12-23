@@ -273,24 +273,61 @@ def page_view(html: str, page_url: str) -> dict:
             seen.add(href)
             tags.append({"url": href, "name": text})
     follow = parser.next if parser.next and _site_of(parser.next) == _site_of(page_url) and parser.next != page_url else None
-    return {"url": page_url, "tiles": tiles, "next": follow, "tags": tags[:500]}
+    return {"url": page_url, "tiles": tiles, "next": follow, "tags": tags[:500], "hints": next_hints(html, page_url)}
 
 
-def next_guesses(url: str) -> list[str]:
-    """Кнопки «дальше» на странице нет (сайт догружает скриптом): где обычно лежит следующая страница."""
+PAGE_KEYS = "page|p|paged|pg|pageno|page_num|pagenum|currentpage"
+
+
+def page_number(url: str) -> int:
+    """Какая это по счёту страница списка (1, если в адресе не видно)."""
+    parts = urllib.parse.urlsplit(url)
+    found = (re.search(rf"(?:^|&)(?:{PAGE_KEYS})=(\d+)", parts.query, re.I)
+             or re.search(r"(?:/|page[-_/]?|-)(\d{1,3})(?:\.html?|\.php)?/?$", parts.path, re.I))
+    return int(found.group(1)) if found else 1
+
+
+def next_hints(html: str, url: str) -> list[str]:
+    """Адреса следующей страницы, спрятанные в коде: кнопка «ещё» часто хранит их в data-атрибуте или скрипте."""
+    want, parts, out = page_number(url) + 1, urllib.parse.urlsplit(url), []
+    base = re.sub(r"(?:page[-_/]?)?\d{1,3}/?$", "", parts.path).rstrip("/")
+    mark = re.compile(rf"(?:[?&](?:{PAGE_KEYS})=|/page[-_/]?|/){want}(?=$|[/&?#.])", re.I)
+    for raw in re.findall(r"""["']([^"'<>\s]{2,300})["']""", html.replace("\\/", "/").replace("&amp;", "&")):
+        if not mark.search(raw) or re.search(r"\.(?:js|css|json|svg|woff2?)(?:$|\?)", raw, re.I):
+            continue
+        link = clean_url(url, raw)
+        if (link and link != url and link not in out and not is_image_link(link) and _site_of(link) == _site_of(url)
+                and urllib.parse.urlsplit(link).path.startswith(base or "/")):
+            out.append(link)
+    return out[:4]
+
+
+def next_guesses(url: str, count: int = 0) -> list[str]:
+    """Кнопки «дальше» на странице нет (сайт догружает скриптом): где обычно лежит следующая страница.
+
+    count — сколько превью на странице: нужно сайтам, где в адресе не номер, а «начиная с»."""
     parts = urllib.parse.urlsplit(url)
     build = lambda path, query: urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, query, ""))
-    for name in ("page", "p", "paged"):
-        found = re.search(rf"(^|&){name}=(\d+)", parts.query)
-        if found:
-            return [build(parts.path, parts.query[:found.start(2)] + str(int(found.group(2)) + 1) + parts.query[found.end(2):])]
-    found = re.search(r"/(\d{1,3})(/?)$", parts.path)
+    found = re.search(rf"(^|&)(?:{PAGE_KEYS})=(\d+)", parts.query, re.I)
+    step = 1
+    if not found and count:
+        found, step = re.search(r"(^|&)(?:start|offset|from)=(\d+)", parts.query, re.I), count
+    if found:
+        return [build(parts.path, parts.query[:found.start(2)] + str(int(found.group(2)) + step) + parts.query[found.end(2):])]
+    found = re.search(r"(?:/|page[-_]?|-)(\d{1,3})((?:\.html?|\.php)?/?)$", parts.path, re.I)
     if found:
         return [build(parts.path[:found.start(1)] + str(int(found.group(1)) + 1) + found.group(2), parts.query)]
     base = parts.path.rstrip("/")
     query = parts.query + "&" if parts.query else ""
-    return [build(parts.path or "/", query + "page=2"), build(base + "/page/2/", parts.query), build(base + "/2/", parts.query)]
-
+    out = [build(parts.path or "/", query + "page=2"), build(base + "/page/2/", parts.query), build(base + "/2/", parts.query),
+           build(parts.path or "/", query + "p=2"), build(base + "/page2/", parts.query), build(base + "/page-2/", parts.query)]
+    page = re.search(r"^(.*?)(\.html?|\.php)$", base, re.I)
+    if page:
+        out[1:] = [build(page.group(1) + "-2" + page.group(2), parts.query), build(page.group(1) + "/2" + page.group(2), parts.query),
+                   build(parts.path, query + "p=2")]
+    if count:
+        out += [build(parts.path or "/", query + f"start={count}"), build(parts.path or "/", query + f"offset={count}")]
+    return out
 
 def full_photos(fetcher, url: str, limit: int = 40, max_pages: int = 5):
     """Настоящие крупные кадры за превью: [(варианты адреса, страница, теги)].

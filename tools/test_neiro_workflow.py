@@ -3523,6 +3523,43 @@ class SiteBrowserTests(unittest.TestCase):
         self.assertEqual((second["url"], len(second["items"])), (url + "?page=2", 10))
         self.assertEqual(self.site.more({"url": second["url"]})["items"], [])
 
+    def grid(self, names, extra=""):
+        """Страница тега, где превью ведут прямо на фото."""
+        return "<html><body>" + "".join(f'<a href="/f/{n}.jpg"><img src="/t/{n}.jpg"></a>' for n in names) + extra + "</body></html>"
+
+    def scroll(self, url):
+        counts, page = [len(self.site.show({"url": url})["items"])], {"url": url}
+        while len(counts) < 9:
+            page = self.site.more({"url": page["url"]})
+            if not page.get("url"):
+                return counts, page["msg"]
+            counts.append(len(page["items"]))
+        return counts, ""
+
+    def test_scrolling_works_on_different_kinds_of_sites(self):
+        url = self.home + "/tags/a/"
+        self.files["/tags/a/"] = self.grid(range(0, 8))                       # прямые ссылки на фото, ?p=2
+        self.files["/tags/a/?p=2"] = self.grid(range(8, 16))
+        self.files["/tags/a/?p=3"] = self.grid(range(14, 22))                 # два фото повторяются
+        self.assertEqual(self.scroll(url)[0], [8, 8, 6])
+        self.assertEqual(list(self.site.habits.values()), [3])
+        self.files["/tags/b/"] = self.grid(range(0, 8), '<a rel="next" href="/tags/b/?sort=new">Next</a>')
+        self.files["/tags/b/?sort=new"] = self.grid(range(0, 8))              # «дальше» ведёт на то же самое
+        self.files["/tags/b/page/2/"] = self.grid(range(8, 16))
+        self.assertEqual(self.scroll(self.home + "/tags/b/")[0], [8, 8])
+        hidden = '<div data-more="/tags/c/ajax/?page=2"></div>'               # адрес спрятан в кнопке «ещё»
+        self.files["/tags/c/"] = self.grid(range(0, 8), hidden)
+        self.files["/tags/c/ajax/?page=2"] = self.grid(range(8, 12))
+        self.assertEqual(self.scroll(self.home + "/tags/c/")[0][:2], [8, 4])
+        self.files["/tags/d/"] = self.grid(range(0, 8))                       # адрес «начиная с»
+        self.files["/tags/d/?start=8"] = self.grid(range(8, 16))
+        self.files["/tags/d/?start=16"] = self.grid(range(16, 24))
+        self.assertEqual(self.scroll(self.home + "/tags/d/")[0], [8, 8, 8])
+        self.files["/tags/e/"] = self.grid(range(0, 8))
+        counts, why = self.scroll(self.home + "/tags/e/")
+        self.assertEqual(counts, [8])
+        self.assertIn("Дальше фото не нашлось", why)
+
     def test_favourite_tag_opens_with_one_tap(self):
         url = self.home + "/tags/beach/"
         page = self.site.show({"url": url})
