@@ -2417,6 +2417,41 @@ class FakeVision:
         return (v / max(float(np.linalg.norm(v)), 1e-6)).astype(np.float32).tobytes()
 
 
+class GoldJudgeTests(unittest.TestCase):
+    def setUp(self):
+        import numpy as np
+        r = np.random.default_rng(3)
+        self.vecs = r.normal(size=(600, 32)).astype(np.float16)
+        gold = self.vecs[:, 0] > 0.8
+        self.samples = [([0.0], 10.0 if gold[i] else 8.5 if self.vecs[i, 1] > 0 else 1.0, 1.0, i + 1) for i in range(600)]
+        patch = mock.patch.dict(APP.EMB_VECS, {i + 1: v for i, v in enumerate(self.vecs)}, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        patch = mock.patch.dict(APP.PHONE_VECS, {}, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_among_equal_scores_the_ones_like_your_gold_come_first(self):
+        half = self.samples[:400]
+        with mock.patch.object(APP, "GOLD_MIN", 20):
+            state = APP.gold_fit(half)
+        model = APP.Model({"nets": [], "gold": state})
+        items = APP.top_order(model, [{"score": 9.0, "dhash": s[3]} for s in self.samples[400:]])
+        gold = {s[3] for s in self.samples if s[1] == 10}
+        self.assertGreater(sum(i["dhash"] in gold for i in items[:20]), 14)
+
+    def test_too_few_gold_photos_do_not_make_a_judge(self):
+        with mock.patch.object(APP, "GOLD_MIN", 5000):
+            self.assertEqual(APP.gold_fit(self.samples), {})
+        items = [{"score": 1.0, "dhash": 1}, {"score": 2.0, "dhash": 2}]
+        self.assertEqual([i["score"] for i in APP.top_order(APP.Model({"nets": [], "gold": {}}), items)], [2.0, 1.0])
+
+    def test_opposite_ratings_of_almost_the_same_photo_are_found(self):
+        APP.EMB_VECS[1] = APP.EMB_VECS[2] * 1
+        pairs = APP.find_conflicts(self.samples, [9.0, 1.0] + [5.0] * 598)
+        self.assertEqual(pairs, [f"{1:016x}", f"{2:016x}"])
+
+
 class PhoneVectorTests(unittest.TestCase):
     """Нейросеть на телефоне: векторы без Colab, отдельно от векторов Colab."""
 
@@ -2766,7 +2801,7 @@ class SmartModeTests(unittest.TestCase):
     def test_bad_settings_are_clamped_and_running_search_is_not_doubled(self):
         self.panel.smart_config({"count": "abc", "tags": 999, "hours": -4, "speed": "warp"})
         self.assertEqual(self.panel.smart_settings(),
-                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": ""})
+                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "pick": 30})
         with mock.patch.object(self.panel, "harvest_running", return_value=True):
             self.assertIn("уже идёт", self.panel.smart_config({"go": True})["msg"])
         self.assertEqual(self.harvests, [])
@@ -3022,7 +3057,8 @@ class SmartModeTests(unittest.TestCase):
         rated = {r[0] for r in store.db.execute("SELECT path FROM ratings")}
         ratings = store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
         self.assertEqual(panel.auto_pick(), 0)                   # выключен: ничего не копирует
-        with mock.patch.multiple(APP, AUTO_PICK=3, SERIES_SIMILAR=2.0, AUTO_PICK_FROM=5, AUTO_PICK_TOP=60), mock.patch.object(APP, "MIN_BEST_QUALITY", -1):
+        panel.smart_settings({"pick": 3})
+        with mock.patch.multiple(APP, SERIES_SIMILAR=2.0, AUTO_PICK_FROM=5, AUTO_PICK_TOP=60), mock.patch.object(APP, "MIN_BEST_QUALITY", -1):
             self.assertIn("негде искать", panel.pilot_toggle({}))
             files = sorted(self.app.best_dir.glob("Авто */*"))
             self.assertTrue(0 < len(files) <= 3)
@@ -3033,6 +3069,8 @@ class SmartModeTests(unittest.TestCase):
             panel.smart_set(pick_ts=0)
             panel.auto_pick()
             again = store.get("auto_picked")
+            shown = panel.recent_photos({"picked": True})["items"]
+            self.assertEqual([f"{panel.recent_items[x['id']]['dhash']:016x}" for x in shown], again[::-1])
             self.assertEqual(len(again), len(set(again)))        # уже отложенное не повторяется
         self.assertEqual(store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], ratings)   # это не лайки
         self.assertTrue(panel.smart_info()["pilot"])
@@ -3061,6 +3099,76 @@ class SmartModeTests(unittest.TestCase):
         self.assertEqual(panel.recent_rate({"id": old["id"], "answer": other})["mine"], other)
         self.assertEqual(panel.recent_rate({"id": old["id"], "answer": other})["mine"], old["mine"])
         self.assertEqual(count(), before)
+
+    def test_restarting_the_panel_does_not_make_old_ratings_fade(self):
+        store = self.app.store
+        weights = lambda: sorted((s[3], s[2]) for s in APP.load_samples(store))
+        before = weights()
+        with store.db:
+            store.db.execute("UPDATE ratings SET session=session+40 WHERE rowid%2")
+        self.assertEqual(weights(), before)
+        with store.db:
+            store.db.execute("UPDATE ratings SET ts=ts-86400*3650 WHERE rowid%2")
+        self.assertAlmostEqual(min(w for _h, w in weights()) / min(w for _h, w in before), 0.7, places=2)
+
+    def test_mood_of_a_day_is_found_only_when_there_is_enough_to_judge(self):
+        y = [8.5, 1.0] * 30
+        kind, strict = [v - 0.2 for v in y], [min(10, v + 1.5) for v in y]     # вслепую: обычный день и строгий
+        moods = APP.day_moods(["a"] * 60 + ["b"] * 60 + ["c"] * 9 + ["d"] * 60, y + y + y[:9] + [1.0] * 60,
+                              kind + strict + strict[:9] + [5.0] * 60)
+        self.assertEqual(set(moods), {"a", "b"})              # мало оценок и одни дизлайки не считаются
+        self.assertLess(moods["b"], moods["a"])
+        self.assertLessEqual(max(map(abs, moods.values())), APP.MOOD_MAX)
+        self.assertEqual(APP.day_moods(["a"] * 60, y, strict), {})             # один день сравнить не с чем
+
+    def test_more_photos_are_taken_where_they_are_tastier(self):
+        panel, db = self.panel, self.app.store.db
+        folder = self.root / "Harvest" / "x"
+        folder.mkdir(parents=True)
+        good, poor, new = "https://a.example/tag/good", "https://a.example/tag/poor", "https://b.example/tag/new"
+        rows = []
+        with db:
+            for i in range(120):
+                name, liked = f"{i}.jpg", i < 60 and i % 2 == 0
+                rows.append(json.dumps({"file": name, "start": good if i < 60 else poor, "page": "https://a.example/p"}))
+                db.execute("INSERT INTO photos(path,dhash) VALUES(?,?)", (str(folder / name), f"{i:016x}"))
+                db.execute("INSERT INTO ratings VALUES(?,?,?,?,?,1,1,NULL,'manual',1)",
+                           (f"k{i}", f"{i:016x}", name, 9 if liked else 1, b""))
+        (folder / "harvest_manifest.jsonl").write_text("\n".join(rows + ["broken"]), encoding="utf-8")
+        shares, _value = panel.source_shares([good, poor, new], 300)
+        self.assertGreater(shares[good], shares[new])
+        self.assertGreater(shares[new], shares[poor])
+        self.assertGreaterEqual(shares[poor], 20)             # слабому источнику остаётся шанс
+        self.assertAlmostEqual(sum(shares.values()), 300, delta=3)
+        self.assertEqual(panel.favourite_links(), [good])     # поле ссылок пустое: идём туда, где уже нравилось
+
+    def test_cleaning_a_folder_moves_only_marked_photos_and_can_be_undone(self):
+        panel, store, folder = self.panel, self.app.store, self.root / "Мои фото"
+        for i in range(6):
+            make_photo(folder / f"{i}.jpg", 0.9, 4000 + i)
+        shutil.copyfile(folder / "5.jpg", folder / "copy.jpg")
+        APP.scan(self.app)
+        panel.folder_rows = panel.scan_folders()
+        hashes = dict(store.db.execute("SELECT path,dhash FROM photos"))
+        with store.db:
+            for name, score in (("0.jpg", 9), ("1.jpg", 1), ("copy.jpg", 9)):
+                path = str(folder / name)
+                store.db.execute("INSERT OR REPLACE INTO ratings VALUES(?,?,?,?,?,1,?,NULL,'manual',?)",
+                                 (name, hashes[path], path, score, b"", time.time(), APP.FEATURE_VERSION))
+        self.assertIn("Выберите", panel.sweep_list({"folder": "../x"})["msg"])
+        with mock.patch.object(APP, "MIN_BEST_QUALITY", -1):
+            got = panel.sweep_list({"folder": "Мои фото", "kind": "junk", "fresh": True})
+        found = {Path(panel.sweep_items[x["id"]]["path"]).name: x for x in got["items"]}
+        self.assertEqual({n: x["why"] for n, x in found.items()}, {"1.jpg": "ваш 👎"})      # лайк и его копия под защитой
+        self.assertIn("Убрал фото: 1", panel.sweep_go({"ids": [found["1.jpg"]["id"], 999999]})["msg"])
+        moved = self.root / APP.SWEEP_DIR / "Мои фото" / "1.jpg"
+        self.assertTrue(moved.is_file() and not (folder / "1.jpg").exists())
+        APP.scan(self.app)
+        self.assertFalse([i for i in APP.candidates(self.app) if APP.SWEEP_DIR in i["path"]])
+        self.assertIn("Вернул на место фото: 1", panel.sweep_go({"undo": True})["msg"])
+        self.assertTrue((folder / "1.jpg").is_file() and not moved.exists())
+        self.assertIn("нечего", panel.sweep_go({"undo": True})["msg"])
+        self.assertEqual(store.db.execute("SELECT path FROM ratings WHERE fkey='1.jpg'").fetchone()[0], str(folder / "1.jpg"))
 
     def test_night_can_be_stopped(self):
         self.panel.night_toggle({"hour": 6})

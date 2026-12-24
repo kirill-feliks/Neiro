@@ -401,6 +401,16 @@ class TagModeTests(unittest.TestCase):
                     "--max", "50", *extra])
             return "".join(p.read_text(encoding="utf-8") for p in Path(tmp).rglob(H.MANIFEST))
 
+    def test_every_link_can_have_its_own_number_of_photos(self):
+        few, many = self.base + "/tag/a", self.base + "/tag/b"
+        with tempfile.TemporaryDirectory() as tmp:
+            shares = Path(tmp) / "shares.json"
+            shares.write_text(json.dumps({few: 1}), encoding="utf-8")
+            rows = [json.loads(x) for x in self.run_main(few, many, extra=("--shares", str(shares))).splitlines()]
+        starts = [r["start"] for r in rows]
+        self.assertEqual(starts.count(few), 1)
+        self.assertGreater(starts.count(many), 1)            # для остальных ссылок действует общий --max
+
     def test_pasted_link_to_one_tag_stays_in_that_tag(self):
         manifest = self.run_main(self.base + "/tag/a", extra=("--max-tags", "1"))
         self.assertIn("a3_1.jpg", manifest)

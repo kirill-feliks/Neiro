@@ -663,7 +663,7 @@ class Manifest:
     def __init__(self, folder: Path):
         self.path = folder / MANIFEST
         self.urls, self.hashes, self.dhashes = set(), set(), []
-        self.count = 0
+        self.count, self.start = 0, ""        # start: ссылка, с которой начали (по ней видно удачные источники)
         if self.path.is_file():
             for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
                 try:
@@ -677,6 +677,8 @@ class Manifest:
                 self.count += 1
 
     def add(self, row):
+        if self.start:
+            row = {**row, "start": self.start}
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
         self.urls.add(row["url"])
@@ -951,6 +953,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     fetcher._check_host(start)
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest = Manifest(out_dir)
+    manifest.start = start_url
     stats = {"pages": 0, "saved": 0, "small": 0, "duplicates": 0, "broken": 0,
              "robots": 0, "errors": 0, "junk": 0, "chrome": 0, "below_top": 0}
     queue = deque([(start, 0)])
@@ -1606,6 +1609,7 @@ def main(argv=None) -> int:
     parser.add_argument("--list-tags", action="store_true",
                         help="только найти теги/категории по ссылке и вывести список, фото не скачивать")
     parser.add_argument("--out-json", help="куда записать список тегов (для --list-tags)")
+    parser.add_argument("--shares", help="файл JSON {ссылка: сколько фото}: своё число для каждой ссылки вместо --max")
     parser.add_argument("--known", help="файл с отпечатками фото вашей галереи (по одному в строке): "
                                          "такие фото не скачиваются повторно")
     parser.add_argument("--allow-local", action="store_true", help=argparse.SUPPRESS)
@@ -1618,6 +1622,7 @@ def main(argv=None) -> int:
         print(f"Учтено фото вашей галереи (не буду скачивать копии): {known}")
     if not links:
         return interactive(args)
+    shares = json.loads(Path(args.shares).read_text(encoding="utf-8")) if args.shares else {}
     speed = SPEEDS[args.speed]
     if args.delay is None:
         args.delay = speed["delay"]
@@ -1663,7 +1668,7 @@ def main(argv=None) -> int:
     shared = RunShared()                       # одна память на все потоки этого запуска
     total = {"saved": 0, "errors": 0}
     lock = threading.Lock()
-    live = {"started": time.time(), "speed": args.speed, "target": args.max * len(links),
+    live = {"started": time.time(), "speed": args.speed, "target": sum(shares.get(url, args.max) for url in links),
             "links": len(links), "sites": {}, "done": False, "pid": os.getpid()}
 
     def write_live():
@@ -1719,7 +1724,7 @@ def main(argv=None) -> int:
                     for name in ("saved", "pages", "errors", "duplicates", "small"):
                         row[name] += stats.get(name, 0) - prev.get(name, 0)
                     base_saved[url] = {n: stats.get(n, 0) for n in ("saved", "pages", "errors", "duplicates", "small")}
-            stats = run_one(url, site_folder, args.max, depth, max(pages, 2000) if tags else pages,
+            stats = run_one(url, site_folder, shares.get(url, args.max), depth, max(pages, 2000) if tags else pages,
                             side, args.delay, True if tags else not whole, args.allow_local,
                             smart=not args.no_filter, deep=args.deep and not tags, best=args.best,
                             tags=tags, per_tag=per_tag, max_tags=args.max_tags,
