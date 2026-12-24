@@ -2446,6 +2446,27 @@ class GoldJudgeTests(unittest.TestCase):
         items = [{"score": 1.0, "dhash": 1}, {"score": 2.0, "dhash": 2}]
         self.assertEqual([i["score"] for i in APP.top_order(APP.Model({"nets": [], "gold": {}}), items)], [2.0, 1.0])
 
+    def test_scoring_in_batches_gives_the_same_numbers_as_one_by_one(self):
+        r = random.Random(5)
+        for i in range(0, 600, 2):
+            APP.PHONE_VECS[i + 1] = self.vecs[i][:16]
+        samples = [([r.random() for _ in range(113)], y, w, h) for _f, y, w, h in self.samples]
+        model = APP.train(None, samples=samples, save=False, verbose=False, quick=True)
+        self.assertTrue(model.d.get("emb"))
+        feats, hashes = [s[0] for s in samples[:90]], [s[3] if i % 3 else None for i, s in enumerate(samples[:90])]
+        for one, many in zip([model.predict(f, h) for f, h in zip(feats, hashes)], model.predict_many(feats, hashes)):
+            self.assertAlmostEqual(one[0], many[0], places=5)
+            self.assertAlmostEqual(one[1], many[1], places=5)
+        with mock.patch.object(APP.Model, "predict_many", side_effect=ImportError):       # без numpy: по одному
+            items = [{"blob": APP.pack(feats[0]), "dhash": hashes[1]}]
+            self.assertNotIn("_guess", next(APP.guess_ahead(model, items)))
+
+    def test_near_copies_share_a_fold(self):
+        samples = [(0, 0, 0, h) for h in (1 << 62, 7, (1 << 62) | 0b111, 1 << 40 | 0xFFFF, 7)]
+        folds = APP.make_folds(samples, 5)
+        self.assertEqual((folds[0], folds[1]), (folds[2], folds[4]))
+        self.assertEqual(APP.bit_count(__import__("numpy").asarray([0, 7, 2 ** 64 - 1], dtype="uint64")).tolist(), [0, 3, 64])
+
     def test_opposite_ratings_of_almost_the_same_photo_are_found(self):
         APP.EMB_VECS[1] = APP.EMB_VECS[2] * 1
         pairs = APP.find_conflicts(self.samples, [9.0, 1.0] + [5.0] * 598)

@@ -629,6 +629,29 @@ class Net:
         order = list(range(len(rows)))
         mean_w = sum(weights) / len(weights)
         self.b = dot(weights, targets) / sum(weights)
+        try:
+            import numpy as np
+        except ImportError:
+            np = None
+        if np is not None:
+            data = np.asarray(rows, dtype=np.float64)
+            w, v, skip, b = np.asarray(self.w), np.asarray(self.v), np.asarray(self.skip), self.b
+            for epoch in range(epochs):
+                rnd.shuffle(order)
+                rate = 0.012 / (1 + 3 * epoch / epochs)
+                keep = 1 - rate * 0.03
+                for i in order:
+                    x = data[i]
+                    h = np.tanh(w @ x)
+                    step = rate * clamp((b + float(v @ h) + float(skip @ x) - targets[i]) * weights[i] / mean_w, -1.0, 1.0)
+                    back = step * v * (1 - h * h)
+                    w *= keep
+                    w -= back[:, None] * x
+                    v = v * keep - step * h
+                    skip = skip * keep - step * 0.3 * x
+                    b -= step
+            self.w, self.v, self.skip, self.b = w.tolist(), v.tolist(), skip.tolist(), float(b)
+            return
         for epoch in range(epochs):
             rnd.shuffle(order)
             rate = 0.012 / (1 + 3 * epoch / epochs)
@@ -707,6 +730,7 @@ class GBoost:
             rows = np.flatnonzero(rng.random(n) < self.rowsample)
             cols = np.sort(rng.choice(d, max(8, int(d * self.colsample)), replace=False))
             sub, gs, hs = B[np.ix_(rows, cols)], grad[rows], hess[rows]
+            place = sub + np.arange(len(cols), dtype=np.int64) * nbins
             node = np.zeros(len(rows), dtype=np.int32)
             feat = np.full(slots, -1, dtype=np.int32)
             thr = np.zeros(slots, dtype=np.int32)
@@ -716,8 +740,9 @@ class GBoost:
                 active = (local >= 0) & (local < count)
                 if not active.any():
                     break
-                flat = ((local[active][:, None] * len(cols) + np.arange(len(cols))[None, :]) * nbins
-                        + sub[active]).ravel()
+                everyone = active.all()
+                flat = ((place if everyone else place[active])
+                        + (local if everyone else local[active])[:, None] * (len(cols) * nbins)).ravel()
                 size = count * len(cols) * nbins
                 g_hist = np.bincount(flat, weights=np.repeat(gs[active], len(cols)),
                                      minlength=size).reshape(count, len(cols), nbins)
@@ -811,7 +836,7 @@ class Model:
         self.gb = GBoost.from_state(data["gb"]) if data.get("gb") else None
         self._np = None
         self._emb_w = self._emb_mean = self._emb_std = None
-        self._phone, self._near, self._gold = None, {}, {}
+        self._phone, self._near, self._gold, self._memory = None, {}, {}, None
         if self.gb is not None and self.gb.ref:
             try:
                 import numpy as np
@@ -931,6 +956,75 @@ class Model:
                 return clamp((1 - share) * score + share * opinion), doubt
         return score, doubt
 
+    def predict_many(self, feats, hashes):
+        """То же, что predict для каждого фото, но пачкой: в несколько раз быстрее. Нужен numpy."""
+        import numpy as np
+        d = self.d
+        X = np.asarray(feats, dtype=np.float64)
+        z = np.clip((X - np.asarray(d["mean"])) / np.asarray(d["std"]), -4.0, 4.0)
+        ridge = d["bias"] + z @ np.asarray(d["ridge"], dtype=np.float64)
+        top = np.asarray(d["top"], dtype=np.int64)
+        part = z[:, top]
+        nets = [n.b + np.tanh(part @ np.asarray(n.w).T) @ np.asarray(n.v) + part @ np.asarray(n.skip) for n in self.nets]
+        if self._memory is None:
+            self._memory = tuple(np.asarray(c, dtype=np.float64) for c in zip(*d["memory"]))
+        memory, my, mw = self._memory
+        near = part * np.asarray(d["rel"], dtype=np.float64)[top]
+        gaps = np.maximum((near ** 2).sum(1)[:, None] + (memory ** 2).sum(1)[None, :] - 2 * near @ memory.T, 0.0)
+        close = np.argsort(gaps, axis=1, kind="stable")[:, :9]
+        pull = mw[close] / (np.take_along_axis(gaps, close, 1) + 0.25)
+        knn = (pull * my[close]).sum(1) / pull.sum(1)
+        parts = [ridge, sum(nets) / len(nets) if nets else ridge, knn]
+        opinions = [ridge, knn, *nets]
+        if self.gb is not None:
+            trees = np.clip(d["gb_cal"][0] * gb_logits(self.gb, feats) + d["gb_cal"][1], 0.0, 10.0)
+            parts.append(trees)
+            opinions.append(trees)
+        score = np.clip(sum(b * p for b, p in zip(d["blend"], parts)), 0.0, 10.0)
+        doubt = np.std(opinions, axis=0)
+        seen = {}
+        for key, vectors in (("emb", EMB_VECS), ("emb2", PHONE_VECS)):
+            if (d.get(key) or {}).get("share"):
+                seen[key] = self._heads(d[key], key, vectors, hashes)
+        both = (d.get("emb") or {}).get("both")
+        for i in range(len(score)):
+            got = [(key, own[i]) for key, own in seen.items() if own[i] is not None]
+            if both and len(got) == 2:
+                share, opinion = both["share"], both["w"] * got[0][1] + (1 - both["w"]) * got[1][1]
+            elif got:
+                share, opinion = d[got[0][0]]["share"], got[0][1]
+            else:
+                continue
+            score[i] = clamp((1 - share) * score[i] + share * opinion)
+        return list(zip(score.tolist(), doubt.tolist()))
+
+    def _heads(self, state, key, vectors, hashes):
+        """Мнение одной нейросети о пачке фото: [балл или None]."""
+        import numpy as np
+        size, out = len(state["w"]), [None] * len(hashes)
+        rows = [i for i, h in enumerate(hashes) if h in vectors and vectors[h].shape[0] == size]
+        if not rows:
+            return out
+        if state.get("near") and not state.get("kern"):      # модель старого образца: по одному
+            one = self.emb_score if key == "emb" else self.phone_score
+            for i in rows:
+                out[i] = one(hashes[i])
+            return out
+        X = np.stack([vectors[hashes[i]] for i in rows]).astype(np.float32)
+        w, mean, std = (np.asarray(state[k], dtype=np.float32) for k in ("w", "mean", "std"))
+        value = np.clip(np.clip((X - mean) / std, -4, 4) @ w + state["bias"], 0.0, 10.0).astype(np.float64)
+        kern = state.get("kern")
+        if kern:
+            self._with_kernel(state, key, vectors, X[0], 0.0)            # готовит образцы
+            _mean, marks, weights = self._near[key]
+            if marks is not None:
+                K = np.exp(kern["gamma"] * ((near_unit(X, mean) @ marks.T).astype(np.float64) - 1))
+                value = np.clip((1 - kern["mix"]) * value
+                                + kern["mix"] * np.clip(K @ weights + kern["bias"], 0.0, 10.0), 0.0, 10.0)
+        for i, v in zip(rows, value.tolist()):
+            out[i] = v
+        return out
+
     def sees(self, dhash):
         """Есть ли у прогноза мнение нейросети об этом фото."""
         return bool(self.d.get("emb") and dhash in EMB_VECS or self.d.get("emb2") and dhash in PHONE_VECS)
@@ -1022,8 +1116,35 @@ def load_samples(store, quick=False):
     return samples
 
 
+def bit_count(values):
+    """Сколько единичных бит в каждом 64-битном числе (numpy)."""
+    import numpy as np
+    if hasattr(np, "bitwise_count"):
+        return np.bitwise_count(values)
+    table = np.asarray([bin(i).count("1") for i in range(256)], dtype=np.uint8)
+    return table[values.view(np.uint8).reshape(-1, 8)].sum(1)
+
+
 def make_folds(samples, k):
     """Дубли и серии кладём в один фолд, иначе точность будет «нарисованной»."""
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    if np is not None:                            # то же самое, но сравнение сразу со всеми: в десятки раз быстрее
+        known, kinds, folds, n = np.zeros(len(samples), dtype=np.uint64), [], [], 0
+        for _, _, _, hsh in samples:
+            close = bit_count(known[:n] ^ np.uint64(hsh)) <= DUP_DISTANCE
+            first = int(close.argmax()) if n else 0
+            if n and close[first]:
+                folds.append(kinds[first])
+                continue
+            fold = zlib.crc32(str(hsh).encode()) % k
+            known[n] = hsh
+            kinds.append(fold)
+            folds.append(fold)
+            n += 1
+        return folds
     leaders, folds = [], []
     for _, _, _, hsh in samples:
         for leader, fold in leaders:
@@ -3170,13 +3291,25 @@ def technical_quality(feats, w=0, h=0):
 
 def apply_model(model, item):
     """Прогноз ЛИЧНОГО вкуса. Техническое качество считается отдельно."""
-    feats = unpack(item["blob"])
-    score, item["doubt"] = model.predict(feats, item.get("dhash"))
+    score, item["doubt"] = item.pop("_guess", None) or model.predict(unpack(item["blob"]), item.get("dhash"))
     if TAG_ADJUST and item.get("dhash") is not None:
         # подсказка от тегов (если они прошли проверку); главное — что нейросеть видит на самом фото
         score += TAG_ADJUST.get(item["dhash"], 0.0) * (TAG_HELP if model.sees(item["dhash"]) else 1.0)
     item["score"] = clamp(score)
     item["_scored"] = True
+
+
+def guess_ahead(model, items, size=256):
+    """Прогнозы пачками; без numpy (или если что-то не сошлось) каждое фото посчитается по одному, как раньше."""
+    for at in range(0, len(items), size):
+        group = items[at:at + size]
+        try:
+            got = model.predict_many([unpack(i["blob"]) for i in group], [i.get("dhash") for i in group])
+        except Exception:
+            got = []
+        for item, guess in zip(group, got):
+            item["_guess"] = guess
+        yield from group
 
 
 def disliked_hashes(store):
@@ -3299,7 +3432,7 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
     # then MobileCLIP-encode only the top 300 unembedded candidates. Never
     # launch a full-gallery ONNX pass from opening the panel.
     if profile and not cached_only and model:
-        for candidate in items:
+        for candidate in guess_ahead(model, items):
             apply_model(model, candidate)
         shortlist = sorted(
             (i for i in items if i["path"] not in vision_rows
@@ -3323,6 +3456,10 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
                             print(yellow(f"MobileCLIP: {str(exc)[:100]}"))
             except (ImportError, RuntimeError) as exc:
                 print(yellow(f"Визуальный поиск недоступен: {str(exc)[:120]}"))
+    if model and not cached_only:                 # новые фото считаем пачками по ходу цикла
+        rest = guess_ahead(model, [i for i in items if i["path"] not in known and not i.get("_scored")])
+    else:
+        rest = iter(())
     for n, item in enumerate(items, 1):
         from_cache = item["path"] in known
         if from_cache:
@@ -3333,6 +3470,7 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
             # Раньше здесь перед проверкой всем ставилось 5.0, из-за чего модель
             # не применялась вообще и в кэш попадали одни «5.0».
             if not item.get("_scored"):
+                next(rest, None)
                 apply_model(model, item)
             fresh += 1
         else:
