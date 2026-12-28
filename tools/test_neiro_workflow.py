@@ -2916,6 +2916,34 @@ class SmartModeTests(unittest.TestCase):
         # чужие и повторные номера безопасны
         self.assertNotIn("Скачано", self.panel.best_download({"chosen": chosen + ["x", 5], "shown": []})["msg"])
 
+    def test_best_grid_does_not_bring_back_what_was_seen(self):
+        import numpy as np
+        self.fake_start("scores")
+        hashes = lambda: [i["dhash"] for i in self.panel.best_items.values()]
+        self.panel.best_grid({})
+        first = hashes()
+        self.panel.best_opened = time.time()
+        self.panel.best_grid({})
+        self.assertEqual(hashes(), first)                       # мелькнула: ещё не видели
+        self.panel.best_opened -= 60                            # посмотрели и закрыли крестиком
+        source = next(iter(self.panel.best_items.values()))["path"]
+        twin = self.root / "Harvest" / "copy" / "twin.jpg"      # копия увиденного в другой папке
+        twin.parent.mkdir(parents=True)
+        shutil.copyfile(source, twin)
+        APP.scan(self.app)
+        self.panel.scores[str(twin)] = (9.9, 0)
+        self.panel.best_grid({})
+        self.assertFalse(set(hashes()) & set(first))
+        left = hashes()
+        self.assertTrue(left)
+        # кадры той же съёмки, что уже видели, не приходят, пока их не попросят
+        self.panel.best_opened = time.time()
+        with mock.patch.dict(APP.EMB_VECS, {h: np.ones(4, dtype=np.float32) / 2 for h in [first[0], *left]}, clear=True):
+            page = self.panel.best_grid({})
+            self.assertEqual((page["items"], page["more"]), ([], True))
+            self.assertIn("тех же съёмок", page["msg"])
+            self.assertTrue(self.panel.best_grid({"all": True})["items"])
+
     def test_tap_downloads_at_once_and_second_tap_cancels(self):
         self.fake_start("scores")
         db, ids = self.app.store.db, [x["id"] for x in self.panel.best_grid({})["items"]]

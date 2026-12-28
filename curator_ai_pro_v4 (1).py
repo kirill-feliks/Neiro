@@ -3529,6 +3529,40 @@ def build_queue(app, model, limit=60, items=None):
     return queue
 
 
+def series_last(items, seen, step=64):
+    """Лучшие первыми, но кадры тех же съёмок, что вы уже видели или оценили, в конце: (фото, повтор ли это).
+
+    Точные копии здесь не отсеиваются: этим занимается сравнение отпечатков."""
+    try:
+        import numpy as np
+    except ImportError:
+        yield from ((item, False) for item in items)
+        return
+    known = {}
+    for name, vectors in (("emb", EMB_VECS), ("emb2", PHONE_VECS)):
+        rows = [vectors[h] for h in seen if h in vectors]
+        rows = [r for r in rows if r.shape == rows[0].shape]
+        known[name] = np.stack(rows).astype(np.float32) if rows else None
+    late = []
+    for at in range(0, len(items), step):         # порциями: обычно хватает первых
+        group = items[at:at + step]
+        again = [False] * len(group)
+        for name, vectors in (("emb2", PHONE_VECS), ("emb", EMB_VECS)):      # сильная нейросеть решает последней
+            base = known[name]
+            have = [i for i, item in enumerate(group) if base is not None and item["dhash"] in vectors
+                    and vectors[item["dhash"]].shape == base[0].shape]
+            if have:
+                close = (np.stack([vectors[group[i]["dhash"]] for i in have]).astype(np.float32) @ base.T).max(1)
+                for i, value in zip(have, close):
+                    again[i] = bool(value > SERIES_SIMILAR)
+        for item, repeat in zip(group, again):
+            if repeat:
+                late.append(item)
+            else:
+                yield item, False
+    yield from ((item, True) for item in late)
+
+
 def remember_shown(store, item):
     """Показанное фото запоминаем в SQLite: оно не вернётся ни в этой сессии, ни после
     перезапуска. OR IGNORE: не затираем более важные метки (skip, pick)."""
@@ -5812,7 +5846,9 @@ class Panel:
             return []
         with focus_scope(self.app, ""):
             pool = [{**i, "score": self.scores[i["path"]][0]} for i in candidates(self.app) if i["path"] in self.scores]
-        return list(itertools.islice(self.distinct(top_order(self.model, pool), HashIndex(rated_hashes(self.app.store))), TOP_SHOW))
+        rated = rated_hashes(self.app.store)
+        ranked = (item for item, _repeat in series_last(top_order(self.model, pool), rated))
+        return list(itertools.islice(self.distinct(ranked, HashIndex(rated)), TOP_SHOW))
 
     def top_save(self, data):
         """Сохранить показанный топ в NEIRO_Best/Топ. Фото с 👎 не сохраняются, сохранённые раньше не повторяются."""
@@ -6329,6 +6365,9 @@ class Panel:
     def best_grid(self, data):
         """Следующая страница лучших новых фото. Показанное на прошлой странице больше не повторяется."""
         looked = time.time() - self.best_opened >= 4      # промелькнувшая страница ни о чём не говорит
+        if looked and not data.get("shown"):       # закрыли крестиком и открыли снова: ту страницу вы уже видели
+            for item in self.best_items.values():
+                remember_shown(self.app.store, item)
         for shown in data.get("shown") or []:
             item = self.best_items.get(shown) if isinstance(shown, int) else None
             if item is not None:
@@ -6342,8 +6381,10 @@ class Panel:
         copied = {r[0] for r in self.app.store.db.execute("SELECT src_path FROM best_copies")}
         blocked = blocked_keys(self.app.store)
         with focus_scope(self.app, ""):
-            pool = [i for i in candidates(self.app) if (not learned or i["path"] in self.scores)
-                    and i["path"] not in copied and i["key"] not in blocked]
+            fresh_all = list(candidates(self.app))
+        met = rated_hashes(self.app.store) + [i["dhash"] for i in fresh_all if i["key"] in blocked or i["path"] in copied]
+        pool = [i for i in fresh_all if (not learned or i["path"] in self.scores)
+                and i["path"] not in copied and i["key"] not in blocked]
         for item in pool:                         # модели ещё нет: фото показываем всё равно, просто без рейтинга
             item["score"], item["doubt"] = self.scores[item["path"]] if learned else (random.random(), 0.0)
         # Теги, по которым есть что показать: любимые и те, что вы чаще лайкаете.
@@ -6364,9 +6405,13 @@ class Panel:
         more = bool(pool)
         pool = top_order(self.model if learned else None, (i for i in pool if i["score"] >= line))
         series, calib = [], self.model.d.get("calib") if learned else None
-        taken, out = HashIndex(rated_hashes(self.app.store)), []     # оценённое и его копии больше не предлагаем
-        for item in pool:
+        # оценённое, скачанное, показанное раньше и все их копии больше не предлагаем
+        taken, out, repeats = HashIndex(met), [], False
+        for item, repeat in ((i, False) for i in pool) if data.get("all") else series_last(pool, met):
             if len(out) >= 12:
+                break
+            if repeat:                            # остались только кадры знакомых съёмок: по кнопке
+                repeats = not out
                 break
             if (taken.near(item["dhash"]) or not Path(item["path"]).is_file()
                     or technical_quality(unpack(item["blob"]), item["w"], item["h"])[0] < MIN_BEST_QUALITY):
@@ -6388,6 +6433,10 @@ class Panel:
                 "Модель ещё не обучена, поэтому фото идут вперемешку. Скачанные станут первыми лайками.")
         mine = self.liked_tags()
         tags = [{"name": t, "mine": t in mine, "n": len(p)} for t, p in tagged.items() if p or t == want]
+        if repeats:
+            return {"items": [], "more": True, "tags": tags, "tag": want,
+                    "msg": "Новое закончилось. Остались кадры из тех же съёмок, что вы уже видели, и фото послабее. "
+                           "Нажмите «🔎 Искать сейчас», чтобы найти свежие."}
         if want and not out:
             return {"items": [], "more": False, "tags": tags, "tag": want,
                     "msg": f"Новые фото с тегом «{want}» закончились. Выберите другой тег или «Все»."}
