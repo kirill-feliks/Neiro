@@ -95,7 +95,7 @@ IMPORT_BATCH = 300             # сколько фото из выбранной
 PHONE_VEC_SECONDS = 600        # векторы на телефоне: одна порция, потом очередь отдаётся обучению
 MODEL_REV = 2                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
 SMART_TICK = 15                # «Умный режим»: как часто решать, что делать дальше, сек
-SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "pick": 30}   # настройки поиска
+SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "pick": 30, "floor": 4}   # настройки поиска
 SMART_TAG_REST = 3 * 86400     # недавно собранный тег отдыхает, пока есть другие
 BEST_GRID_TOP = 10             # сетка «Выбрать и скачать»: только верхние 10% рейтинга
 NEAR_K = 5                     # модели, обученные раньше: сколько ближайших лайков смотреть
@@ -111,6 +111,7 @@ AUTO_PICK_HOURS, AUTO_PICK_TOP = 20, 3   # автопилот: раз в ско�
 GOLD_LINE, GOLD_MIN = 9.5, 100  # эталоны (🔥): с какого балла и сколько их нужно, чтобы отдельный судья помогал, а не мешал
 SWEEP_DIR = "_Отсев NEIRO"     # сюда уборка папки переносит лишнее; ничего не удаляется
 MOOD_MAX = 1.0                 # больше чем на балл настроение оценку не сдвигает
+FLOOR_PAIRS = 0.7              # модель угадывает хуже: слабые фото сама не убирает
 AUTO_PICK_FROM = 200           # пока оценённых моделью фото меньше, «верхние 3%» ничего не значат
 NIGHT_FINISH = 3600            # за сколько секунд до утра ночь переходит к полному обучению
 SMART_QUIET = 180              # сек без действий: можно менять рейтинг, пока открыты «Лучшие»
@@ -4782,7 +4783,8 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <label>Тегов за поиск<input class="sin" id="s_tags" type="number" min="1" max="60"></label>
 <label>Автопоиск раз в, часов<input class="sin" id="s_hours" type="number" min="1" max="168"></label>
 <label>Всего фото за поиск (0: не ограничивать)<input class="sin" id="s_total" type="number" min="0" max="50000"></label>
-<label>Автопилот: откладывать лучших в день, до<input class="sin" id="s_pick" type="number" min="1" max="300"></label></div>
+<label>Автопилот: откладывать лучших в день, до<input class="sin" id="s_pick" type="number" min="1" max="300"></label>
+<label>Мусор: убирать новые фото с баллом ниже (0: не убирать)<input class="sin" id="s_floor" type="number" min="0" max="7"></label></div>
 <button id="big_btn" data-act="big-install" style="width:100%;margin:6px 0">💪 Установить сильную нейросеть (скачает 1,2 ГБ, займёт 0,3 ГБ)</button>
 <small>«Максимум» качает быстрее, но сайт может временно заблокировать ваш IP. Настройки сохраняются сами.</small></details>
 <button id="best_pick" class="yes" style="width:100%;margin-top:8px">⬇ Лучшие фото: нажал и скачал</button>
@@ -4822,7 +4824,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div id="k_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="k_cells"></div>
 <div class="bar"><button id="k_go" class="yes" style="grid-column:1/3">🧹 Убрать отмеченные</button><button id="k_undo">↩ Вернуть последнее</button><button id="k_close">✖ Закрыть</button></div></div>
 <div id="fgrid" class="gridbox"><div id="f_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="f_cells"></div>
-<div class="bar"><button id="f_kind">🤖 Что отобрал автопилот</button><button id="f_close">✖ Закрыть</button></div></div>
+<div class="bar"><select id="f_kind" class="sin"><option value="">🆕 Все новые</option><option value="picked">🤖 Что отобрал автопилот</option><option value="swept">🗑 Отсев: что убрал сам</option></select><button id="f_close">✖ Закрыть</button></div></div>
 <div id="dgrid" class="gridbox"><div id="d_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="d_cells"></div>
 <div class="bar"><button id="d_close" style="grid-column:1/3">✖ Закрыть</button></div></div>
 <div id="wgrid" class="gridbox"><div id="w_info" style="color:#93a0bb;margin:4px 2px"></div>
@@ -5221,17 +5223,20 @@ $('k_go').onclick=async()=>{if(sweepBusy)return;const ids=[...document.querySele
  if(ids.length){try{m=(await api('/sweepgo',{ids})).msg}catch(e){$('k_info').textContent='Ошибка связи. Повторите.';return}}sweepShow(!any,m)};
 $('k_undo').onclick=async()=>{try{const r=await api('/sweepgo',{undo:true});sweepShow(true,r.msg)}catch(e){$('k_info').textContent='Ошибка связи. Повторите.'}};
 $('k_close').onclick=()=>{$('kgrid').style.display='none';call('/next',{mode})};
-let freshNext=0,freshBusy=false,freshPicked=false;const freshMarks={wow:'🔥',like:'👍',mid:'👌',bad:'👎'};
-async function freshGo(first){if(freshBusy||freshNext===null)return;freshBusy=true;try{const r=await api('/recent',{from:freshNext,picked:freshPicked});freshNext=r.next;if(first)$('f_cells').textContent='';
+let freshNext=0,freshBusy=false,freshKind='',freshWeak=0;const freshMarks={wow:'🔥',like:'👍',mid:'👌',bad:'👎'};
+async function freshGo(first){if(freshBusy||freshNext===null)return;freshBusy=true;try{const r=await api('/recent',{from:freshNext,kind:freshKind});freshNext=r.next;if(first){$('f_cells').textContent='';freshWeak=0}freshWeak+=r.weak;
   r.items.forEach(x=>{const d=document.createElement('div'),im=document.createElement('img'),i=document.createElement('i'),p=document.createElement('p');im.loading='lazy';im.src='/img?t='+T+'&id='+x.id+'&s=360';
    im.onclick=()=>{$('zoom').firstChild.src='/img?t='+T+'&id='+x.id;$('zoom').style.display='block'};i.textContent=x.score!==null?'модель: '+x.score:x.mine?'оценено вами':'ещё без балла';
    const mark=m=>[...p.children].forEach(b=>b.classList.toggle('me',b.dataset.f===m));
    for(const k in freshMarks){const b=document.createElement('b');b.dataset.f=k;b.textContent=freshMarks[k];b.onclick=async()=>{try{const a=await api('/recentrate',{id:x.id,answer:k});mark(a.mine);if(a.msg)$('f_info').textContent=a.msg}catch(e){$('f_info').textContent='Ошибка связи. Нажмите ещё раз.'}};p.appendChild(b)}
    mark(x.mine);d.append(im,i,p);$('f_cells').appendChild(d)});
-  if(first)$('f_info').textContent=r.items.length?'Свежие сверху. 🔥 лучше лайка, 👍 нравится, 👌 нормально, 👎 нет. Ещё раз по той же: отменить.':freshPicked?'Автопилот ещё ничего не отложил.':'Новых фото пока нет.';
+  if(first)$('f_info').textContent=r.items.length?'Свежие сверху. 🔥 лучше лайка, 👍 нравится, 👌 нормально, 👎 нет. Ещё раз по той же: отменить.':freshKind==='picked'?'Автопилот ещё ничего не отложил.':freshKind?'Отсев пуст.':'Новых фото пока нет.';
+  if(first&&freshKind==='swept'&&r.items.length)$('f_info').textContent='Это я убрал сам. Если фото хорошее, поставьте оценку: оно вернётся на место, а я запомню.';
+  if(first&&!freshKind&&r.waiting)$('f_info').textContent+=' Ещё проверяю новых: '+r.waiting+'.';
+  if(!freshKind&&freshWeak){let w=$('f_weak');if(!w){w=document.createElement('div');w.id='f_weak';$('f_info').after(w)}w.style.cssText='color:#93a0bb;margin:4px 2px';w.textContent='Скрыто слабых (ниже '+r.floor+'): '+freshWeak}else if($('f_weak'))$('f_weak').textContent='';
   if(!r.items.length&&freshNext!==null)setTimeout(()=>freshGo(false),50)}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{freshBusy=false}}
 $('f_open').onclick=()=>{freshNext=0;$('fgrid').style.display='block';freshGo(true)};
-$('f_kind').onclick=()=>{if(freshBusy)return;freshPicked=!freshPicked;$('f_kind').textContent=freshPicked?'🆕 Все новые':'🤖 Что отобрал автопилот';freshNext=0;$('fgrid').scrollTop=0;freshGo(true)};$('f_close').onclick=()=>{$('fgrid').style.display='none';call('/next',{mode})};
+$('f_kind').onchange=()=>{freshKind=$('f_kind').value;freshNext=0;$('fgrid').scrollTop=0;freshBusy=false;freshGo(true)};$('f_close').onclick=()=>{$('fgrid').style.display='none';call('/next',{mode})};
 $('fgrid').addEventListener('scroll',()=>{const g=$('fgrid');if(g.scrollTop+g.clientHeight>g.scrollHeight-900)freshGo(false)});
 let savedNext=0,savedBusy=false;
 async function savedGo(first){if(savedBusy||savedNext===null)return;savedBusy=true;try{const r=await api('/saved',{from:savedNext});savedNext=r.next;
@@ -5247,12 +5252,12 @@ setInterval(async()=>{const w=[...document.querySelectorAll('#v_cells div')].fil
   w.forEach(d=>{const s=r.states[d.dataset.id];if(s&&s[0]!=='wait')siteSet(d,s[0],s[1])})}catch(e){}},1500);
 let smartLoaded=false;
 function smartShow(m){$('smart_text').textContent=m.text;if(smartLoaded)return;smartLoaded=true;
- for(const k of ['speed','count','tags','hours','links','total','pick'])$('s_'+k).value=m.settings[k]}
-function smartRead(){return {speed:$('s_speed').value,count:$('s_count').value,tags:$('s_tags').value,hours:$('s_hours').value,links:$('s_links').value,total:$('s_total').value,pick:$('s_pick').value}}
+ for(const k of ['speed','count','tags','hours','links','total','pick','floor'])$('s_'+k).value=m.settings[k]}
+function smartRead(){return {speed:$('s_speed').value,count:$('s_count').value,tags:$('s_tags').value,hours:$('s_hours').value,links:$('s_links').value,total:$('s_total').value,pick:$('s_pick').value,floor:$('s_floor').value}}
 async function smartSend(go){if(!smartLoaded)return;if(go)$('smart_text').textContent='Запускаю поиск…';
  try{const r=await api('/smart',{...smartRead(),go});if(go)$('smart_text').textContent=r.msg}catch(e){$('smart_text').textContent='Ошибка связи. Повторите.'}}
 $('s_go').onclick=()=>smartSend(true);
-for(const k of ['speed','count','tags','hours','links','total','pick'])$('s_'+k).onchange=()=>smartSend(false);
+for(const k of ['speed','count','tags','hours','links','total','pick','floor'])$('s_'+k).onchange=()=>smartSend(false);
 $('s_stop').onclick=()=>call('/act',{mode,act:'harvest-stop'});
 try{$('b_bad').checked=localStorage.getItem('neiro_rest_bad')==='1'}catch(e){}
 $('b_bad').onchange=()=>{try{localStorage.setItem('neiro_rest_bad',$('b_bad').checked?'1':'0')}catch(e){}bestLabel()};
@@ -5820,7 +5825,7 @@ class Panel:
         saved = {**SMART_DEFAULTS, **(self.smart_get().get("settings") or {})}
         if data:
             for key, low, high in (("count", 1, 50000), ("tags", 1, 60), ("hours", 1, 168),
-                                   ("total", 0, 50000), ("pick", 1, 300)):
+                                   ("total", 0, 50000), ("pick", 1, 300), ("floor", 0, 7)):
                 try:
                     saved[key] = max(low, min(int(data[key]), high))
                 except (KeyError, TypeError, ValueError):
@@ -5911,6 +5916,7 @@ class Panel:
         elif self.job_act in ("train", "train-quick", "self", "scores") and not failed:
             self.smart_set(need_scores=False, scores_ts=time.time())
             self.auto_pick()
+            self.auto_sweep()
 
     def smart_free_gb(self):
         try:
@@ -6252,6 +6258,8 @@ class Panel:
             lines.append("Больше всего беру отсюда: " + "; ".join(
                 f"{urlparse(u).netloc}{urlparse(u).path[:30]} ({n} фото, удачных {good}%)"
                 for u, n, good in state["sources"]) + ".")
+        if state.get("floor_note"):
+            lines.append(state["floor_note"])
         if state.get("pilot") and state.get("pick_note"):
             lines.append(state["pick_note"])
         return {"on": self.smart_on, "pilot": bool(self.smart_on and state.get("pilot")), "settings": settings,
@@ -6626,21 +6634,9 @@ class Panel:
                 out.append({"path": path, "why": why, "score": score})
         return sorted(out, key=lambda i: i["score"] if i["score"] is not None else -1.0)
 
-    def sweep_go(self, data):
-        """Перенести отмеченное в «_Отсев NEIRO» (или вернуть последнюю уборку). Файлы не удаляются."""
+    def move_photos(self, moves):
+        """Перенести файлы вместе с записями о них: ([(откуда, куда)], байт). Чего нет на месте, пропускаем."""
         store = self.app.store
-        batches = store.get("sweeps") or []
-        if data.get("undo"):
-            if not batches:
-                return {"msg": "Возвращать нечего."}
-            moves = [(new, old) for old, new in batches.pop()]
-        else:
-            base = self.app.source
-            moves = []
-            for wanted in data.get("ids") or []:
-                item = self.sweep_items.pop(wanted, None) if isinstance(wanted, int) else None
-                if item is not None:
-                    moves.append((item["path"], str(base / SWEEP_DIR / Path(item["path"]).relative_to(base))))
         done, size = [], 0
         for old, new in moves:
             source, target = Path(old), Path(new)
@@ -6659,6 +6655,55 @@ class Panel:
                 db.execute("UPDATE ratings SET path=? WHERE path=?", (str(target), old))
             if old in self.scores:
                 self.scores[str(target)] = self.scores.pop(old)
+        return done, size
+
+    def auto_sweep(self):
+        """Умный режим сам убирает из галереи только что скачанный мусор: неоценённые фото с баллом ниже порога.
+
+        Файлы не удаляются. Фото, скачанные до появления этой функции, не трогаем: для них есть «Уборка папки»."""
+        floor, state, store = self.smart_settings()["floor"], self.smart_get(), self.app.store
+        if not state.get("floor_ts"):
+            state["floor_ts"] = time.time()
+            self.smart_set(floor_ts=state["floor_ts"])
+        if not (self.smart_on and floor and self.model
+                and (self.model.d.get("metrics") or {}).get("pairs", 0) >= FLOOR_PAIRS):
+            return 0
+        base, home = self.app.source, str(self.app.source / "Harvest") + "/"
+        rated = {r[0] for r in store.db.execute("SELECT dhash FROM ratings")}
+        saved = {r[0] for r in store.db.execute("SELECT src_path FROM best_copies")}
+        blind = bool(state.get("vision_error"))          # нейросети на телефоне нет: судим по тому, что есть
+        moves = []
+        for path, hsh in store.db.execute("SELECT path,dhash FROM photos WHERE feats IS NOT NULL AND mtime>=?",
+                                          (int(state["floor_ts"]),)).fetchall():
+            score = self.scores.get(path)
+            if (path.startswith(home) and score and score[0] < floor and hsh not in rated and path not in saved
+                    and (blind or self.model.sees(int(hsh, 16)))):
+                moves.append((path, str(base / SWEEP_DIR / Path(path).relative_to(base))))
+        scores = {old: self.scores[old][0] for old, _new in moves}
+        done, _size = self.move_photos(moves)
+        if done:
+            swept = store.get("auto_swept") or []
+            store.put("auto_swept", (swept + [[new, old, round(scores[old], 1)] for old, new in done])[-20000:])
+            self.smart_set(floor_note=f"Отсеял слабых фото (ниже {floor}): {len(done)}, всего {len(swept) + len(done)}. "
+                                      "Проверить: «🆕 Новые фото» → «🗑 Отсев».")
+        return len(done)
+
+    def sweep_go(self, data):
+        """Перенести отмеченное в «_Отсев NEIRO» (или вернуть последнюю уборку). Файлы не удаляются."""
+        store = self.app.store
+        batches = store.get("sweeps") or []
+        if data.get("undo"):
+            if not batches:
+                return {"msg": "Возвращать нечего."}
+            moves = [(new, old) for old, new in batches.pop()]
+        else:
+            base = self.app.source
+            moves = []
+            for wanted in data.get("ids") or []:
+                item = self.sweep_items.pop(wanted, None) if isinstance(wanted, int) else None
+                if item is not None:
+                    moves.append((item["path"], str(base / SWEEP_DIR / Path(item["path"]).relative_to(base))))
+        done, size = self.move_photos(moves)
         if data.get("undo"):
             failed = [(new, old) for old, new in moves if old not in {o for o, _n in done}]
             store.put("sweeps", batches + ([failed] if failed else []))
@@ -6676,26 +6721,41 @@ class Panel:
         if not at:
             self.recent_items = {}
         fields = "SELECT path,size,mtime,feats,dhash,w,h FROM photos WHERE feats IS NOT NULL AND ver=? "
-        if data.get("picked"):                    # только то, что отложил автопилот, последние первыми
-            wanted = (self.app.store.get("auto_picked") or [])[::-1][at:at + 30]
-            rows = [r for h in wanted for r in db.execute(fields + "AND dhash=? LIMIT 1", (FEATURE_VERSION, h))]
-            more = len(wanted) == 30
-        else:
-            rows = db.execute(fields + "ORDER BY mtime DESC,path LIMIT 30 OFFSET ?", (FEATURE_VERSION, at)).fetchall()
-            more = len(rows) == 30
-        shown, out = {i["dhash"] for i in self.recent_items.values()}, []
-        for path, size, mtime, blob, hsh, w, h in rows:
-            if path.startswith(service) or int(hsh, 16) in shown or not Path(path).is_file():
-                continue
-            shown.add(int(hsh, 16))
-            mine = db.execute("SELECT score FROM ratings WHERE dhash=? ORDER BY ts DESC", (hsh,)).fetchone()
-            guess = self.scores.get(path)
-            self.grid_serial += 1
-            self.recent_items[self.grid_serial] = {"path": path, "key": file_key(size, mtime, path), "blob": blob,
-                                                   "dhash": int(hsh, 16), "w": w, "h": h, "score": guess and guess[0]}
-            out.append({"id": self.grid_serial, "score": round(guess[0], 1) if guess else None,
-                        "mine": self.recent_mark(mine[0]) if mine else ""})
-        return {"items": out, "next": at + 30 if more else None}
+        kind, floor = data.get("kind"), self.smart_settings()["floor"]
+        shown, out, weak, waiting, more = {i["dhash"] for i in self.recent_items.values()}, [], 0, 0, True
+        swept = (self.app.store.get("auto_swept") or [])[::-1] if kind == "swept" else []
+        while more and len(out) < 30:
+            if kind == "swept":                   # что умный режим отсеял сам
+                wanted = swept[at:at + 30]
+                rows = [(*r, row[2]) for row in wanted for r in db.execute(fields + "AND path=?", (FEATURE_VERSION, row[0]))]
+            elif kind == "picked":                # только то, что отложил автопилот, последние первыми
+                wanted = (self.app.store.get("auto_picked") or [])[::-1][at:at + 30]
+                rows = [(*r, None) for h in wanted for r in db.execute(fields + "AND dhash=? LIMIT 1", (FEATURE_VERSION, h))]
+            else:
+                wanted = db.execute(fields + "ORDER BY mtime DESC,path LIMIT 30 OFFSET ?", (FEATURE_VERSION, at)).fetchall()
+                rows = [(*r, None) for r in wanted]
+            at, more = at + 30, len(wanted) == 30
+            for path, size, mtime, blob, hsh, w, h, old_score in rows:
+                if kind != "swept" and path.startswith(service) or int(hsh, 16) in shown:
+                    continue
+                mine = db.execute("SELECT score FROM ratings WHERE dhash=? ORDER BY ts DESC", (hsh,)).fetchone()
+                guess = [old_score] if old_score is not None else self.scores.get(path)
+                if not kind and not mine and floor and self.model and self.scores:
+                    if guess is None:             # только что скачано: сначала пусть посмотрит нейросеть
+                        waiting += 1
+                        continue
+                    if guess[0] < floor:
+                        weak += 1
+                        continue
+                if not Path(path).is_file():
+                    continue
+                shown.add(int(hsh, 16))
+                self.grid_serial += 1
+                self.recent_items[self.grid_serial] = {"path": path, "key": file_key(size, mtime, path), "blob": blob,
+                                                       "dhash": int(hsh, 16), "w": w, "h": h, "score": guess and guess[0]}
+                out.append({"id": self.grid_serial, "score": round(guess[0], 1) if guess else None,
+                            "mine": self.recent_mark(mine[0]) if mine else ""})
+        return {"items": out, "next": at if more else None, "weak": weak, "waiting": waiting, "floor": floor}
 
     def recent_mark(self, score):
         return "wow" if score >= 9.5 else "like" if score >= STRONG_PLUS else "bad" if score <= STRONG_MINUS else "mid"
@@ -6719,8 +6779,17 @@ class Panel:
         add_rating(self.app.store, item, item["path"], self.VERSUS[answer], self.session, item["score"], "manual")
         item["_mine"] = answer
         self.dirty = True
+        note = ""
+        if answer != "bad":                       # отсеяли зря: фото возвращается на своё место
+            swept = self.app.store.get("auto_swept") or []
+            back = next((row for row in swept if row[0] == item["path"]), None)
+            done = self.move_photos([(back[0], back[1])])[0] if back else []
+            if done:
+                item["path"] = done[0][1]
+                self.app.store.put("auto_swept", [row for row in swept if row is not back])
+                note = "Вернул фото на место."
         self.autotrain()
-        return {"mine": answer, "msg": ""}
+        return {"mine": answer, "msg": note}
 
     def recheck(self, data):
         """Сетка сомнительных оценок. Показанные и не изменённые считаются подтверждёнными и не возвращаются."""

@@ -2852,7 +2852,7 @@ class SmartModeTests(unittest.TestCase):
     def test_bad_settings_are_clamped_and_running_search_is_not_doubled(self):
         self.panel.smart_config({"count": "abc", "tags": 999, "hours": -4, "speed": "warp"})
         self.assertEqual(self.panel.smart_settings(),
-                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "pick": 30})
+                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "pick": 30, "floor": 4})
         with mock.patch.object(self.panel, "harvest_running", return_value=True):
             self.assertIn("уже идёт", self.panel.smart_config({"go": True})["msg"])
         self.assertEqual(self.harvests, [])
@@ -3120,7 +3120,7 @@ class SmartModeTests(unittest.TestCase):
             panel.smart_set(pick_ts=0)
             panel.auto_pick()
             again = store.get("auto_picked")
-            shown = panel.recent_photos({"picked": True})["items"]
+            shown = panel.recent_photos({"kind": "picked"})["items"]
             self.assertEqual([f"{panel.recent_items[x['id']]['dhash']:016x}" for x in shown], again[::-1])
             self.assertEqual(len(again), len(set(again)))        # уже отложенное не повторяется
         self.assertEqual(store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], ratings)   # это не лайки
@@ -3240,6 +3240,57 @@ class SmartModeTests(unittest.TestCase):
         self.panel.smart_tick()
         self.assertEqual(self.ran, ["train"])
         self.assertGreater(self.panel.smart_get()["rev_ts"], 0)
+
+    def test_weak_new_photos_are_hidden_and_put_aside_and_a_like_brings_them_back(self):
+        panel, store = self.panel, self.app.store
+        panel.start("scores")
+        panel.smart_on = True
+        panel.smart_set(floor_ts=1, vision_error="нет", pick_ts=time.time())
+        folder = self.root / "Harvest" / "new"
+        for i in range(4):
+            make_photo(folder / f"{i}.jpg", 0.9, 7000 + i)
+        APP.scan(self.app)
+        path = lambda n: str(folder / f"{n}.jpg")
+        camera = next(p for p in panel.scores if "Harvest" not in p)
+        panel.scores.update({path(0): (1.5, 0), path(1): (2.0, 0), path(2): (8.0, 0), camera: (0.5, 0)})
+        hashes = dict(store.db.execute("SELECT path,dhash FROM photos"))
+        with store.db:                                         # второе слабое фото вы уже лайкнули
+            store.db.execute("INSERT INTO ratings VALUES('k',?,?,9,?,1,1,NULL,'manual',?)",
+                             (hashes[path(1)], path(1), b"", APP.FEATURE_VERSION))
+        got = panel.recent_photos({})
+        names = {Path(panel.recent_items[x["id"]]["path"]).name for x in got["items"] if "/new/" in panel.recent_items[x["id"]]["path"]}
+        self.assertEqual(names, {"1.jpg", "2.jpg"})            # слабое скрыто, непроверенное ждёт
+        self.assertGreaterEqual((got["weak"], got["waiting"]), (1, 1))
+        with mock.patch.object(APP, "FLOOR_PAIRS", 0):
+            panel.smart_settings({"floor": 0})
+            self.assertEqual(panel.auto_sweep(), 0)
+            panel.smart_settings({"floor": 4})
+            self.assertEqual(panel.auto_sweep(), 1)
+            self.assertEqual(panel.auto_sweep(), 0)
+        self.assertFalse(Path(path(0)).exists())
+        self.assertTrue(Path(path(1)).exists() and Path(path(3)).exists() and Path(camera).exists())
+        swept = panel.recent_photos({"kind": "swept"})["items"]
+        self.assertEqual([x["score"] for x in swept], [1.5])
+        self.assertIn("Вернул", panel.recent_rate({"id": swept[0]["id"], "answer": "like"})["msg"])
+        self.assertTrue(Path(path(0)).exists())
+        self.assertEqual(panel.recent_photos({"kind": "swept"})["items"], [])
+        self.assertIn("Отсеял", panel.smart_info()["text"])
+
+    def test_weak_photos_stay_while_the_model_guesses_badly_or_were_downloaded_before(self):
+        panel = self.panel
+        panel.start("scores")
+        panel.smart_on = True
+        make_photo(self.root / "Harvest" / "new" / "0.jpg", 0.9, 7100)
+        APP.scan(self.app)
+        panel.scores[str(self.root / "Harvest" / "new" / "0.jpg")] = (1.0, 0)
+        panel.smart_set(floor_ts=1, vision_error="нет")
+        with mock.patch.object(APP, "FLOOR_PAIRS", 1.1):
+            self.assertEqual(panel.auto_sweep(), 0)
+        with mock.patch.object(APP, "FLOOR_PAIRS", 0):
+            panel.smart_set(vision_error="")
+            self.assertEqual(panel.auto_sweep(), 0)            # нейросеть это фото ещё не видела
+            panel.smart_set(floor_ts=time.time() + 60, vision_error="нет")
+            self.assertEqual(panel.auto_sweep(), 0)
 
     def test_night_can_be_stopped(self):
         self.panel.night_toggle({"hour": 6})
