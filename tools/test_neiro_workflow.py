@@ -3145,7 +3145,17 @@ class SmartModeTests(unittest.TestCase):
         self.assertEqual(count(), before + 1)
         self.assertEqual(panel.recent_rate({"id": first["id"], "answer": "bad"})["mine"], "")       # отменили
         self.assertEqual(count(), before)
-        old = next(x for x in items if x["mine"])                # уже оценённое тоже можно исправить и вернуть
+        self.assertFalse([x for x in items if x["mine"]])        # оценённое среди новых не показывается
+        panel.recent_rate({"id": first["id"], "answer": "like"})
+        paths = lambda got: [panel.recent_items[x["id"]]["path"] for x in got["items"]]
+        self.assertNotIn(newest, paths(panel.recent_photos({})))
+        mine = panel.recent_photos({"kind": "mine"})             # зато есть в своём списке, последнее первым
+        self.assertEqual(paths(mine)[0], newest)
+        self.assertTrue(all(x["mine"] for x in mine["items"]))
+        self.assertEqual(panel.recent_rate({"id": mine["items"][0]["id"], "answer": "bad"})["mine"], "bad")
+        with db:
+            db.execute("DELETE FROM ratings WHERE path=?", (newest,))
+        old = panel.recent_photos({"kind": "mine"})["items"][0]  # исправленное можно вернуть
         other = "bad" if old["mine"] != "bad" else "like"
         self.assertEqual(panel.recent_rate({"id": old["id"], "answer": other})["mine"], other)
         self.assertEqual(panel.recent_rate({"id": old["id"], "answer": other})["mine"], old["mine"])
@@ -3259,7 +3269,7 @@ class SmartModeTests(unittest.TestCase):
                              (hashes[path(1)], path(1), b"", APP.FEATURE_VERSION))
         got = panel.recent_photos({})
         names = {Path(panel.recent_items[x["id"]]["path"]).name for x in got["items"] if "/new/" in panel.recent_items[x["id"]]["path"]}
-        self.assertEqual(names, {"1.jpg", "2.jpg"})            # слабое скрыто, непроверенное ждёт
+        self.assertEqual(names, {"2.jpg"})                     # слабое и оценённое скрыты, непроверенное ждёт
         self.assertGreaterEqual((got["weak"], got["waiting"]), (1, 1))
         with mock.patch.object(APP, "FLOOR_PAIRS", 0):
             panel.smart_settings({"floor": 0})

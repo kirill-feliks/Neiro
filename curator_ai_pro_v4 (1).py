@@ -4761,6 +4761,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 #w_refs div{position:relative}#w_refs img{width:100%;height:22vh;object-fit:contain}#w_refs i{position:absolute;left:4px;top:4px;background:#0b0f19cc;border-radius:8px;padding:2px 6px;font-style:normal;font-size:13px}
 #k_cells div:not(.on){opacity:.45}#kgrid .g div.on::after{content:"🗑"!important}
 #f_cells{grid-template-columns:1fr 1fr}#f_cells p{display:grid;grid-template-columns:repeat(4,1fr);margin:0}#f_cells p b{text-align:center;padding:9px 0;font-size:20px;opacity:.4;cursor:pointer}
+#f_cells>div.gone{opacity:.35;transition:opacity .4s}
 #f_cells p b.me{opacity:1;background:#175c3b;border-radius:8px}#f_cells div i{top:5px;bottom:auto}
 #zoom{display:none;position:fixed;inset:0;background:#000e;z-index:60}#zoom img{width:100%;height:100%;object-fit:contain}
 #sgrid .g u.got{top:36px;font-size:13px;background:#175c3b;color:#fff}#sgrid .g div[data-state=have]{opacity:.65}#sgrid .g div.on::after{content:none!important}
@@ -4793,7 +4794,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <button id="l_open" class="yes" style="width:100%;margin-top:8px">🎓 Урок: 40 фото, на которых модель учится лучше всего</button>
 <button id="w_open" style="width:100%;margin-top:8px">⚖ Сравнение: точный балл новым фото</button>
 <button id="t_open" class="yes" style="width:100%;margin-top:8px">🏆 Топ-48: оценить и сохранить</button>
-<button id="f_open" style="width:100%;margin-top:8px">🆕 Новые фото: посмотреть и исправить оценки</button>
+<button id="f_open" style="width:100%;margin-top:8px">🆕 Новые фото: посмотреть и оценить</button>
 <button id="k_open" style="width:100%;margin-top:8px">🧹 Уборка папки: убрать лишнее, оставить топ</button>
 <button id="d_open" style="width:100%;margin-top:8px">📥 Скачанные фото</button>
 <button id="c_open" style="width:100%;margin-top:8px">🔍 Перепроверить мои оценки (делает умнее)</button></div>
@@ -4827,7 +4828,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div id="k_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="k_cells"></div>
 <div class="bar"><button id="k_go" class="yes" style="grid-column:1/3">🧹 Убрать отмеченные</button><button id="k_undo">↩ Вернуть последнее</button><button id="k_close">✖ Закрыть</button></div></div>
 <div id="fgrid" class="gridbox"><div id="f_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="f_cells"></div>
-<div class="bar"><button id="f_save" class="yes" style="grid-column:1/3;display:none">💾 Сохранить топ в папку (кроме 👎)</button><select id="f_kind" class="sin"><option value="top">🏆 Топ-48</option><option value="">🆕 Все новые</option><option value="picked">🤖 Что отобрал автопилот</option><option value="swept">🗑 Отсев: что убрал сам</option></select><button id="f_close">✖ Закрыть</button></div></div>
+<div class="bar"><button id="f_save" class="yes" style="grid-column:1/3;display:none">💾 Сохранить топ в папку (кроме 👎)</button><select id="f_kind" class="sin"><option value="top">🏆 Топ-48</option><option value="">🆕 Все новые</option><option value="picked">🤖 Что отобрал автопилот</option><option value="swept">🗑 Отсев: что убрал сам</option><option value="mine">✏️ Мои оценки: исправить</option></select><button id="f_close">✖ Закрыть</button></div></div>
 <div id="dgrid" class="gridbox"><div id="d_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="d_cells"></div>
 <div class="bar"><button id="d_close" style="grid-column:1/3">✖ Закрыть</button></div></div>
 <div id="wgrid" class="gridbox"><div id="w_info" style="color:#93a0bb;margin:4px 2px"></div>
@@ -5227,21 +5228,26 @@ $('k_go').onclick=async()=>{if(sweepBusy)return;const ids=[...document.querySele
 $('k_undo').onclick=async()=>{try{const r=await api('/sweepgo',{undo:true});sweepShow(true,r.msg)}catch(e){$('k_info').textContent='Ошибка связи. Повторите.'}};
 $('k_close').onclick=()=>{$('kgrid').style.display='none';call('/next',{mode})};
 let freshNext=0,freshBusy=false,freshKind='',freshWeak=0;const freshMarks={wow:'🔥',like:'👍',mid:'👌',bad:'👎'};
-async function freshGo(first){if(freshBusy||freshNext===null)return;freshBusy=true;try{const r=await api('/recent',{from:freshNext,kind:freshKind});freshNext=r.next;if(first){$('f_cells').textContent='';freshWeak=0}freshWeak+=r.weak;
+let freshIds=[];
+function freshLeave(d,mine){clearTimeout(d.leave);d.classList.toggle('gone',!!mine&&freshKind!=='mine');if(!mine||freshKind==='mine')return;
+ d.leave=setTimeout(()=>{const kind=freshKind;d.remove();if($('fgrid').style.display==='none'||document.querySelector('#f_cells>div'))return;
+  if(kind==='top'){freshNext=0;freshGo(false,true)}else if(freshNext!==null)freshGo(false);else $('f_info').textContent='Здесь всё оценено.'},2500)}
+async function freshGo(first,keep){if(freshBusy||freshNext===null)return;freshBusy=true;try{const r=await api('/recent',{from:freshNext,kind:freshKind,keep:!!keep});freshNext=r.next;if(first){$('f_cells').textContent='';freshWeak=0;freshIds=[]}freshIds.push(...r.items.map(x=>x.id));if(keep)$('f_info').textContent=r.items.length?'Следующие лучшие.':'Топ весь оценён. Нажмите «Сохранить», а новые появятся после поиска.';freshWeak+=r.weak;
   r.items.forEach(x=>{const d=document.createElement('div'),im=document.createElement('img'),i=document.createElement('i'),p=document.createElement('p');im.loading='lazy';im.src='/img?t='+T+'&id='+x.id+'&s=360';
    im.onclick=()=>{$('zoom').firstChild.src='/img?t='+T+'&id='+x.id;$('zoom').style.display='block'};if(x.saved)d.dataset.saved=1;d.dataset.id=x.id;i.textContent=(x.saved?'💾 ':'')+(x.score!==null?'модель: '+x.score:x.mine?'оценено вами':'ещё без балла');
    const mark=m=>[...p.children].forEach(b=>b.classList.toggle('me',b.dataset.f===m));
-   for(const k in freshMarks){const b=document.createElement('b');b.dataset.f=k;b.textContent=freshMarks[k];b.onclick=async()=>{try{const a=await api('/recentrate',{id:x.id,answer:k});mark(a.mine);if(a.msg)$('f_info').textContent=a.msg}catch(e){$('f_info').textContent='Ошибка связи. Нажмите ещё раз.'}};p.appendChild(b)}
+   for(const k in freshMarks){const b=document.createElement('b');b.dataset.f=k;b.textContent=freshMarks[k];b.onclick=async()=>{try{const a=await api('/recentrate',{id:x.id,answer:k});mark(a.mine);freshLeave(d,a.mine);if(a.msg)$('f_info').textContent=a.msg}catch(e){$('f_info').textContent='Ошибка связи. Нажмите ещё раз.'}};p.appendChild(b)}
    mark(x.mine);d.append(im,i,p);$('f_cells').appendChild(d)});
-  if(first)$('f_info').textContent=r.items.length?'Свежие сверху. 🔥 лучше лайка, 👍 нравится, 👌 нормально, 👎 нет. Ещё раз по той же: отменить.':freshKind==='picked'?'Автопилот ещё ничего не отложил.':freshKind?'Отсев пуст.':'Новых фото пока нет.';
-  if(first&&freshKind==='top')$('f_info').textContent=r.items.length?'Лучшее из всей галереи, что вы ещё не оценили. Оцените и сохраните: в следующий раз здесь будут новые.':'Топа пока нет: нужен рейтинг. Нажмите «🧠 Обучить» или дождитесь умного режима.';
+  if(first)$('f_info').textContent=r.items.length?'Свежие сверху. 🔥 лучше лайка, 👍 нравится, 👌 нормально, 👎 нет. Оценённое исчезает через 2 секунды; ещё раз по той же кнопке: отменить.':freshKind==='picked'?'Автопилот ещё ничего не отложил.':freshKind?'Отсев пуст.':'Новых фото пока нет.';
+  if(first&&freshKind==='top')$('f_info').textContent=r.items.length?'Лучшее из всей галереи, что вы ещё не оценили. Оцените и сохраните: оценённые исчезают, за ними придут следующие.':'Топа пока нет: нужен рейтинг. Нажмите «🧠 Обучить» или дождитесь умного режима.';
+  if(first&&freshKind==='mine')$('f_info').textContent='Ваши оценки, последние сверху. Нажмите другую, чтобы исправить.';
   if(first&&freshKind==='swept'&&r.items.length)$('f_info').textContent='Это я убрал сам. Если фото хорошее, поставьте оценку: оно вернётся на место, а я запомню.';
   if(first&&!freshKind&&r.waiting)$('f_info').textContent+=' Ещё проверяю новых: '+r.waiting+'.';
   if(!freshKind&&freshWeak){let w=$('f_weak');if(!w){w=document.createElement('div');w.id='f_weak';$('f_info').after(w)}w.style.cssText='color:#93a0bb;margin:4px 2px';w.textContent='Скрыто слабых (ниже '+r.floor+'): '+freshWeak}else if($('f_weak'))$('f_weak').textContent='';
   if(!r.items.length&&freshNext!==null)setTimeout(()=>freshGo(false),50)}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{freshBusy=false}}
 function freshOpen(kind){freshKind=kind;$('f_kind').value=kind;$('f_save').style.display=kind==='top'?'block':'none';$('fgrid').style.display='block';$('fgrid').scrollTop=0;$('f_cells').textContent='';$('f_info').textContent='Секунду…';freshNext=0;freshBusy=false;freshGo(true)}
 $('t_open').onclick=()=>freshOpen('top');$('f_open').onclick=()=>freshOpen('');$('f_kind').onchange=()=>freshOpen($('f_kind').value);
-$('f_save').onclick=async()=>{const b=$('f_save');b.disabled=true;try{const r=await api('/topsave',{ids:[...document.querySelectorAll('#f_cells>div')].map(d=>+d.dataset.id)});$('f_info').textContent=r.msg;$('fgrid').scrollTop=0}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{b.disabled=false}};
+$('f_save').onclick=async()=>{const b=$('f_save');b.disabled=true;try{const r=await api('/topsave',{ids:freshIds});$('f_info').textContent=r.msg;$('fgrid').scrollTop=0}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{b.disabled=false}};
 $('f_close').onclick=()=>{$('fgrid').style.display='none';call('/next',{mode})};
 $('fgrid').addEventListener('scroll',()=>{const g=$('fgrid');if(g.scrollTop+g.clientHeight>g.scrollHeight-900)freshGo(false)});
 let savedNext=0,savedBusy=false;
@@ -6739,7 +6745,7 @@ class Panel:
             swept = store.get("auto_swept") or []
             store.put("auto_swept", (swept + [[new, old, round(scores[old], 1)] for old, new in done])[-20000:])
             self.smart_set(floor_note=f"Отсеял слабых фото (ниже {floor}): {len(done)}, всего {len(swept) + len(done)}. "
-                                      "Проверить: «🆕 Новые фото» → «🗑 Отсев».")
+                                      "Проверить: «🆕 Новые фото», внизу «🗑 Отсев».")
         return len(done)
 
     def sweep_go(self, data):
@@ -6772,7 +6778,7 @@ class Panel:
         """Недавно появившиеся фото, новые первыми: балл модели и ваша оценка, которую можно поставить или исправить."""
         at = data.get("from") if isinstance(data.get("from"), int) and data["from"] > 0 else 0
         db, service = self.app.store.db, tuple(excluded_prefixes(self.app))
-        if not at:
+        if not at and not data.get("keep"):
             self.recent_items = {}
         fields = "SELECT path,size,mtime,feats,dhash,w,h FROM photos WHERE feats IS NOT NULL AND ver=? "
         kind, floor = data.get("kind"), self.smart_settings()["floor"]
@@ -6785,11 +6791,17 @@ class Panel:
                             "saved": f"{item['dhash']:016x}" in saved})
             return {"items": out, "next": None, "weak": 0, "waiting": 0, "floor": floor}
         shown, out, weak, waiting, more = {i["dhash"] for i in self.recent_items.values()}, [], 0, 0, True
+        # оценённое (и его копии) больше не показываем; исправить оценку можно в списке «Мои оценки»
+        rated = HashIndex(rated_hashes(self.app.store)) if kind != "mine" else None
         swept = (self.app.store.get("auto_swept") or [])[::-1] if kind == "swept" else []
         while more and len(out) < 30:
             if kind == "swept":                   # что умный режим отсеял сам
                 wanted = swept[at:at + 30]
                 rows = [(*r, row[2]) for row in wanted for r in db.execute(fields + "AND path=?", (FEATURE_VERSION, row[0]))]
+            elif kind == "mine":                  # ваши оценки, последние первыми
+                wanted = db.execute("SELECT dhash FROM ratings WHERE origin!='import' GROUP BY dhash "
+                                    "ORDER BY MAX(ts) DESC,dhash LIMIT 30 OFFSET ?", (at,)).fetchall()
+                rows = [(*r, None) for (h,) in wanted for r in db.execute(fields + "AND dhash=?", (FEATURE_VERSION, h))]
             elif kind == "picked":                # только то, что отложил автопилот, последние первыми
                 wanted = (self.app.store.get("auto_picked") or [])[::-1][at:at + 30]
                 rows = [(*r, None) for h in wanted for r in db.execute(fields + "AND dhash=? LIMIT 1", (FEATURE_VERSION, h))]
@@ -6798,11 +6810,13 @@ class Panel:
                 rows = [(*r, None) for r in wanted]
             at, more = at + 30, len(wanted) == 30
             for path, size, mtime, blob, hsh, w, h, old_score in rows:
-                if kind != "swept" and path.startswith(service) or int(hsh, 16) in shown:
+                if kind not in ("swept", "mine") and path.startswith(service) or int(hsh, 16) in shown:
+                    continue
+                if rated is not None and rated.near(int(hsh, 16)):
                     continue
                 mine = db.execute("SELECT score FROM ratings WHERE dhash=? ORDER BY ts DESC", (hsh,)).fetchone()
                 guess = [old_score] if old_score is not None else self.scores.get(path)
-                if not kind and not mine and floor and self.model and self.scores:
+                if not kind and floor and self.model and self.scores:
                     if guess is None:             # только что скачано: сначала пусть посмотрит нейросеть
                         waiting += 1
                         continue
