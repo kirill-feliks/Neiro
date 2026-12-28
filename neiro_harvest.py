@@ -961,7 +961,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     post_urls: set[str] = set()               # страницы галерей (режим тегов)
     viewer_urls: set[str] = set()             # страницы одного фото внутри галереи («клик по фото»)
     gallery_root: dict[str, str] = {}         # url галереи -> её путь (чтобы не уйти в «похожие»)
-    tag_pages = 0
+    tag_pages = tags_found = 0
     start_dir = urllib.parse.urlsplit(start).path.rstrip("/")
     inherited: dict[str, tuple[list, list]] = {}   # страница → (теги родителя, теги-источники)
     page_source_tag = slug_tag(start) if exact_tag or tags else ""
@@ -1260,8 +1260,10 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                             continue
                         if exact_tag and not own_pagination(link):
                             continue                   # выбран конкретный тег: чужие теги не трогаем
-                        if max_tags and len(seen_pages) >= max_tags + 1 + len(post_urls):   # 0 = все теги
-                            break
+                        if not re.search(r"/(page/)?\d{1,4}/?$|[?&]page=", link):    # страницы 2, 3… это не новые теги
+                            if max_tags and tags_found >= max_tags:                 # 0 = все теги
+                                continue
+                            tags_found += 1
                         seen_pages.add(link)
                         queue.append((link, level + 1))
             elif level < depth:

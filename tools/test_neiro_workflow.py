@@ -2417,6 +2417,36 @@ class FakeVision:
         return (v / max(float(np.linalg.norm(v)), 1e-6)).astype(np.float32).tobytes()
 
 
+class LauncherTests(unittest.TestCase):
+    def run_with(self, codes):
+        """Запуск run_panel.sh с поддельным python: он падает с заданными кодами."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "bin").mkdir()
+            (tmp / "codes").write_text("\n".join(map(str, codes)) + "\n")
+            fake = tmp / "bin" / "python"
+            fake.write_text(f"""#!/bin/bash
+[ "$1" = --version ] && exit 0
+echo run >> "{tmp}/runs"
+code=$(sed -n "$(wc -l < '{tmp}/runs')p" "{tmp}/codes")
+exit "${{code:-0}}"
+""")
+            fake.chmod(0o755)
+            env = {**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "HOME": str(tmp), "NEIRO_ROOT": str(tmp),
+                   "NEIRO_PHOTOS": str(tmp), "NEIRO_RESTART_DELAY": "0"}
+            done = subprocess.run(["bash", str(APP_FILE.parent / "run_panel.sh")], env=env, capture_output=True, text=True, timeout=60)
+            return done, len((tmp / "runs").read_text().split())
+
+    def test_crashed_panel_is_started_again_but_not_forever(self):
+        done, runs = self.run_with([137, 0])                 # Android убил, потом человек остановил сам
+        self.assertEqual((done.returncode, runs), (0, 2))
+        self.assertIn("Перезапускаю", done.stdout)
+        done, runs = self.run_with([1, 1, 1, 1, 1])
+        self.assertEqual((done.returncode, runs), (1, 3))
+        done, runs = self.run_with([130, 0])
+        self.assertEqual((done.returncode, runs), (130, 1))
+
+
 class GoldJudgeTests(unittest.TestCase):
     def setUp(self):
         import numpy as np
@@ -3190,6 +3220,26 @@ class SmartModeTests(unittest.TestCase):
         self.assertTrue((folder / "1.jpg").is_file() and not moved.exists())
         self.assertIn("нечего", panel.sweep_go({"undo": True})["msg"])
         self.assertEqual(store.db.execute("SELECT path FROM ratings WHERE fkey='1.jpg'").fetchone()[0], str(folder / "1.jpg"))
+
+    def test_autopilot_looks_elsewhere_when_links_ran_dry(self):
+        panel, live = self.panel, Path(self.app.db_path).parent / "harvest_live.json"
+        panel.toggle_tag("beach", "https://a.example/tag/beach")
+        links = "https://a.example/tag/old"
+        self.assertEqual(panel.fresh_places(links), [])                  # сборов ещё не было
+        for saved, wanted in ((3, []), (0, ["https://a.example/tag/beach"])):
+            live.write_text(json.dumps({"done": True, "sites": {"a": {"saved": saved}}}), encoding="utf-8")
+            self.assertEqual(panel.fresh_places(links), wanted)
+        self.assertEqual(panel.fresh_places("https://a.example/tag/beach"), [])
+
+    def test_model_of_an_older_version_is_retrained_once(self):
+        self.panel.start("scores")
+        self.panel.model.d["rev"] = 1
+        self.panel.smart_on = True
+        self.panel.smart_set(full_ts=time.time(), harvest_next=time.time() + 999, vision_next=time.time() + 999)
+        self.ran.clear()
+        self.panel.smart_tick()
+        self.assertEqual(self.ran, ["train"])
+        self.assertGreater(self.panel.smart_get()["rev_ts"], 0)
 
     def test_night_can_be_stopped(self):
         self.panel.night_toggle({"hour": 6})

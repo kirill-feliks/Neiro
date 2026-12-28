@@ -93,6 +93,7 @@ MIN_BEST_QUALITY = 4.0         # ниже — технический брак, �
 BROWSE_MODES = ("v_all", "v_liked", "v_disliked")   # режимы просмотра с кнопками «Назад/Дальше»
 IMPORT_BATCH = 300             # сколько фото из выбранной папки добавлять за один раз
 PHONE_VEC_SECONDS = 600        # векторы на телефоне: одна порция, потом очередь отдаётся обучению
+MODEL_REV = 2                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
 SMART_TICK = 15                # «Умный режим»: как часто решать, что делать дальше, сек
 SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "pick": 30}   # настройки поиска
 SMART_TAG_REST = 3 * 86400     # недавно собранный тег отдыхает, пока есть другие
@@ -2130,7 +2131,7 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
             **({"emb": emb_state} if emb_state else {}),
             **({"emb2": phone_state} if phone_state else {}),
             "gold": gold_fit(samples) if members else {},
-            "full": not quick, "stamp": time.time(),
+            "full": not quick, "stamp": time.time(), "rev": MODEL_REV,
             "memory": [(weigh(z[i], rel, top), y[i], wt[i])
                        for i in range(min(len(y), KNN_MEMORY))]}
     if not save:
@@ -5945,7 +5946,10 @@ class Panel:
             rested = now - state.get("full_ts", 0) >= SMART_FULL_HOURS * 3600
             sighted = vectors.get("rated") == 0 and not state.get("sighted")   # векторы оценённых впервые готовы
             big_ready = (store.get("big_vec") or {}).get("rated") == 0 and not state.get("sighted_big")
-            if sighted or big_ready or (rested and since >= SMART_FULL_NEW):
+            outdated = self.model.d.get("rev", 0) < MODEL_REV and now - state.get("rev_ts", 0) >= 6 * 3600
+            if outdated:
+                self.smart_set(rev_ts=now)
+            if sighted or big_ready or outdated or (rested and since >= SMART_FULL_NEW):
                 self.smart_set(full_ts=now, sighted=state.get("sighted") or sighted,
                                sighted_big=state.get("sighted_big") or big_ready)
                 self.start_full()
@@ -6161,6 +6165,21 @@ class Panel:
         good = [(-(k + 5 * base) / (n + 5), url) for url, (n, k) in links.items() if k]
         return [url for _v, url in sorted(good)]
 
+    def fresh_places(self, links):
+        """Прошлый сбор ничего не принёс: добавляем любимые теги, удачные ссылки и найденные теги по вкусу."""
+        try:
+            live = json.loads((Path(self.app.db_path).parent / "harvest_live.json").read_text(encoding="utf-8"))
+            empty = live["done"] and not sum(row.get("saved", 0) for row in live["sites"].values())
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return []
+        if not empty:
+            return []
+        known = set(re.split(r"[\s,;]+", links))
+        found = self.favourite_links()[:10]
+        if self.tag_list:
+            found += [self.tag_list[i].get("url", "") for i in self.smart_tags(5)[0]]
+        return [url for url in dict.fromkeys(found) if url.startswith("http") and url not in known][:10]
+
     def smart_harvest(self, now):
         chosen, settings, state = [], self.smart_settings(), self.smart_get()
         free = self.smart_free_gb()
@@ -6169,8 +6188,9 @@ class Panel:
             return
         request = {"count": settings["count"], "speed": settings["speed"], "after": False}
         if "http" in settings["links"]:
-            request.update(links=settings["links"], tags=settings["tags"], spread=True)
-            where = "по вашим ссылкам"
+            more = self.fresh_places(settings["links"]) if state.get("pilot") else []
+            request.update(links="\n".join([settings["links"], *more]), tags=settings["tags"], spread=True)
+            where = "по вашим ссылкам" + (f" и ещё {len(more)} любимым местам: по ссылкам новое закончилось" if more else "")
         elif self.tag_list:
             chosen, why = self.smart_tags(settings["tags"])
             request.update(tag_idx=chosen, exact=True)

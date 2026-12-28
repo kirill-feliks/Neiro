@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import re
 import time
 import contextlib
 import importlib.util
@@ -400,6 +401,37 @@ class TagModeTests(unittest.TestCase):
             H.main([*links, "--root", tmp, "--allow-local", "--deep", "--delay", "0", "--min-side", "300",
                     "--max", "50", *extra])
             return "".join(p.read_text(encoding="utf-8") for p in Path(tmp).rglob(H.MANIFEST))
+
+    def test_next_search_goes_on_to_the_next_pages_when_the_first_is_already_taken(self):
+        """Скачанные галереи первой страницы съедали лимит тегов, и вторая страница не открывалась: «0 новых»."""
+        calls = []
+        pages = {"/tag/x": '<a href="/g/1"><img src="/t/1.jpg"></a><a href="/g/2"><img src="/t/2.jpg"></a>'
+                           '<a href="/tag/x/page/2">2</a>',
+                 "/tag/x/page/2": '<a href="/g/3"><img src="/t/3.jpg"></a>'}
+        pages.update({f"/g/{n}": f'<a href="/i/{n}.jpg"><img src="/t/{n}s.jpg"></a>' for n in (1, 2, 3)})
+        images = {n: noise_image(5000 + n) for n in (1, 2, 3)}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                calls.append(self.path)
+                image = re.fullmatch(r"/i/(\d)\.jpg", self.path)
+                body = images[int(image[1])] if image else pages.get(self.path, "").encode()
+                self.send_response(200 if body else 404)
+                self.send_header("Content-Type", "image/jpeg" if image else "text/html")
+                self.end_headers()
+                self.wfile.write(body)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = [H.harvest(f"http://127.0.0.1:{server.server_port}/tag/x", Path(tmp) / "s", max_photos=2, delay=0,
+                               min_side=300, min_bytes=1000, allow_local=True, log=lambda *_: None, tags=True, per_tag=0,
+                               max_tags=1, max_pages=50, exact_tag=True)["saved"] for _ in range(2)]
+        self.assertEqual(saved, [2, 1])
 
     def test_every_link_can_have_its_own_number_of_photos(self):
         few, many = self.base + "/tag/a", self.base + "/tag/b"
