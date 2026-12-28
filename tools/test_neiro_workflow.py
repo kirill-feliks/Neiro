@@ -3292,6 +3292,33 @@ class SmartModeTests(unittest.TestCase):
             panel.smart_set(floor_ts=time.time() + 60, vision_error="нет")
             self.assertEqual(panel.auto_sweep(), 0)
 
+    def test_top_can_be_rated_and_saved_to_a_folder(self):
+        panel, store, folder = self.panel, self.app.store, self.app.best_dir / "Топ"
+        self.assertEqual(panel.top_items() if not panel.scores else [], [])
+        panel.start("scores")
+        with mock.patch.multiple(APP, TOP_SHOW=4, SERIES_SIMILAR=2.0, MIN_BEST_QUALITY=-1):
+            page = panel.recent_photos({"kind": "top"})
+            items = page["items"]
+            self.assertTrue(len(items) == 4 and page["next"] is None)
+            scores = [x["score"] for x in items]
+            self.assertEqual(scores, sorted(scores, reverse=True))
+            hashes = [panel.recent_items[x["id"]]["dhash"] for x in items]
+            self.assertFalse(set(hashes) & set(APP.rated_hashes(store)))
+            panel.recent_rate({"id": items[0]["id"], "answer": "bad"})
+            panel.recent_rate({"id": items[1]["id"], "answer": "wow"})
+            ids = [x["id"] for x in items]
+            self.assertIn("Сохранил новых фото: 3", panel.top_save({"ids": [*ids, 999999]})["msg"])   # 👎 не сохраняется
+            files = list(folder.iterdir())
+            self.assertEqual(len(files), 3)
+            self.assertIn("Новых для сохранения нет", panel.top_save({"ids": ids})["msg"])
+            self.assertEqual(len(list(folder.iterdir())), 3)
+            again = panel.recent_photos({"kind": "top"})["items"]        # оценённые ушли, сохранённые отмечены
+            seen = {panel.recent_items[x["id"]]["dhash"]: x["saved"] for x in again}
+            self.assertFalse(set(hashes[:2]) & set(seen))
+            self.assertTrue(seen[hashes[2]] and seen[hashes[3]])
+        APP.scan(self.app)
+        self.assertFalse([p for (p,) in store.db.execute("SELECT path FROM photos") if "Топ" in p])      # копии не кандидаты
+
     def test_night_can_be_stopped(self):
         self.panel.night_toggle({"hour": 6})
         self.assertTrue(self.panel.night_info()["on"])

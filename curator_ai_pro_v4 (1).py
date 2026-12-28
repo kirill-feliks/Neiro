@@ -27,6 +27,7 @@ import hashlib
 import heapq
 import html
 import io
+import itertools
 import json
 import math
 import os
@@ -112,6 +113,7 @@ GOLD_LINE, GOLD_MIN = 9.5, 100  # эталоны (🔥): с какого бал�
 SWEEP_DIR = "_Отсев NEIRO"     # сюда уборка папки переносит лишнее; ничего не удаляется
 MOOD_MAX = 1.0                 # больше чем на балл настроение оценку не сдвигает
 FLOOR_PAIRS = 0.7              # модель угадывает хуже: слабые фото сама не убирает
+TOP_SHOW = 48                  # сколько фото в разделе «Топ»
 AUTO_PICK_FROM = 200           # пока оценённых моделью фото меньше, «верхние 3%» ничего не значат
 NIGHT_FINISH = 3600            # за сколько секунд до утра ночь переходит к полному обучению
 SMART_QUIET = 180              # сек без действий: можно менять рейтинг, пока открыты «Лучшие»
@@ -4200,7 +4202,7 @@ def report(app, open_it=True, web=False):
          (f'<div class="grid">{"".join(cards)}</div>'
           "<small>Порядок — это рейтинг модели: №1 самое вероятное попадание в ваш вкус. Прогноз сжат к середине "
           "шкалы (10/10 модель почти не ставит), поэтому смотрите на «лучше, чем N% фото». "
-          "Нажмите на фото, чтобы открыть крупно. Модель ошибается: оценивайте находки в панели, и она станет точнее.</small>")
+          "Нажмите на фото, чтобы открыть крупно. Оценить и сохранить эти фото: в панели «🏆 Топ-48».</small>")
          if cards else "<small>Пока нечего показать: дождитесь прогнозов "
                        "(«🚀 Автопилот») или оцените больше фото.</small>"),
     ]
@@ -4790,6 +4792,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <button id="best_pick" class="yes" style="width:100%;margin-top:8px">⬇ Лучшие фото: нажал и скачал</button>
 <button id="l_open" class="yes" style="width:100%;margin-top:8px">🎓 Урок: 40 фото, на которых модель учится лучше всего</button>
 <button id="w_open" style="width:100%;margin-top:8px">⚖ Сравнение: точный балл новым фото</button>
+<button id="t_open" class="yes" style="width:100%;margin-top:8px">🏆 Топ-48: оценить и сохранить</button>
 <button id="f_open" style="width:100%;margin-top:8px">🆕 Новые фото: посмотреть и исправить оценки</button>
 <button id="k_open" style="width:100%;margin-top:8px">🧹 Уборка папки: убрать лишнее, оставить топ</button>
 <button id="d_open" style="width:100%;margin-top:8px">📥 Скачанные фото</button>
@@ -4824,7 +4827,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div id="k_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="k_cells"></div>
 <div class="bar"><button id="k_go" class="yes" style="grid-column:1/3">🧹 Убрать отмеченные</button><button id="k_undo">↩ Вернуть последнее</button><button id="k_close">✖ Закрыть</button></div></div>
 <div id="fgrid" class="gridbox"><div id="f_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="f_cells"></div>
-<div class="bar"><select id="f_kind" class="sin"><option value="">🆕 Все новые</option><option value="picked">🤖 Что отобрал автопилот</option><option value="swept">🗑 Отсев: что убрал сам</option></select><button id="f_close">✖ Закрыть</button></div></div>
+<div class="bar"><button id="f_save" class="yes" style="grid-column:1/3;display:none">💾 Сохранить топ в папку (кроме 👎)</button><select id="f_kind" class="sin"><option value="top">🏆 Топ-48</option><option value="">🆕 Все новые</option><option value="picked">🤖 Что отобрал автопилот</option><option value="swept">🗑 Отсев: что убрал сам</option></select><button id="f_close">✖ Закрыть</button></div></div>
 <div id="dgrid" class="gridbox"><div id="d_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="d_cells"></div>
 <div class="bar"><button id="d_close" style="grid-column:1/3">✖ Закрыть</button></div></div>
 <div id="wgrid" class="gridbox"><div id="w_info" style="color:#93a0bb;margin:4px 2px"></div>
@@ -5226,17 +5229,20 @@ $('k_close').onclick=()=>{$('kgrid').style.display='none';call('/next',{mode})};
 let freshNext=0,freshBusy=false,freshKind='',freshWeak=0;const freshMarks={wow:'🔥',like:'👍',mid:'👌',bad:'👎'};
 async function freshGo(first){if(freshBusy||freshNext===null)return;freshBusy=true;try{const r=await api('/recent',{from:freshNext,kind:freshKind});freshNext=r.next;if(first){$('f_cells').textContent='';freshWeak=0}freshWeak+=r.weak;
   r.items.forEach(x=>{const d=document.createElement('div'),im=document.createElement('img'),i=document.createElement('i'),p=document.createElement('p');im.loading='lazy';im.src='/img?t='+T+'&id='+x.id+'&s=360';
-   im.onclick=()=>{$('zoom').firstChild.src='/img?t='+T+'&id='+x.id;$('zoom').style.display='block'};i.textContent=x.score!==null?'модель: '+x.score:x.mine?'оценено вами':'ещё без балла';
+   im.onclick=()=>{$('zoom').firstChild.src='/img?t='+T+'&id='+x.id;$('zoom').style.display='block'};if(x.saved)d.dataset.saved=1;d.dataset.id=x.id;i.textContent=(x.saved?'💾 ':'')+(x.score!==null?'модель: '+x.score:x.mine?'оценено вами':'ещё без балла');
    const mark=m=>[...p.children].forEach(b=>b.classList.toggle('me',b.dataset.f===m));
    for(const k in freshMarks){const b=document.createElement('b');b.dataset.f=k;b.textContent=freshMarks[k];b.onclick=async()=>{try{const a=await api('/recentrate',{id:x.id,answer:k});mark(a.mine);if(a.msg)$('f_info').textContent=a.msg}catch(e){$('f_info').textContent='Ошибка связи. Нажмите ещё раз.'}};p.appendChild(b)}
    mark(x.mine);d.append(im,i,p);$('f_cells').appendChild(d)});
   if(first)$('f_info').textContent=r.items.length?'Свежие сверху. 🔥 лучше лайка, 👍 нравится, 👌 нормально, 👎 нет. Ещё раз по той же: отменить.':freshKind==='picked'?'Автопилот ещё ничего не отложил.':freshKind?'Отсев пуст.':'Новых фото пока нет.';
+  if(first&&freshKind==='top')$('f_info').textContent=r.items.length?'Лучшее из всей галереи, что вы ещё не оценили. Оцените и сохраните: в следующий раз здесь будут новые.':'Топа пока нет: нужен рейтинг. Нажмите «🧠 Обучить» или дождитесь умного режима.';
   if(first&&freshKind==='swept'&&r.items.length)$('f_info').textContent='Это я убрал сам. Если фото хорошее, поставьте оценку: оно вернётся на место, а я запомню.';
   if(first&&!freshKind&&r.waiting)$('f_info').textContent+=' Ещё проверяю новых: '+r.waiting+'.';
   if(!freshKind&&freshWeak){let w=$('f_weak');if(!w){w=document.createElement('div');w.id='f_weak';$('f_info').after(w)}w.style.cssText='color:#93a0bb;margin:4px 2px';w.textContent='Скрыто слабых (ниже '+r.floor+'): '+freshWeak}else if($('f_weak'))$('f_weak').textContent='';
   if(!r.items.length&&freshNext!==null)setTimeout(()=>freshGo(false),50)}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{freshBusy=false}}
-$('f_open').onclick=()=>{freshNext=0;$('fgrid').style.display='block';freshGo(true)};
-$('f_kind').onchange=()=>{freshKind=$('f_kind').value;freshNext=0;$('fgrid').scrollTop=0;freshBusy=false;freshGo(true)};$('f_close').onclick=()=>{$('fgrid').style.display='none';call('/next',{mode})};
+function freshOpen(kind){freshKind=kind;$('f_kind').value=kind;$('f_save').style.display=kind==='top'?'block':'none';$('fgrid').style.display='block';$('fgrid').scrollTop=0;$('f_cells').textContent='';$('f_info').textContent='Секунду…';freshNext=0;freshBusy=false;freshGo(true)}
+$('t_open').onclick=()=>freshOpen('top');$('f_open').onclick=()=>freshOpen('');$('f_kind').onchange=()=>freshOpen($('f_kind').value);
+$('f_save').onclick=async()=>{const b=$('f_save');b.disabled=true;try{const r=await api('/topsave',{ids:[...document.querySelectorAll('#f_cells>div')].map(d=>+d.dataset.id)});$('f_info').textContent=r.msg;$('fgrid').scrollTop=0}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{b.disabled=false}};
+$('f_close').onclick=()=>{$('fgrid').style.display='none';call('/next',{mode})};
 $('fgrid').addEventListener('scroll',()=>{const g=$('fgrid');if(g.scrollTop+g.clientHeight>g.scrollHeight-900)freshGo(false)});
 let savedNext=0,savedBusy=false;
 async function savedGo(first){if(savedBusy||savedNext===null)return;savedBusy=true;try{const r=await api('/saved',{from:savedNext});savedNext=r.next;
@@ -5767,6 +5773,70 @@ class Panel:
                 + ("Держите телефон на зарядке и Wi-Fi, Termux не закрывайте." if ready else
                    "⚠ Вставьте ссылки на теги или сайты в поле ниже: без них мне негде искать."))
 
+    def distinct(self, items, taken):
+        """Из отсортированных фото: без брака, без копий уже взятых и по одному кадру из серии."""
+        series = []
+        for item in items:
+            if (taken.near(item["dhash"]) or not Path(item["path"]).is_file()
+                    or technical_quality(unpack(item["blob"]), item["w"], item["h"])[0] < MIN_BEST_QUALITY):
+                continue
+            vec = EMB_VECS.get(item["dhash"])
+            vec = PHONE_VECS.get(item["dhash"]) if vec is None else vec
+            if vec is not None:
+                vec = vec.astype("float32")
+                if any(v.shape == vec.shape and float(v @ vec) > SERIES_SIMILAR for v in series):
+                    continue
+                series.append(vec)
+            taken.add(item["dhash"])
+            yield item
+
+    def copy_aside(self, item, folder, prefix):
+        """Копия фото в папку: файл появляется там только целым."""
+        source = Path(item["path"])
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"{prefix}_{source.name[-80:]}"
+        part = target.with_name(target.name + ".part")
+        shutil.copyfile(source, part)
+        part.replace(target)
+        return target
+
+    def top_items(self):
+        """Лучшие неоценённые фото всей галереи, как в отчёте с графиками."""
+        if not self.model or not self.scores:
+            return []
+        with focus_scope(self.app, ""):
+            pool = [{**i, "score": self.scores[i["path"]][0]} for i in candidates(self.app) if i["path"] in self.scores]
+        return list(itertools.islice(self.distinct(top_order(self.model, pool), HashIndex(rated_hashes(self.app.store))), TOP_SHOW))
+
+    def top_save(self, data):
+        """Сохранить показанный топ в NEIRO_Best/Топ. Фото с 👎 не сохраняются, сохранённые раньше не повторяются."""
+        store, folder = self.app.store, self.app.best_dir / "Топ"
+        saved, done, failed = store.get("top_saved") or [], 0, 0
+        known = set(saved)
+        for wanted in data.get("ids") or []:
+            item = self.recent_items.get(wanted) if isinstance(wanted, int) else None
+            code = f"{item['dhash']:016x}" if item else ""
+            if not item or code in known:
+                continue
+            mine = store.db.execute("SELECT score FROM ratings WHERE dhash=? ORDER BY ts DESC", (code,)).fetchone()
+            if mine and mine[0] <= STRONG_MINUS:
+                continue
+            try:
+                self.copy_aside(item, folder, code[:8])
+            except OSError:
+                failed += 1
+                continue
+            known.add(code)
+            saved.append(code)
+            done += 1
+        store.put("top_saved", saved[-20000:])
+        if done and shutil.which("termux-media-scan"):     # чтобы фото сразу появились в галерее телефона
+            subprocess.Popen(["termux-media-scan", "-r", str(folder)], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return {"msg": (f"💾 Сохранил новых фото: {done}. " if done else "Новых для сохранения нет. ")
+                       + f"Папка {BEST_DIR_NAME}/{folder.name}, всего там собрано: {len(saved)}."
+                       + (f" ⚠ Не удалось: {failed}, проверьте свободное место." if failed else "")}
+
     def auto_pick(self):
         """Скопировать лучшие новые фото в NEIRO_Best/Авто <дата>. Это не лайки: оценку им по-прежнему ставите вы."""
         state, store, now = self.smart_get(), self.app.store, time.time()
@@ -5782,39 +5852,23 @@ class Panel:
             pool = [{**i, "score": self.scores[i["path"]][0]} for i in candidates(self.app)
                     if i["path"] in self.scores and i["path"] not in copied and self.scores[i["path"]][0] >= line]
         folder = self.app.best_dir / time.strftime("Авто %Y-%m-%d")
-        done, series, limit = [], [], self.smart_settings()["pick"]
+        done, limit = [], self.smart_settings()["pick"]
         calib = self.model.d.get("calib")
-        for item in top_order(self.model, pool):
+        # лучше отложить меньше, чем добивать средними
+        pool = [i for i in pool if (lambda chance: chance is None or chance >= 0.5)(calib_rate(calib, i["score"]))]
+        for item in self.distinct(top_order(self.model, pool), taken):
             if len(done) >= limit:
                 break
-            chance = calib_rate(calib, item["score"])
-            if chance is not None and chance < 0.5:      # лучше отложить меньше, чем добивать средними
-                continue
-            source = Path(item["path"])
-            if (taken.near(item["dhash"]) or not source.is_file()
-                    or technical_quality(unpack(item["blob"]), item["w"], item["h"])[0] < MIN_BEST_QUALITY):
-                continue
-            vec = EMB_VECS.get(item["dhash"])
-            vec = PHONE_VECS.get(item["dhash"]) if vec is None else vec
-            if vec is not None:                   # из одной серии хватит одного кадра
-                vec = vec.astype("float32")
-                if any(v.shape == vec.shape and float(v @ vec) > SERIES_SIMILAR for v in series):
-                    continue
-                series.append(vec)
-            taken.add(item["dhash"])
             code = f"{item['dhash']:016x}"
             try:
-                folder.mkdir(parents=True, exist_ok=True)
-                target = folder / f"{len(done) + 1:02d}_{code[:6]}_{source.name[-80:]}"
-                part = target.with_name(target.name + ".part")
-                shutil.copyfile(source, part)
-                part.replace(target)
+                self.copy_aside(item, folder, f"{len(done) + 1:02d}_{code[:6]}")
             except OSError as exc:
                 self.smart_set(pick_note=f"⚠ Не смог отложить лучшие фото: {str(exc)[:120]}")
                 break
             done.append(code)
-        if not done and pool:
-            self.smart_set(pick_note="Среди новых фото пока нет достойных, поэтому ничего не отложил.")
+        else:
+            if not done:
+                self.smart_set(pick_note="Среди новых фото пока нет достойных, поэтому ничего не отложил.")
         if done:
             store.put("auto_picked", (before + done)[-20000:])
             self.smart_set(pick_ts=now, pick_note=f"Отложил лучших новых фото: {len(done)}, папка {BEST_DIR_NAME}/{folder.name}.")
@@ -6722,6 +6776,14 @@ class Panel:
             self.recent_items = {}
         fields = "SELECT path,size,mtime,feats,dhash,w,h FROM photos WHERE feats IS NOT NULL AND ver=? "
         kind, floor = data.get("kind"), self.smart_settings()["floor"]
+        if kind == "top":
+            saved, out = set(self.app.store.get("top_saved") or []), []
+            for item in self.top_items():
+                self.grid_serial += 1
+                self.recent_items[self.grid_serial] = item
+                out.append({"id": self.grid_serial, "score": round(item["score"], 1), "mine": "",
+                            "saved": f"{item['dhash']:016x}" in saved})
+            return {"items": out, "next": None, "weak": 0, "waiting": 0, "floor": floor}
         shown, out, weak, waiting, more = {i["dhash"] for i in self.recent_items.values()}, [], 0, 0, True
         swept = (self.app.store.get("auto_swept") or [])[::-1] if kind == "swept" else []
         while more and len(out) < 30:
@@ -8457,7 +8519,7 @@ def serve(app, args):
                        "/folder": panel.folder,
                        "/grid": panel.grid, "/gridsave": panel.grid_save, "/gridundo": panel.grid_undo,
                        "/best": panel.best_grid, "/bestsave": panel.best_download, "/grab": panel.grab,
-                       "/smart": panel.smart_config, "/versus": panel.versus_step, "/recent": panel.recent_photos, "/sweep": panel.sweep_list, "/sweepgo": panel.sweep_go, "/recentrate": panel.recent_rate, "/saved": panel.saved_photos, "/recheck": panel.recheck, "/flip": panel.flip,
+                       "/smart": panel.smart_config, "/versus": panel.versus_step, "/recent": panel.recent_photos, "/sweep": panel.sweep_list, "/sweepgo": panel.sweep_go, "/recentrate": panel.recent_rate, "/topsave": panel.top_save, "/saved": panel.saved_photos, "/recheck": panel.recheck, "/flip": panel.flip,
                        "/favtags": panel.fav_tags, "/tagfav": panel.tag_fav}
             outside = {"/site": site.show, "/sitemore": site.more, "/sitelike": site.like, "/sitestate": site.states}   # сеть: без общего замка
             actions.update(outside)
