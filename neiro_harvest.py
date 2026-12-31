@@ -691,6 +691,71 @@ class Manifest:
         return any(bin(value ^ other).count("1") <= limit for other in self.dhashes)
 
 
+class Taste:
+    """Ваша обученная модель прямо в сборщике: смотрит превью и фото и решает, стоит ли их скачивать.
+
+    Модель и нейросеть берутся из панели (файл настроек от неё). Одна на все потоки, смотрит по одному фото."""
+    THUMB_SLACK, COVER_SLACK = 1.0, 1.5  # превью мелкое, а обложка говорит о галерее лишь примерно: к ним мягче
+    TRY = 0.05                           # доля средних фото, которые берём на пробу: иначе модель не узнает об ошибках
+    MEMORY_DAYS = 30                     # столько помним отвергнутое; потом вкус модели уже другой
+
+    def __init__(self, judge, gate: float, floor: float):
+        self.judge, self.gate, self.floor = judge, gate, floor
+        self.lock = threading.Lock()
+
+    @classmethod
+    def load(cls, path):
+        import importlib.util
+        conf = json.loads(Path(path).read_text(encoding="utf-8"))
+        spec = importlib.util.spec_from_file_location("neiro_panel", conf["panel"])
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["neiro_panel"] = module
+        spec.loader.exec_module(module)
+        return cls(module.Judge(conf), float(conf["gate"]), float(conf.get("floor") or 0))
+
+    def look(self, data: bytes, key: str, slack: float = 0.0):
+        """(брать ли, балл). Не удалось оценить: берём, пусть решает человек."""
+        try:
+            with self.lock:
+                score = self.judge.score(data, keep=not slack)
+        except Exception:
+            return True, None
+        if score >= self.gate - slack:
+            return True, score
+        lucky = int(hashlib.sha256(key.encode()).hexdigest()[:8], 16) / 0xffffffff < self.TRY
+        return score >= self.floor and lucky, score
+
+    def saved(self):
+        """Последнее оценённое фото сохранено: его вектор пригодится панели, второй раз смотреть не придётся."""
+        with self.lock:
+            self.judge.keep()
+
+
+class Refused:
+    """Что модель уже отвергла на этом сайте: не скачиваем то же самое при каждом сборе."""
+    NAME = "refused.jsonl"
+
+    def __init__(self, folder: Path, site_root: Path):
+        self.path, self.urls = folder / self.NAME, set()
+        for journal in {self.path, site_root / self.NAME, *site_root.glob("part*/" + self.NAME)}:
+            try:
+                lines = journal.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                try:
+                    row = json.loads(line)
+                    if time.time() - float(row["ts"]) < Taste.MEMORY_DAYS * 86400:
+                        self.urls.add(row["url"])
+                except (ValueError, KeyError, TypeError):
+                    continue
+
+    def add(self, url, score):
+        self.urls.add(url)
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"url": url, "score": round(score or 0, 1), "ts": time.time()}) + "\n")
+
+
 class RunShared:
     """Общая память всех потоков одного запуска: какие галереи уже открыты, какие фото уже взяты.
 
@@ -936,7 +1001,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             min_side=500, min_bytes=30_000, delay=1.0, stay_in_path=True,
             allow_local=False, log=print, fetcher: Fetcher | None = None,
             smart=False, deep=False, best=False, tags=False, per_tag=6, max_tags=30,
-            exact_tag=False, stall_pages=80, workers=1, progress=None, shared=None) -> dict:
+            exact_tag=False, stall_pages=80, workers=1, progress=None, shared=None, taste=None) -> dict:
     """Скачать до max_photos картинок. Возвращает счётчики.
 
     tags=True — режим «теги → галереи»: стартовая страница это список тегов/категорий.
@@ -955,7 +1020,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     manifest = Manifest(out_dir)
     manifest.start = start_url
     stats = {"pages": 0, "saved": 0, "small": 0, "duplicates": 0, "broken": 0,
-             "robots": 0, "errors": 0, "junk": 0, "chrome": 0, "below_top": 0}
+             "robots": 0, "errors": 0, "junk": 0, "chrome": 0, "below_top": 0, "looked": 0, "refused": 0}
     queue = deque([(start, 0)])
     seen_pages = {start}
     post_urls: set[str] = set()               # страницы галерей (режим тегов)
@@ -1015,6 +1080,28 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                         page = page.rsplit("/", 1)[0]
         except OSError:
             continue
+    refused = Refused(out_dir, site_root) if taste else None
+    covers: dict[str, str] = {}               # страница (галерея или кадр) → превью, по которому решаем, открывать ли
+    look_limit = max(200, max_photos * 12)    # вкусного мало: не перебирать сайт до бесконечности
+    tasteless: set[str] = set()               # галереи, где фото были, но не понравились (это не «всё скачано»)
+
+    def worth(url, thumb, page, slack):
+        """Стоит ли открывать страницу или качать полное фото: модель судит по превью."""
+        if url in refused.urls:
+            return False
+        if not thumb or thumb == url or not fetcher.allowed(thumb):
+            return True                       # судить не по чему: решит само фото
+        try:
+            data = fetcher.image(thumb, page)[0]
+        except (urllib.error.URLError, OSError, ValueError):
+            return True
+        stats["looked"] += 1
+        good, score = taste.look(data, url, slack)
+        if not good:
+            refused.add(url, score)
+            stats["refused"] += 1
+        return good
+
     if exact_tag and stall_pages:
         # выбранный тег листаем глубоко, но терпение по размеру задачи: ради 25 фото
         # не листать 400 пустых страниц (это и были «17 минут на тег»)
@@ -1023,7 +1110,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     tag_dry_run: dict[str, int] = {}          # тег → сколько галерей подряд ничего не дали
     def note_dry_gallery(root_of: str):
         tag_key = gallery_tag.get(root_of, "")
-        if not tag_key or root_of in counted_dry:
+        if not tag_key or root_of in counted_dry or root_of in tasteless:
             return
         counted_dry.add(root_of)
         tag_dry_run[tag_key] = tag_dry_run.get(tag_key, 0) + 1
@@ -1043,6 +1130,9 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             if stall_pages and idle_pages >= stall_pages:
                 log(f"  {stall_pages} страниц подряд без новых фото — тут всё уже скачано, перехожу дальше.")
                 break
+            if taste and stats["looked"] >= look_limit:
+                log(f"  Просмотрено {stats['looked']}, по вкусу подошло {stats['saved']}. Дальше тут искать нет смысла.")
+                break
             page_url, level = queue.popleft()
             queue_before = len(queue)
             if gallery_root.get(page_url) in dry_galleries and (page_url in post_urls or page_url in viewer_urls):
@@ -1056,8 +1146,20 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                 stats["robots"] += 1
                 log(f"  robots.txt запрещает: {page_url}")
                 continue
+            if taste and page_url in covers:
+                slack = taste.COVER_SLACK if page_url in post_urls else taste.THUMB_SLACK
+                if not worth(page_url, covers.pop(page_url), page_url, slack):
+                    if page_url in viewer_urls:
+                        tasteless.add(gallery_root.get(page_url, ""))
+                    if progress:
+                        progress(stats)
+                    continue
             if fetcher.workers > 1:            # пока разбираем эту страницу, следующие уже грузятся
                 for ahead, _lvl in list(queue)[:fetcher.workers * 2]:
+                    if taste and ahead in covers:       # сначала превью: страницу, может, и открывать не придётся
+                        if covers[ahead] and ahead not in refused.urls and fetcher.allowed(covers[ahead]):
+                            fetcher.prefetch_image(covers[ahead], page_url)
+                        continue
                     if gallery_root.get(ahead) not in dry_galleries and fetcher.allowed(ahead):
                         fetcher.prefetch_page(ahead, viewer_images(ahead) if ahead in viewer_urls or ahead in post_urls else None)
             try:
@@ -1091,6 +1193,8 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             for raw_url in {clean_url(base or page_url, r) for _p, r in parser.images}:
                 if raw_url:
                     page_hits[raw_url] = page_hits.get(raw_url, 0) + 1
+            thumb_of = ({t["url"]: t["src"] for t in page_view(html, page_url)["tiles"] if t["src"] != t["url"]}
+                        if taste else {})
             parent_tags, parent_src = inherited.get(page_url, ([], []))
             here_tags = extract_page_tags(parser, base or page_url)
             cur_tags = list(dict.fromkeys(list(parent_tags) + here_tags))[:MAX_PAGE_TAGS]
@@ -1131,7 +1235,11 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                     ext = os.path.splitext(urllib.parse.urlsplit(image_url).path)[1].lower()
                     if (ext and ext not in IMAGE_EXT) or not fetcher.allowed(image_url):
                         continue
-                    fetcher.prefetch_image(image_url, page_url)
+                    if taste and image_url in refused.urls:
+                        continue
+                    ahead = thumb_of.get(image_url, image_url)
+                    if fetcher.allowed(ahead):
+                        fetcher.prefetch_image(ahead, page_url)
                     queued += 1
             attempts = 0
             for _priority, raw in candidates:
@@ -1157,9 +1265,15 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                     stats["robots"] += 1
                     continue
                 attempts += 1
+                if taste and not worth(image_url, thumb_of.get(image_url), page_url, taste.THUMB_SLACK):
+                    tasteless.add(gallery_root.get(page_url, ""))
+                    continue
+                refused_before = stats["refused"]
                 result = save_image(fetcher, image_url, page_url, out_dir, manifest,
                                     domain, min_side, min_bytes, stats, smart,
-                                    tags=cur_tags, source_tags=cur_src, shared=shared)
+                                    tags=cur_tags, source_tags=cur_src, shared=shared, taste=taste, refused=refused)
+                if stats["refused"] > refused_before:
+                    tasteless.add(gallery_root.get(page_url, ""))
                 if result:
                     log(f"    ✓ {result}")
             idle_pages = 0 if stats["saved"] > saved_before else idle_pages + 1
@@ -1213,6 +1327,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                                     and parts.path.startswith(root) and parts.path != root):
                                 seen_pages.add(link)
                                 viewer_urls.add(link)
+                                covers[link] = thumb_of.get(link, "")
                                 gallery_root[link] = root
                                 inherited[link] = (cur_tags, cur_src)
                                 queue.appendleft((link, level + 1))
@@ -1247,6 +1362,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                         if page_source_tag:
                             gallery_tag[gallery_root[link]] = page_source_tag
                         inherited[link] = ([], [page_source_tag] if page_source_tag else [])
+                        covers[link] = thumb_of.get(link, "")
                         fresh.append((link, level + 1))
                     for item in reversed(fresh):       # порядок сайта сохраняем
                         queue.appendleft(item)
@@ -1357,7 +1473,7 @@ def _keep_best(out_dir, manifest, keep, stats, log, since=0.0):
 
 
 def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_bytes, stats,
-               smart=False, tags=None, source_tags=None, shared=None):
+               smart=False, tags=None, source_tags=None, shared=None, taste=None, refused=None):
     try:
         data, kind = fetcher.image(url, page_url)
     except (urllib.error.URLError, OSError, ValueError):
@@ -1416,6 +1532,14 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
         if not shared.claim_hash(digest) or (value is not None and not shared.claim_dhash(value)):
             stats["duplicates"] += 1
             return None
+    score = None
+    if taste is not None:                          # главный вопрос: понравится ли вам. Нет: файл не сохраняем
+        stats["looked"] += 1
+        good, score = taste.look(data, url)
+        if not good:
+            refused.add(url, score)
+            stats["refused"] += 1
+            return None
     name = f"{domain}_{manifest.count + 1:05d}_{digest[:8]}{ext}"
     target = out_dir / name
     part = target.with_name(name + ".part")
@@ -1425,8 +1549,11 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
                   "dhash": value, "w": width, "h": height, "bytes": len(data),
                   "ts": time.time(), **({"quality": metrics.get("quality"),
                                           "sharp": metrics.get("sharp")} if metrics else {}),
+                  **({"score": round(score, 1)} if score is not None else {}),
                   **({"tags": list(tags)} if tags else {}),
                   **({"source_tags": list(source_tags)} if source_tags else {})})
+    if score is not None:
+        taste.saved()
     stats["saved"] += 1
     return f"{name} ({width}x{height})" if width else name
 
@@ -1505,7 +1632,7 @@ def is_single_tag(url: str) -> bool:
 
 def run_one(url, folder, number, depth, pages, side, delay, stay, allow_local,
             smart=True, deep=False, best=False, tags=False, per_tag=6, max_tags=30, exact_tag=False,
-            log=print, stall_pages=80, workers=1, progress=None, shared=None):
+            log=print, stall_pages=80, workers=1, progress=None, shared=None, taste=None):
     try:
         return harvest(url, folder, max_photos=number, depth=max(0, min(depth, 6)),
                        max_pages=max(1, min(pages, 2000)), min_side=max(0, side),
@@ -1513,7 +1640,7 @@ def run_one(url, folder, number, depth, pages, side, delay, stay, allow_local,
                        smart=smart, deep=deep, best=best, tags=tags,
                        per_tag=max(0, min(per_tag, 1000)), max_tags=max(0, min(max_tags, 5000)),
                        exact_tag=exact_tag, log=log, stall_pages=stall_pages,
-                       workers=workers, progress=progress, shared=shared)
+                       workers=workers, progress=progress, shared=shared, taste=taste)
     except ValueError as exc:
         print(f"Ошибка: {exc}")
         return {"saved": 0, "folder": str(folder), "pages": 0, "small": 0, "duplicates": 0,
@@ -1612,6 +1739,7 @@ def main(argv=None) -> int:
                         help="только найти теги/категории по ссылке и вывести список, фото не скачивать")
     parser.add_argument("--out-json", help="куда записать список тегов (для --list-tags)")
     parser.add_argument("--shares", help="файл JSON {ссылка: сколько фото}: своё число для каждой ссылки вместо --max")
+    parser.add_argument("--judge", help="файл JSON от панели: качать только то, что понравится по мнению вашей модели")
     parser.add_argument("--known", help="файл с отпечатками фото вашей галереи (по одному в строке): "
                                          "такие фото не скачиваются повторно")
     parser.add_argument("--allow-local", action="store_true", help=argparse.SUPPRESS)
@@ -1667,11 +1795,18 @@ def main(argv=None) -> int:
             pid_file.write_text(str(os.getpid()), encoding="utf-8")
         except OSError:
             pid_file = None
+    taste = None
+    if args.judge:
+        try:
+            taste = Taste.load(args.judge)
+            print(f"Модель смотрит фото до скачивания: беру только с баллом от {taste.gate:g}.", flush=True)
+        except Exception as exc:               # без отбора лучше, чем совсем без фото
+            print(f"Отбор по вкусу не запустился, качаю без него: {str(exc)[:200]}", flush=True)
     shared = RunShared()                       # одна память на все потоки этого запуска
     total = {"saved": 0, "errors": 0}
     lock = threading.Lock()
     live = {"started": time.time(), "speed": args.speed, "target": sum(shares.get(url, args.max) for url in links),
-            "links": len(links), "sites": {}, "done": False, "pid": os.getpid()}
+            "links": len(links), "sites": {}, "done": False, "pid": os.getpid(), "taste": taste.gate if taste else 0}
 
     def write_live():
         if not args.stats:
@@ -1721,17 +1856,17 @@ def main(argv=None) -> int:
             def on_progress(stats, key=key, base_saved=base_saved, url=url):
                 with lock:
                     row = live["sites"].setdefault(key, {"saved": 0, "pages": 0, "errors": 0,
-                                                         "duplicates": 0, "small": 0})
+                                                         "duplicates": 0, "small": 0, "looked": 0, "refused": 0})
                     prev = base_saved.get(url, {})
-                    for name in ("saved", "pages", "errors", "duplicates", "small"):
+                    for name in ("saved", "pages", "errors", "duplicates", "small", "looked", "refused"):
                         row[name] += stats.get(name, 0) - prev.get(name, 0)
-                    base_saved[url] = {n: stats.get(n, 0) for n in ("saved", "pages", "errors", "duplicates", "small")}
+                    base_saved[url] = {n: stats.get(n, 0) for n in ("saved", "pages", "errors", "duplicates", "small", "looked", "refused")}
             stats = run_one(url, site_folder, shares.get(url, args.max), depth, max(pages, 2000) if tags else pages,
                             side, args.delay, True if tags else not whole, args.allow_local,
                             smart=not args.no_filter, deep=args.deep and not tags, best=args.best,
                             tags=tags, per_tag=per_tag, max_tags=args.max_tags,
                             exact_tag=exact, log=say, stall_pages=args.stall_pages,
-                            workers=speed["workers"], progress=on_progress, shared=shared)
+                            workers=speed["workers"], progress=on_progress, shared=shared, taste=taste)
             with lock:
                 if not parallel:
                     print_summary(stats)

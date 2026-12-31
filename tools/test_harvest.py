@@ -15,6 +15,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image
 
@@ -811,6 +812,128 @@ class SpeedModeTests(unittest.TestCase):
         fetcher._robots["http://x.test"] = rules
         self.assertTrue(fetcher.allowed("http://x.test/a"))
         self.assertGreaterEqual(fetcher.delay, 3)
+
+
+class RedJudge:
+    """Вместо обученной модели: нравятся красные фото."""
+
+    def __init__(self):
+        self.kept = 0
+
+    def score(self, data, keep=True):
+        if data == b"broken":
+            raise ValueError("не картинка")
+        r, _g, b = Image.open(io.BytesIO(data)).convert("RGB").resize((1, 1)).getpixel((0, 0))
+        return 9.0 if r > b else 1.0
+
+    def keep(self):
+        self.kept += 1
+
+
+class TasteGateTests(unittest.TestCase):
+    """Модель решает до скачивания: некрасивое не сохраняется, слабые галереи не открываются."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.hits, cls.sizes = [], {}
+        hits = cls.hits
+
+        def picture(seed, red, size):
+            rnd = random.Random(seed)
+            tone = (200, 90, 40) if red else (40, 90, 200)
+            img = Image.new("RGB", (6, 6))
+            img.putdata([tuple(max(0, min(255, c + rnd.randint(-40, 40))) for c in tone) for _ in range(36)])
+            img = Image.blend(img.resize((640, 700), Image.Resampling.BICUBIC),
+                              Image.effect_noise((640, 700), 60).convert("RGB"), 0.25).resize(size)
+            out = io.BytesIO()
+            img.save(out, "JPEG", quality=85)
+            return out.getvalue()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                kind, body = "text/html", b""
+                name = re.match(r"/(f|s|c)/(\d+)(?:_(\d+))?\.jpg$", self.path)
+                if name:
+                    where, gallery, frame = name[1], int(name[2]), int(name[3] or 0)
+                    red = gallery % 2 == 0 and (where == "c" or frame % 3 != 2)       # в хороших галереях треть кадров синяя
+                    kind = "image/jpeg"
+                    body = picture(f"{gallery}_{frame}", red, (640, 700) if where == "f" else (160, 175))
+                elif self.path.startswith("/tag/x/"):
+                    body = "".join(f'<a href="/gallery/{i}/"><img src="/c/{i}.jpg"></a>' for i in range(8)).encode()
+                elif self.path.startswith("/gallery/"):
+                    g = self.path.split("/")[2]
+                    body = "".join(f'<a href="/f/{g}_{i}.jpg"><img src="/s/{g}_{i}.jpg"></a>' for i in range(6)).encode()
+                else:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.url = f"http://127.0.0.1:{cls.server.server_address[1]}/tag/x/"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def collect(self, out, taste, **kw):
+        self.hits.clear()
+        options = {"max_photos": 100, "delay": 0, "min_side": 300, "min_bytes": 1000, "allow_local": True,
+                   "log": lambda *_: None, "tags": True, "exact_tag": True, "per_tag": 0, "max_tags": 0, "taste": taste, **kw}
+        return H.harvest(self.url, out, **options)
+
+    def test_only_tasty_photos_are_downloaded(self):
+        for workers in (1, 4):
+            with self.subTest(workers=workers), tempfile.TemporaryDirectory() as tmp:
+                judge = RedJudge()
+                taste = H.Taste(judge, 6, 4)
+                stats = self.collect(Path(tmp), taste, workers=workers)
+                self.assertEqual(stats["saved"], 16)                             # 4 красные галереи по 4 красных кадра
+                self.assertEqual(judge.kept, 16)
+                opened = {h for h in self.hits if h.startswith("/gallery/")}
+                self.assertEqual(opened, {f"/gallery/{i}/" for i in (0, 2, 4, 6)})     # слабые галереи не открывались
+                full = {h for h in self.hits if h.startswith("/f/")}
+                self.assertEqual(len(full), 16)                                  # и полные версии слабых кадров не качались
+                self.assertEqual(stats["refused"], 4 + 8)
+                rows = [json.loads(x) for x in (Path(tmp) / H.MANIFEST).read_text(encoding="utf-8").splitlines()]
+                self.assertTrue(all(r["score"] == 9.0 for r in rows))
+                self.assertFalse((Path(tmp) / "dry_tags.json").exists())         # «не понравилось» не значит «всё скачано»
+                self.collect(Path(tmp), taste, workers=workers)                  # отвергнутое второй раз не смотрим
+                self.assertFalse([h for h in self.hits if h[:3] in ("/c/", "/s/", "/f/") and int(re.findall(r"\d+", h)[0]) % 2])
+
+    def test_search_stops_when_nothing_fits_the_taste(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(RedJudge, "score", return_value=5.0), \
+                mock.patch.object(H.Taste, "TRY", 0):
+            stats = self.collect(Path(tmp), H.Taste(RedJudge(), 9, 4))
+            self.assertEqual((stats["saved"], stats["looked"]), (0, 8))
+        with mock.patch.object(H.Taste, "TRY", 1):                               # средние иногда берём на пробу, мусор нет
+            taste = H.Taste(RedJudge(), 9.5, 4)
+            taste.judge.score = lambda data, keep=True: 5.0
+            self.assertTrue(taste.look(b"", "a")[0])
+            taste.judge.score = lambda data, keep=True: 3.9
+            self.assertFalse(taste.look(b"", "a")[0])
+        self.assertEqual(H.Taste(RedJudge(), 9, 4).look(b"broken", "a"), (True, None))    # не смогла оценить: берём
+
+    def test_harvest_goes_on_without_a_working_judge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "judge.json"
+            conf.write_text(json.dumps({"panel": str(Path(tmp) / "нет.py"), "gate": 6}), encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = H.main([self.url, "--allow-local", "--delay", "0.2", "--speed", "max", "--root", tmp, "--max", "3",
+                               "--min-side", "300", "--judge", str(conf)])
+            self.assertEqual(code, 0)
+            self.assertIn("качаю без него", out.getvalue())
+            self.assertEqual(len(list((Path(tmp) / "Harvest").rglob("*.jpg"))), 3)
 
 
 class SharedRunTests(unittest.TestCase):

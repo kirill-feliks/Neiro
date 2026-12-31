@@ -2852,7 +2852,7 @@ class SmartModeTests(unittest.TestCase):
     def test_bad_settings_are_clamped_and_running_search_is_not_doubled(self):
         self.panel.smart_config({"count": "abc", "tags": 999, "hours": -4, "speed": "warp"})
         self.assertEqual(self.panel.smart_settings(),
-                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "pick": 30, "floor": 4})
+                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "pick": 30, "floor": 4, "gate": 6})
         with mock.patch.object(self.panel, "harvest_running", return_value=True):
             self.assertIn("уже идёт", self.panel.smart_config({"go": True})["msg"])
         self.assertEqual(self.harvests, [])
@@ -3313,6 +3313,49 @@ class SmartModeTests(unittest.TestCase):
         self.assertTrue(Path(path(0)).exists())
         self.assertEqual(panel.recent_photos({"kind": "swept"})["items"], [])
         self.assertIn("Отсеял", panel.smart_info()["text"])
+
+    def test_harvester_gets_the_model_and_scores_like_the_panel(self):
+        import numpy as np
+        panel, store = self.panel, self.app.store
+        folder = Path(self.app.db_path).parent
+        with mock.patch.object(APP, "FLOOR_PAIRS", 1.1):
+            self.assertIsNone(panel.judge_conf(folder))               # слабой модели отбор не доверяем
+        with mock.patch.object(APP, "FLOOR_PAIRS", 0):
+            conf = panel.judge_conf(folder)
+            self.assertEqual((conf["gate"], conf["floor"], conf["net"]), (6, 4, ""))
+            with mock.patch.object(APP.subprocess, "Popen") as popen:
+                self.assertIn("запущен", APP.Panel.harvest_start(panel, {"links": "https://a.example/x", "count": 5}))
+            command = popen.call_args[0][0]
+            self.assertEqual(json.loads(Path(command[command.index("--judge") + 1]).read_text(encoding="utf-8")), conf)
+            panel.harvest = None
+            panel.smart_settings({"gate": 0})
+            self.assertIsNone(panel.judge_conf(folder))
+            panel.smart_settings({"gate": 6})
+            with mock.patch.dict(panel.model.d, {"emb2": {"share": 0.5}}):
+                self.assertIsNone(panel.judge_conf(folder))           # модель училась с нейросетью, а её здесь нет
+        path = next(iter(panel.scores)) if panel.scores else next(r[0] for r in store.db.execute("SELECT path FROM photos"))
+        feats, code, _w, _h = APP.extract(path)
+        dhash = int(code, 16)
+        judge = APP.Judge(conf)
+        self.assertAlmostEqual(judge.score(Path(path).read_bytes()), panel.model.predict(feats, dhash)[0], places=6)
+        judge.keep()
+        self.assertFalse(Path(conf["vectors"]).exists())
+        # с нейросетью: вектор сохранённого фото достаётся панели, повторно его не считают
+        vec = np.full(512, 512 ** -0.5, dtype=np.float32)
+        judge.net, judge.engine = "emb2", mock.Mock(MODEL_ID=APP.VisionEngine.MODEL_ID, encode=lambda src: vec.tobytes())
+        seen = []
+        judge.model = mock.Mock(predict=lambda f, h: (seen.append(h in APP.PHONE_VECS) or 7.0, 0))
+        self.assertEqual(judge.score(Path(path).read_bytes()), 7.0)
+        self.assertEqual(seen, [True])                                # модель видела вектор этого фото
+        self.assertNotIn(dhash, APP.PHONE_VECS)
+        judge.keep()
+        judge.keep()
+        with open(conf["vectors"], "a", encoding="utf-8") as handle:
+            handle.write("{оборванная строка\n")
+        self.assertEqual(APP.take_judged(store, folder), 1)
+        self.assertEqual(APP.take_judged(store, folder), 0)
+        got = store.db.execute("SELECT vec FROM phone_vectors WHERE dhash=?", (code,)).fetchone()[0]
+        self.assertTrue(np.allclose(np.frombuffer(got, dtype=np.float16), vec, atol=1e-3))
 
     def test_weak_photos_stay_while_the_model_guesses_badly_or_were_downloaded_before(self):
         panel = self.panel

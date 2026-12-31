@@ -96,7 +96,7 @@ IMPORT_BATCH = 300             # сколько фото из выбранной
 PHONE_VEC_SECONDS = 600        # векторы на телефоне: одна порция, потом очередь отдаётся обучению
 MODEL_REV = 2                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
 SMART_TICK = 15                # «Умный режим»: как часто решать, что делать дальше, сек
-SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "pick": 30, "floor": 4}   # настройки поиска
+SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "pick": 30, "floor": 4, "gate": 6}   # настройки поиска
 SMART_TAG_REST = 3 * 86400     # недавно собранный тег отдыхает, пока есть другие
 BEST_GRID_TOP = 10             # сетка «Выбрать и скачать»: только верхние 10% рейтинга
 NEAR_K = 5                     # модели, обученные раньше: сколько ближайших лайков смотреть
@@ -114,6 +114,7 @@ SWEEP_DIR = "_Отсев NEIRO"     # сюда уборка папки пере�
 MOOD_MAX = 1.0                 # больше чем на балл настроение оценку не сдвигает
 FLOOR_PAIRS = 0.7              # модель угадывает хуже: слабые фото сама не убирает
 TOP_SHOW = 48                  # сколько фото в разделе «Топ»
+JUDGED_FILE = "harvest_vectors.jsonl"
 AUTO_PICK_FROM = 200           # пока оценённых моделью фото меньше, «верхние 3%» ничего не значат
 NIGHT_FINISH = 3600            # за сколько секунд до утра ночь переходит к полному обучению
 SMART_QUIET = 180              # сек без действий: можно менять рейтинг, пока открыты «Лучшие»
@@ -1374,6 +1375,7 @@ def phone_vector_index(app, seconds=PHONE_VEC_SECONDS):
     """Одна порция векторов на самом телефоне. Возвращает (посчитано, осталось оценённых, осталось остальных)."""
     import numpy as np
     engine, store = get_vision(app), app.store
+    take_judged(store, Path(app.db_path).parent)
     rated, rest = phone_vector_targets(store)
     todo = [(h, p, True) for h, p in rated.items()] + [(h, p, False) for h, p in rest.items()]
     started, made, left, buffer = time.time(), 0, [0, 0], []
@@ -1449,6 +1451,7 @@ def big_vector_index(app, engine=None, seconds=PHONE_VEC_SECONDS):
     if other:                                     # на них держится нынешний прогноз: сами не удаляем
         raise RuntimeError(f"В базе {other} векторов другой нейросети из Colab. Сначала импортируйте файл "
                            "neiro_embeddings_L14.npz, он заменит их.")
+    take_judged(store, Path(app.db_path).parent)
     rated, top = big_vector_targets(store)
     groups = [(rated, 0), (top, 1)]
     if (store.get("model") or {}).get("emb"):     # уже обучена на этих векторах: сначала свежие кандидаты
@@ -2798,6 +2801,80 @@ def get_vision(app):
         return app.vision
     app.vision = VisionEngine(app.vision_model)
     return app.vision
+
+
+class Judge:
+    """Модель вкуса для сборщика: балл фото прямо из памяти, до сохранения. Базу только читает.
+
+    Векторы сохранённых фото складывает в файл: панель заберёт их, и второй раз нейросеть эти фото не смотрит."""
+
+    def __init__(self, conf):
+        store = Store(Path(conf["db"]))
+        try:
+            data = store.get("model")
+            if not data or data.get("ver") != FEATURE_VERSION:
+                raise RuntimeError("модель ещё не обучена")
+            self.net = conf.get("net") or ""
+            if self.net == "emb2":
+                phone_vectors(store)
+            elif self.net == "emb":
+                emb_vectors(store)
+        finally:
+            store.db.close()
+        self.model = Model(data)
+        self.engine = (VisionEngine(Path(conf["vision"])) if self.net == "emb2" else
+                       _big_module().BigVision() if self.net == "emb" else None)
+        self.vectors, self.last = Path(conf["vectors"]), None
+
+    def score(self, data, keep=True):
+        feats, code, _w, _h = extract(io.BytesIO(data))
+        dhash = int(code, 16)
+        if self.engine is None:
+            return self.model.predict(feats, dhash)[0]
+        import numpy as np
+        known = PHONE_VECS if self.net == "emb2" else EMB_VECS
+        raw = self.engine.encode(io.BytesIO(data))
+        vec = np.frombuffer(raw, dtype=np.float32 if self.net == "emb2" else np.float16).astype(np.float16)
+        before = known.get(dhash)
+        known[dhash] = vec
+        try:
+            score = self.model.predict(feats, dhash)[0]
+        finally:
+            if before is None:
+                del known[dhash]
+            else:
+                known[dhash] = before
+        if keep:
+            self.last = {"h": code, "net": self.net, "model": self.engine.MODEL_ID,
+                         "v": base64.b64encode(vec.tobytes()).decode()}
+        return score
+
+    def keep(self):
+        if self.last:
+            with self.vectors.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(self.last) + "\n")
+            self.last = None
+
+
+def take_judged(store, folder):
+    """Забрать векторы, которые сборщик посчитал при отборе."""
+    source, taken = Path(folder) / JUDGED_FILE, Path(folder) / (JUDGED_FILE + ".take")
+    if source.is_file() and not taken.is_file():
+        os.replace(source, taken)                 # сборщик, если ещё работает, начнёт новый файл
+    if not taken.is_file():
+        return 0
+    rows = {"emb": [], "emb2": []}
+    for line in taken.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            row = json.loads(line)
+            rows[row["net"]].append((row["h"], base64.b64decode(row["v"]), row["model"]))
+        except (ValueError, KeyError, TypeError):
+            continue
+    with store.db:
+        store.db.executemany("INSERT OR IGNORE INTO phone_vectors VALUES(?,?,?)", rows["emb2"])
+        store.db.executemany("INSERT OR IGNORE INTO photo_vectors VALUES(?,?,?)", rows["emb"])
+    taken.unlink()
+    return len(rows["emb"]) + len(rows["emb2"])
 
 
 def vision_index(app, folder=None):
@@ -4821,6 +4898,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <label>Автопоиск раз в, часов<input class="sin" id="s_hours" type="number" min="1" max="168"></label>
 <label>Всего фото за поиск (0: не ограничивать)<input class="sin" id="s_total" type="number" min="0" max="50000"></label>
 <label>Автопилот: откладывать лучших в день, до<input class="sin" id="s_pick" type="number" min="1" max="300"></label>
+<label>Скачивать только фото с баллом от (0: качать всё)<input class="sin" id="s_gate" type="number" min="0" max="9"></label>
 <label>Мусор: убирать новые фото с баллом ниже (0: не убирать)<input class="sin" id="s_floor" type="number" min="0" max="7"></label></div>
 <button id="big_btn" data-act="big-install" style="width:100%;margin:6px 0">💪 Установить сильную нейросеть (скачает 1,2 ГБ, займёт 0,3 ГБ)</button>
 <small>«Максимум» качает быстрее, но сайт может временно заблокировать ваш IP. Настройки сохраняются сами.</small></details>
@@ -5298,12 +5376,12 @@ setInterval(async()=>{const w=[...document.querySelectorAll('#v_cells div')].fil
   w.forEach(d=>{const s=r.states[d.dataset.id];if(s&&s[0]!=='wait')siteSet(d,s[0],s[1])})}catch(e){}},1500);
 let smartLoaded=false;
 function smartShow(m){$('smart_text').textContent=m.text;if(smartLoaded)return;smartLoaded=true;
- for(const k of ['speed','count','tags','hours','links','total','pick','floor'])$('s_'+k).value=m.settings[k]}
-function smartRead(){return {speed:$('s_speed').value,count:$('s_count').value,tags:$('s_tags').value,hours:$('s_hours').value,links:$('s_links').value,total:$('s_total').value,pick:$('s_pick').value,floor:$('s_floor').value}}
+ for(const k of ['speed','count','tags','hours','links','total','pick','floor','gate'])$('s_'+k).value=m.settings[k]}
+function smartRead(){return {speed:$('s_speed').value,count:$('s_count').value,tags:$('s_tags').value,hours:$('s_hours').value,links:$('s_links').value,total:$('s_total').value,pick:$('s_pick').value,floor:$('s_floor').value,gate:$('s_gate').value}}
 async function smartSend(go){if(!smartLoaded)return;if(go)$('smart_text').textContent='Запускаю поиск…';
  try{const r=await api('/smart',{...smartRead(),go});if(go)$('smart_text').textContent=r.msg}catch(e){$('smart_text').textContent='Ошибка связи. Повторите.'}}
 $('s_go').onclick=()=>smartSend(true);
-for(const k of ['speed','count','tags','hours','links','total','pick','floor'])$('s_'+k).onchange=()=>smartSend(false);
+for(const k of ['speed','count','tags','hours','links','total','pick','floor','gate'])$('s_'+k).onchange=()=>smartSend(false);
 $('s_stop').onclick=()=>call('/act',{mode,act:'harvest-stop'});
 try{$('b_bad').checked=localStorage.getItem('neiro_rest_bad')==='1'}catch(e){}
 $('b_bad').onchange=()=>{try{localStorage.setItem('neiro_rest_bad',$('b_bad').checked?'1':'0')}catch(e){}bestLabel()};
@@ -5575,6 +5653,21 @@ class Panel:
     # ── сбор фото с сайтов (отдельный процесс, базу не трогает: можно параллельно с обучением) ──
     HARVEST_LINKS = 5000
 
+    def judge_conf(self, folder):
+        """Настройки отбора до скачивания или None: выключен, модель слабая или её нейросеть здесь не работает."""
+        settings = self.smart_settings()
+        data = self.model.d if self.model else {}
+        if not settings["gate"] or (data.get("metrics") or {}).get("pairs", 0) < FLOOR_PAIRS:
+            return None
+        has = lambda key: bool((data.get(key) or {}).get("share"))
+        net = ("emb2" if has("emb2") and Path(self.app.vision_model).is_file() else
+               "emb" if has("emb") and self.big_installed() else "")
+        if not net and (has("emb") or has("emb2")):
+            return None                                   # без нейросети эта модель судила бы вслепую
+        return {"panel": str(Path(__file__).resolve()), "db": str(self.app.db_path), "net": net,
+                "vision": str(self.app.vision_model), "gate": settings["gate"], "floor": settings["floor"],
+                "vectors": str(Path(folder) / JUDGED_FILE)}
+
     def harvest_running(self):
         proc = (self.harvest or {}).get("proc")
         if proc is not None and proc.poll() is None:
@@ -5640,6 +5733,11 @@ class Panel:
         command = [sys.executable, "-u", str(script), "--list", str(links_file), "--max", str(number),
                    "--root", str(self.app.source), "--known", str(known_file),
                    "--speed", speed, "--stats", str(live_path)]
+        judge = self.judge_conf(folder)
+        if judge:                                         # модель смотрит фото до скачивания
+            judge_file = folder / "harvest_judge.json"
+            judge_file.write_text(json.dumps(judge, ensure_ascii=False), encoding="utf-8")
+            command += ["--judge", str(judge_file)]
         if "share_total" in data:                         # автопилот: больше фото с удачных ссылок
             shares, value = self.source_shares(links, data["share_total"] or number * len(links))
             share_file = folder / "harvest_shares.json"
@@ -5921,7 +6019,7 @@ class Panel:
         saved = {**SMART_DEFAULTS, **(self.smart_get().get("settings") or {})}
         if data:
             for key, low, high in (("count", 1, 50000), ("tags", 1, 60), ("hours", 1, 168),
-                                   ("total", 0, 50000), ("pick", 1, 300), ("floor", 0, 7)):
+                                   ("total", 0, 50000), ("pick", 1, 300), ("floor", 0, 7), ("gate", 0, 9)):
                 try:
                     saved[key] = max(low, min(int(data[key]), high))
                 except (KeyError, TypeError, ValueError):
@@ -7146,6 +7244,9 @@ class Panel:
             minutes = (target - saved) / rate
             text += f" · до цели ≈{minutes:.0f} мин" if minutes < 120 else f" · до цели ≈{minutes / 60:.1f} ч"
         text += f" · дублей {dups} · ошибок {errors}"
+        if live.get("taste"):
+            looked, refused = (sum(v.get(k, 0) for v in sites.values()) for k in ("looked", "refused"))
+            text += f" · модель посмотрела {looked}, не понравилось и не скачано {refused}"
         if len(sites) > 1:
             top = sorted(sites.items(), key=lambda kv: -kv[1].get("saved", 0))[:6]
             text += " | " + ", ".join(f"{name.split(':')[0]}: {v.get('saved', 0)}" for name, v in top)
