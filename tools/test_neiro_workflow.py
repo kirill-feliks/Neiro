@@ -319,20 +319,6 @@ class BestFolderTests(unittest.TestCase):
         self.assertGreater(result["copied"], 0)
         self.assertEqual(self.originals(), before)           # ни изменено, ни удалено, ни перенесено
 
-    def test_only_new_never_copies_photos_you_already_rated(self):
-        rated = {r[0] for r in self.app.store.db.execute("SELECT path FROM ratings")}
-        self.assertTrue(rated)
-        with silence():
-            result = APP.save_best(self.app, "gallery", 50, 0.0, only_new=True)
-        self.assertTrue(result["ok"])
-        lines = (self.root / "NEIRO_Best" / "manifest.jsonl").read_text(encoding="utf-8").splitlines() \
-            if (self.root / "NEIRO_Best" / "manifest.jsonl").exists() else []
-        sources = {json.loads(x)["source"] for x in lines}
-        self.assertFalse(sources & rated)
-        with silence():
-            everything = APP.save_best(self.app, "gallery", 50, 0.0)
-        self.assertGreater(everything["copied"], 0)           # без only_new оценённые тоже берутся
-
     def test_manifest_records_source_destination_and_score(self):
         with silence():
             result = APP.save_best(self.app, "gallery", 5, 0.0)
@@ -1736,11 +1722,10 @@ class HarvestPanelTests(unittest.TestCase):
         self.assertIsNone(self.panel.circle_advance())              # быстрое дообучение тоже не считается
         self.panel.job_act = "train"
         act, extra = self.panel.circle_advance()
-        self.assertEqual(act, "save-best")
-        self.assertIn("--only-new", extra)
+        self.assertEqual(act, "take")
         self.assertEqual(extra[extra.index("--count") + 1], "77")
         self.assertIn("копирую", self.panel.circle_text())
-        self.panel.job_act, self.panel.done = "save-best", "В NEIRO_Best скопировано: 12."
+        self.panel.job_act, self.panel.done = "take", "В NEIRO_Best скопировано: 12."
         self.assertIsNone(self.panel.circle_advance())
         self.assertEqual(self.panel.circle_get()["state"], "done")
         self.assertIn("скопировано: 12", self.panel.circle_text())
@@ -2884,8 +2869,8 @@ class SmartModeTests(unittest.TestCase):
     def fake_start(self, act, extra=()):
         """Настоящая задача, но в этом же процессе."""
         self.ran.append(act)
-        args = SimpleNamespace(act=act, folder=None, label=None, scope=None, count=None, only_new=False,
-                               threshold=0, **{})
+        args = SimpleNamespace(act=act, folder=None, label=None, scope=None, threshold=0,
+                               count=int(extra[extra.index("--count") + 1]) if "--count" in extra else None)
         with silence():
             APP.run_job(self.app, args)
         self.panel.pending, self.panel.job_act = True, act
@@ -2980,7 +2965,7 @@ class SmartModeTests(unittest.TestCase):
     def test_bad_settings_are_clamped_and_running_search_is_not_doubled(self):
         self.panel.smart_config({"count": "abc", "tags": 999, "hours": -4, "speed": "warp"})
         self.assertEqual(self.panel.smart_settings(),
-                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "pick": 30, "floor": 4, "gate": 6, "strict": 60, "variety": 1})
+                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1})
         with mock.patch.object(self.panel, "harvest_running", return_value=True):
             self.assertIn("уже идёт", self.panel.smart_config({"go": True})["msg"])
         self.assertEqual(self.harvests, [])
@@ -3318,27 +3303,106 @@ class SmartModeTests(unittest.TestCase):
         panel.start("scores")
         rated = {r[0] for r in store.db.execute("SELECT path FROM ratings")}
         ratings = store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
-        self.assertEqual(panel.auto_pick(), 0)                   # выключен: ничего не копирует
-        panel.smart_settings({"pick": 3})
-        with mock.patch.multiple(APP, SERIES_SIMILAR=2.0, AUTO_PICK_FROM=5, AUTO_PICK_TOP=60), mock.patch.object(APP, "MIN_BEST_QUALITY", -1):
+        panel.smart_settings({"take": 3})
+        self.spin(1)
+        self.assertNotIn("take", self.ran)                       # выключен: ничего не копирует
+        with mock.patch.multiple(APP, SERIES_SIMILAR=2.0, AUTO_PICK_FROM=5, MIN_BEST_QUALITY=-1):
             self.assertIn("негде искать", panel.pilot_toggle({}))
+            self.spin()
             files = sorted(self.app.best_dir.glob("Авто/*"))
-            self.assertTrue(0 < len(files) <= 3)
-            self.assertEqual(len(store.get("auto_picked")), len(files))
+            self.assertEqual((len(files), self.ran.count("take")), (3, 1))      # раз в день
+            self.assertEqual(len(store.get("auto_picked")), 3)
             source = next(p for p in panel.scores if Path(p).read_bytes() == files[0].read_bytes())
             self.assertNotIn(source, rated)
-            self.assertEqual(panel.auto_pick(), 0)               # раз в день
             panel.smart_set(pick_ts=0)
-            panel.auto_pick()
+            self.spin(1)
             again = store.get("auto_picked")
+            self.assertEqual((len(again), len(set(again))), (6, 6))             # уже отложенное не повторяется
             shown = panel.recent_photos({"kind": "picked"})["items"]
-            self.assertEqual([f"{panel.recent_items[x['id']]['dhash']:016x}" for x in shown], again[::-1])
-            self.assertEqual(len(again), len(set(again)))        # уже отложенное не повторяется
+            self.assertEqual([f"{panel.recent_items[x['id']]['dhash']:016x}" for x in shown], again[3:] + again[:3][::-1])
             self.assertEqual([p.name for p in self.app.best_dir.iterdir()], ["Авто"])    # всё в одной папке
+            self.assertEqual({code for _f, code in panel.kept_files("auto")}, set(again))
         self.assertEqual(store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], ratings)   # это не лайки
         self.assertTrue(panel.smart_info()["pilot"])
         panel.pilot_toggle({})
         self.assertFalse(panel.smart_on or panel.smart_info().get("pilot"))
+
+    def test_take_gives_exactly_the_asked_number_best_first_from_all_folders(self):
+        store, panel = self.app.store, self.panel
+        for folder in ("Harvest/x", "Camera", "DCIM/deep/er"):
+            for i in range(6):
+                make_photo(self.root / folder / f"t{i}.jpg", 0.9 - 0.12 * i, 7000 + i + 40 * len(folder))
+        with mock.patch.multiple(APP, MIN_BEST_QUALITY=-1, SERIES_SIMILAR=2.0):
+            panel.start("scan")
+            panel.start("scores")
+            self.app.focus = "Camera"                            # выбранная в панели папка отбору не мешает
+            text = panel.take({"count": 12})
+            self.assertIn("12", text)
+            codes, scores = store.get("auto_picked"), {}
+            for path, hsh in store.db.execute("SELECT path,dhash FROM photos"):
+                scores[hsh] = panel.scores.get(path, (0,))[0]
+            self.assertEqual(len(codes), 12)
+            self.assertEqual(panel.smart_settings()["take"], 12)
+            got = [scores[c] for c in codes]
+            self.assertEqual(got, sorted(got, reverse=True))     # сначала самые высокие баллы
+            self.assertIn("Отобрал 12", panel.done)
+            self.assertIn("/10: ", panel.done)
+            rated = {r[0] for r in store.db.execute("SELECT dhash FROM ratings")}
+            self.assertFalse(rated & set(codes))
+            panel.smart_settings({"floor": 0})
+            panel.take({"count": 500})                           # больше, чем есть: честно сказать сколько
+            self.assertIn("Просили 500", panel.done)
+            panel.take({"count": 5})
+            self.assertIn("Новых достойных фото нет", panel.done)
+
+    def test_take_goes_lower_only_when_the_worthy_ones_run_out(self):
+        item = lambda n, score: {"dhash": n, "score": score, "path": str(n)}
+        pool = [item(n, 9 - n * 0.5) for n in range(8)]
+        model = SimpleNamespace(d={"odds": [[9, 0.9], [0, 0.0]]})
+        plain = lambda items, taken, variety=True, series=None: (i for i in items if i["dhash"] not in taken and not taken.add(i["dhash"]))
+        last = lambda items, seen: ((i, i["dhash"] == 0) for i in items)       # самое высокое: кадр уже виденной съёмки
+        with mock.patch.multiple(APP, distinct=plain, series_last=last):
+            order = [i["dhash"] for i in APP.take_order(model, pool, set(), [], 70, True)]
+            self.assertEqual(order, [1, 2, 3, 4, 0, 5, 6, 7])
+            self.assertEqual([i["dhash"] for i in APP.take_order(model, pool, set(), [], 70, False)], list(range(8)))
+
+    def test_candidates_are_looked_at_before_the_choice(self):
+        import numpy as np
+        pool = [{"dhash": n, "path": f"/{n}", "score": 9 - n / 10, "doubt": 0, "blob": b""} for n in range(30)]
+        model = SimpleNamespace(d={"emb2": {"share": 1}})
+        store, looked = self.app.store, []
+        store.put("scores", {"s": {i["path"]: (i["score"], 0) for i in pool}})
+        def look(app, seconds, only):
+            looked.append(sorted(int(h, 16) for h in only))
+            APP.PHONE_VECS.update({int(h, 16): np.ones(2) for h in only})
+            return len(only), 0, 0
+        def score(model, item):
+            item["score"] = 1.0 if item["dhash"] < 6 else 9 - item["dhash"] / 10      # вблизи первые шесть оказались плохими
+        with mock.patch.multiple(APP, phone_vector_index=look, apply_model=score, guess_ahead=lambda m, items: items,
+                                 phone_vectors=lambda s: None, emb_vectors=lambda s: None), \
+                mock.patch.dict(APP.PHONE_VECS, clear=True):
+            deep = lambda: [i for i in sorted(pool, key=lambda i: -i["score"]) if i["dhash"] not in (6, 7, 8)][:3]
+            self.assertEqual(APP.take_look(self.app, model, pool, 3, deep), 12)
+            self.assertTrue(all(i["dhash"] in APP.PHONE_VECS for i in deep()))
+        self.assertEqual(looked, [list(range(9)), [9, 10, 11]])  # отбор дошёл глубже просмотренного: досмотрели и этих
+        self.assertEqual(store.get("scores")["s"]["/0"][0], 1.0)
+        with mock.patch.object(APP, "phone_vector_index", side_effect=RuntimeError("нет сети")), silence(), \
+                mock.patch.dict(APP.PHONE_VECS, clear=True):
+            self.assertEqual(APP.take_look(self.app, model, pool, 3, lambda: pool[:3]), 0)   # нейросети нет: отбор всё равно состоится
+
+    def test_failed_take_is_retried_in_an_hour_not_every_tick(self):
+        with mock.patch.multiple(APP, AUTO_PICK_FROM=5):
+            self.panel.start("scores")
+            self.panel.smart_set(pilot=True)
+            self.panel.smart_on = True
+            with mock.patch.object(APP, "take_best", side_effect=OSError("диск")):
+                self.spin()
+            self.assertEqual(self.ran.count("take"), 1)
+            self.assertFalse(self.panel.take_due(time.time()))
+            self.assertTrue(self.panel.take_due(time.time() + 3700))
+            store = self.app.store
+            store.put("night", {"stage": "look"})                # ночью сначала учёба, отбор утром
+            self.assertFalse(self.panel.take_due(time.time() + 3700))
 
     def test_new_photos_are_listed_first_and_scores_can_be_corrected(self):
         db, panel = self.app.store.db, self.panel
@@ -4081,7 +4145,7 @@ class BigModelTests(unittest.TestCase):
         train_on_gallery(app, 14)
         with silence():
             APP.run_job(app, SimpleNamespace(act="scores", folder=None, label=None, scope=None, count=None,
-                                             only_new=False, threshold=0))
+                                             threshold=0))
         return app
 
     def test_all_rated_and_best_new_are_seen_once(self):
