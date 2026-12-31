@@ -33,6 +33,9 @@ import hashlib
 import math
 import shutil
 import io
+import ssl
+import itertools
+import http.client
 import ipaddress
 import json
 import os
@@ -373,7 +376,11 @@ def full_photos(fetcher, url: str, limit: int = 40, max_pages: int = 5):
 class Fetcher:
     def __init__(self, delay: float, allow_local: bool, timeout: float = 20.0, workers: int = 1):
         self.delay, self.allow_local, self.timeout = delay, allow_local, timeout
-        self._last = 0.0
+        self._next: dict[str, float] = {}    # сайт → когда к нему можно обратиться снова
+        self._idle: dict = {}                # открытые соединения: не здороваться с сайтом ради каждого фото
+        self._checked: dict[str, float] = {}
+        self._crawl_delay = False
+        self._tls = None
         self.retry_scale = 1.0
         self._lock = threading.Lock()
         self.workers = max(1, int(workers))
@@ -387,7 +394,7 @@ class Fetcher:
         parts = urllib.parse.urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise ValueError("Разрешены только ссылки http/https.")
-        if self.allow_local:
+        if self.allow_local or time.monotonic() - self._checked.get(parts.hostname, -1e9) < 300:
             return
         try:
             infos = socket.getaddrinfo(parts.hostname, parts.port or 80)
@@ -398,6 +405,7 @@ class Fetcher:
             if (address.is_private or address.is_loopback or address.is_link_local
                     or address.is_reserved or address.is_multicast):
                 raise ValueError("Локальные и частные адреса запрещены.")
+        self._checked[parts.hostname] = time.monotonic()
 
     def allowed(self, url: str) -> bool:
         parts = urllib.parse.urlsplit(url)
@@ -421,31 +429,78 @@ class Fetcher:
             except Exception:
                 wanted = None
             if wanted:
+                self._crawl_delay = True
                 self.delay = max(self.delay, min(float(wanted), 30.0))   # сайт просит паузу — соблюдаем
         if rules is False:
             return False
         return True if rules is None else rules.can_fetch(USER_AGENT, url)
 
-    def _get(self, url, limit, referer=None, check_robots=True, want_image=False):
+    def _open(self, url, headers, limit):
+        """Скачать не больше limit+1 байт: (данные, тип). Соединение с сайтом остаётся открытым для следующего фото."""
+        for _hop in range(6):
+            parts = urllib.parse.urlsplit(url)
+            proxied = parts.scheme in urllib.request.getproxies() and not urllib.request.proxy_bypass(parts.netloc)
+            if proxied or "@" in parts.netloc:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=self.timeout) as response:
+                    self._check_host(response.geturl())      # после редиректов тоже
+                    return response.read(limit + 1), response.headers.get("Content-Type", "")
+            key = (parts.scheme, parts.netloc)
+            path = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
+            for fresh in (False, True):
+                with self._plock:
+                    conn = None if fresh or not self._idle.get(key) else self._idle[key].pop()
+                reused = conn is not None
+                if conn is None:
+                    if parts.scheme == "https":
+                        self._tls = self._tls or ssl.create_default_context()
+                        conn = http.client.HTTPSConnection(parts.hostname, parts.port, timeout=self.timeout, context=self._tls)
+                    else:
+                        conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=self.timeout)
+                try:
+                    conn.request("GET", path, headers=headers)
+                    response = conn.getresponse()
+                    data = response.read(limit + 1)
+                    if len(data) <= limit and response.length:
+                        raise urllib.error.URLError("соединение оборвалось на середине")
+                    break
+                except (OSError, http.client.HTTPException) as exc:
+                    conn.close()
+                    if reused:                 # сайт закрыл старое соединение: это не ошибка, открываем новое
+                        continue
+                    raise exc if isinstance(exc, OSError) else urllib.error.URLError(str(exc) or type(exc).__name__)
+            if response.will_close or len(data) > limit:
+                conn.close()
+            else:
+                with self._plock:
+                    self._idle.setdefault(key, []).append(conn)
+            if response.status in (301, 302, 303, 307, 308) and response.headers.get("Location"):
+                url = urllib.parse.urljoin(url, response.headers["Location"])
+                self._check_host(url)
+                continue
+            if response.status >= 300:
+                raise urllib.error.HTTPError(url, response.status, response.reason, response.headers, io.BytesIO())
+            return data, response.headers.get("Content-Type", "")
+        raise urllib.error.URLError("слишком много перенаправлений")
+
+    def _get(self, url, limit, referer=None, check_robots=True, want_image=False, light=False):
+        """light: маленькое превью. Пауза перед следующим запросом вчетверо короче, если сайт не просил большей."""
         self._check_host(url)
-        with self._lock:                       # пауза между запросами общая для всех параллельных загрузок
-            wait = self.delay - (time.monotonic() - self._last)
-            if wait > 0:
-                time.sleep(wait)
-            self._last = time.monotonic()
+        host = urllib.parse.urlsplit(url).netloc.lower()
+        with self._lock:                       # пауза своя у каждого сайта и общая для всех параллельных загрузок
+            now = time.monotonic()
+            at = max(now, self._next.get(host, 0.0))
+            self._next[host] = at + self.delay * (0.25 if light and not self.slowed and not self._crawl_delay else 1.0)
+        if at > now:
+            time.sleep(at - now)
         headers = {"User-Agent": USER_AGENT,
                    "Accept": "image/*,*/*;q=0.5" if want_image else "text/html,*/*;q=0.5"}
         if referer:
             headers["Referer"] = referer
-        request = urllib.request.Request(url, headers=headers)
         # Повторы при временных сбоях (429/5xx/таймаут) с нарастающей паузой.
         # Это честные повторы, а не обход защиты: 403/401 и запреты robots не обходятся.
         for attempt in range(3):
             try:
-                with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                    self._check_host(response.geturl())      # после редиректов тоже
-                    kind = response.headers.get("Content-Type", "")
-                    data = response.read(limit + 1)
+                data, kind = self._open(url, headers, limit)
                 break
             except urllib.error.HTTPError as exc:
                 if exc.code in (429, 503):
@@ -488,8 +543,8 @@ class Fetcher:
             return got
         self._prefetch(("p", url), job)
 
-    def prefetch_image(self, url, referer, room=3):
-        self._prefetch(("i", url), lambda: self._get(url, MAX_IMAGE_BYTES, referer=referer, want_image=True), room)
+    def prefetch_image(self, url, referer, room=3, light=False):
+        self._prefetch(("i", url), lambda: self._get(url, MAX_IMAGE_BYTES, referer=referer, want_image=True, light=light), room)
 
     def _take(self, key):
         with self._plock:
@@ -502,6 +557,9 @@ class Fetcher:
             self._pool = None
         with self._plock:
             self._pending.clear()
+            idle, self._idle = [c for group in self._idle.values() for c in group], {}
+        for conn in idle:
+            conn.close()
 
     def page(self, url):
         got = self._take(("p", url))
@@ -510,9 +568,9 @@ class Fetcher:
             return None
         return data.decode("utf-8", "replace")
 
-    def image(self, url, referer):
+    def image(self, url, referer, light=False):
         got = self._take(("i", url))
-        data, kind = got if got is not None else self._get(url, MAX_IMAGE_BYTES, referer=referer, want_image=True)
+        data, kind = got if got is not None else self._get(url, MAX_IMAGE_BYTES, referer=referer, want_image=True, light=light)
         return data, kind
 
 
@@ -543,9 +601,33 @@ def dhash(img) -> int:
     return value
 
 
-KNOWN_HASHES: list[int] = []          # отпечатки фото, которые уже есть в вашей галерее
-KNOWN_LIMIT = 6                       # как в NEIRO: ≤ 6 бит различия = то же фото
+class Near:
+    """Отпечатки фото с мгновенным вопросом «есть ли почти такой же» (не больше limit бит различия).
 
+    64 бита делим на limit+1 частей: у похожих отпечатков хотя бы одна часть совпадает целиком, остальных не проверяем."""
+
+    def __init__(self, limit: int, values=()):
+        self.limit, self.count = limit, 0
+        edges = [64 * i // (limit + 1) for i in range(limit + 2)]
+        self.parts = [(a, (1 << (b - a)) - 1, {}) for a, b in zip(edges, edges[1:])]
+        for value in values:
+            self.add(value)
+
+    def add(self, value: int):
+        self.count += 1
+        for shift, mask, table in self.parts:
+            table.setdefault((value >> shift) & mask, []).append(value)
+
+    def has(self, value: int) -> bool:
+        return any(bin(value ^ other).count("1") <= self.limit
+                   for shift, mask, table in self.parts for other in table.get((value >> shift) & mask, ()))
+
+    def __len__(self):
+        return self.count
+
+
+KNOWN_LIMIT = 6                       # как в NEIRO: ≤ 6 бит различия = то же фото
+KNOWN_HASHES = Near(KNOWN_LIMIT)      # отпечатки фото, которые уже есть в вашей галерее
 
 def gallery_hash(img) -> int:
     """Тот же отпечаток, что считает NEIRO (миниатюра 256 → 64×64 → 9×8), чтобы
@@ -562,21 +644,28 @@ def gallery_hash(img) -> int:
 
 
 def load_known(path: str | None) -> int:
-    KNOWN_HASHES.clear()
+    KNOWN_HASHES.__init__(KNOWN_LIMIT)
     if path and Path(path).is_file():
         for line in Path(path).read_text(encoding="utf-8", errors="replace").split():
             try:
-                KNOWN_HASHES.append(int(line, 16))
+                KNOWN_HASHES.add(int(line, 16))
             except ValueError:
                 continue
     return len(KNOWN_HASHES)
 
 
-def in_gallery(img) -> bool:
-    if not KNOWN_HASHES:
-        return False
+def in_gallery(img, shared=None) -> bool:
+    """Такое фото уже есть в галерее или только что скачано в этом запуске."""
     value = gallery_hash(img)
-    return any(bin(value ^ other).count("1") <= KNOWN_LIMIT for other in KNOWN_HASHES)
+    return KNOWN_HASHES.has(value) or shared is not None and shared.known.has(value)
+
+
+def url_key(url: str) -> str:
+    """Адрес без того, что меняется от раза к разу: у файла картинки параметры — это подпись или размер кэша."""
+    parts = urllib.parse.urlsplit(url)
+    if os.path.splitext(parts.path)[1].lower() in IMAGE_EXT:
+        return f"{parts.netloc.lower()}{parts.path}"
+    return f"{parts.netloc.lower()}{parts.path.rstrip('/')}?{parts.query}"
 
 
 def same_scope(url: str, start: str, stay_in_path: bool) -> bool:
@@ -662,7 +751,7 @@ def discover_sitemap(fetcher, start: str, limit: int, log=print) -> list[str]:
 class Manifest:
     def __init__(self, folder: Path):
         self.path = folder / MANIFEST
-        self.urls, self.hashes, self.dhashes = set(), set(), []
+        self.urls, self.hashes, self.dhashes = set(), set(), Near(4)
         self.count, self.start = 0, ""        # start: ссылка, с которой начали (по ней видно удачные источники)
         if self.path.is_file():
             for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -673,7 +762,7 @@ class Manifest:
                 self.urls.add(row.get("url"))
                 self.hashes.add(row.get("sha256"))
                 if row.get("dhash") is not None:
-                    self.dhashes.append(row["dhash"])
+                    self.dhashes.add(row["dhash"])
                 self.count += 1
 
     def add(self, row):
@@ -684,11 +773,11 @@ class Manifest:
         self.urls.add(row["url"])
         self.hashes.add(row["sha256"])
         if row.get("dhash") is not None:
-            self.dhashes.append(row["dhash"])
+            self.dhashes.add(row["dhash"])
         self.count += 1
 
-    def near_duplicate(self, value: int, limit: int = 4) -> bool:
-        return any(bin(value ^ other).count("1") <= limit for other in self.dhashes)
+    def near_duplicate(self, value: int) -> bool:
+        return self.dhashes.has(value)
 
 
 class Taste:
@@ -697,7 +786,6 @@ class Taste:
     Модель и нейросеть берутся из панели (файл настроек от неё). Одна на все потоки, смотрит по одному фото."""
     THUMB_SLACK, COVER_SLACK = 1.0, 1.5  # превью мелкое, а обложка говорит о галерее лишь примерно: к ним мягче
     TRY = 0.05                           # доля средних фото, которые берём на пробу: иначе модель не узнает об ошибках
-    MEMORY_DAYS = 30                     # столько помним отвергнутое; потом вкус модели уже другой
 
     def __init__(self, judge, gate: float, floor: float):
         self.judge, self.gate, self.floor = judge, gate, floor
@@ -731,13 +819,17 @@ class Taste:
             self.judge.keep()
 
 
-class Refused:
-    """Что модель уже отвергла на этом сайте: не скачиваем то же самое при каждом сборе."""
-    NAME = "refused.jsonl"
+class Seen:
+    """Память сайта о том, что скачивать незачем: дубли, мелочь, оформление и то, что не понравилось модели.
 
-    def __init__(self, folder: Path, site_root: Path):
-        self.path, self.urls = folder / self.NAME, set()
-        for journal in {self.path, site_root / self.NAME, *site_root.glob("part*/" + self.NAME)}:
+    Такие адреса пропускаются сразу, без единого запроса, и в следующих сборах тоже."""
+    DAYS = {"dup": 365, "small": 60, "junk": 60, "broken": 7, "taste": 30}    # потом вкус модели или сайт уже другие
+    NAME = "seen.jsonl"
+
+    def __init__(self, folder: Path, site_root: Path, taste: bool):
+        self.path, self.urls = folder / self.NAME, {}
+        for journal in {self.path, site_root / self.NAME, *site_root.glob("part*/" + self.NAME),
+                        site_root / "refused.jsonl", *site_root.glob("part*/refused.jsonl")}:
             try:
                 lines = journal.read_text(encoding="utf-8", errors="replace").splitlines()
             except OSError:
@@ -745,15 +837,22 @@ class Refused:
             for line in lines:
                 try:
                     row = json.loads(line)
-                    if time.time() - float(row["ts"]) < Taste.MEMORY_DAYS * 86400:
-                        self.urls.add(row["url"])
-                except (ValueError, KeyError, TypeError):
+                    why = row.get("why", "taste")
+                    if time.time() - float(row["ts"]) < self.DAYS[why] * 86400 and (taste or why != "taste"):
+                        self.urls[url_key(row["url"])] = why
+                except (ValueError, KeyError, TypeError, AttributeError):
                     continue
 
-    def add(self, url, score):
-        self.urls.add(url)
+    def why(self, url):
+        return self.urls.get(url_key(url), "")
+
+    def add(self, url, why, score=None):
+        if self.urls.get(url_key(url)) == why:
+            return
+        self.urls[url_key(url)] = why
         with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"url": url, "score": round(score or 0, 1), "ts": time.time()}) + "\n")
+            handle.write(json.dumps({"url": url, "why": why, "ts": time.time(),
+                                     **({"score": round(score, 1)} if score is not None else {})}) + "\n")
 
 
 class RunShared:
@@ -767,7 +866,7 @@ class RunShared:
         self.galleries: set[tuple[str, str]] = set()
         self.urls: set[str] = set()
         self.hashes: set[str] = set()
-        self.dhashes: list[int] = []
+        self.dhashes, self.known = Near(4), Near(KNOWN_LIMIT)
 
     def claim_gallery(self, host: str, path: str) -> bool:
         """True — галерея наша (никто её ещё не открывал); False — её уже открыл другой поток."""
@@ -792,11 +891,11 @@ class RunShared:
             self.hashes.add(digest)
             return True
 
-    def claim_dhash(self, value: int, limit: int = 4) -> bool:
+    def claim_dhash(self, value: int) -> bool:
         with self.lock:
-            if any(bin(value ^ other).count("1") <= limit for other in self.dhashes):
+            if self.dhashes.has(value):
                 return False
-            self.dhashes.append(value)
+            self.dhashes.add(value)
             return True
 
 
@@ -893,12 +992,13 @@ def list_tags(start_url: str, *, delay=1.0, max_pages=40, allow_local=False, log
 # Ссылки вида /tag/blonde, /category/outdoor, /model/anna на странице фото — это её теги.
 TAG_SEGMENTS = {"tag", "tags", "category", "categories", "cat", "genre", "niche", "topic",
                 "model", "models", "pornstar", "actress", "label", "theme", "style", "keyword"}
+KNOWN_GALLERY_DUPS = 3       # столько дублей подряд без новых фото: галерея уже есть у вас
 DRY_GALLERY_PAGES = 2        # столько страниц/кадров галереи без единого нового фото — и она считается скачанной
 MAX_PAGE_TAGS = 40
 MAX_LANES_TOTAL = 14         # всего потоков одновременно (разные сайты); на один сайт — не больше «lanes» режима
 SITE_LANES = 3               # выбранные теги одного сайта обходятся в столько потоков одновременно
 # Режимы скорости: пауза между запросами к сайту, параллельные загрузки внутри потока, потоков на сайт.
-SPEEDS = {"polite": {"delay": 1.0, "workers": 1, "lanes": 3},
+SPEEDS = {"polite": {"delay": 1.0, "workers": 2, "lanes": 3},     # второй поток качает, пока модель смотрит; пауза та же
           "fast": {"delay": 0.5, "workers": 4, "lanes": 4},
           "max": {"delay": 0.25, "workers": 8, "lanes": 6}}
 TAG_DRY_GALLERIES = 5        # столько галерей тега подряд без новых фото — тег считается исчерпанным, идём к следующему
@@ -1020,7 +1120,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     manifest = Manifest(out_dir)
     manifest.start = start_url
     stats = {"pages": 0, "saved": 0, "small": 0, "duplicates": 0, "broken": 0,
-             "robots": 0, "errors": 0, "junk": 0, "chrome": 0, "below_top": 0, "looked": 0, "refused": 0}
+             "robots": 0, "errors": 0, "junk": 0, "chrome": 0, "below_top": 0, "looked": 0, "refused": 0, "skipped": 0}
     queue = deque([(start, 0)])
     seen_pages = {start}
     post_urls: set[str] = set()               # страницы галерей (режим тегов)
@@ -1047,7 +1147,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             if link and link not in seen_pages and same_scope(link, start, stay_in_path):
                 seen_pages.add(link)
                 queue.append((link, 1))
-    tried_images = set(manifest.urls)
+    tried_images: set[str] = set()
     page_hits: dict[str, int] = {}            # на скольких страницах встретилась картинка
     junk_urls: set[str] = set()
     target = max_photos * 3 if best else max_photos     # с запасом: потом оставим лучшие
@@ -1067,12 +1167,15 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     # Галереи, из которых фото уже скачаны (по журналам этого сайта): их не открываем, а идём глубже в тег.
     done_galleries: set[str] = set()
     site_root = out_dir.parent if out_dir.name.startswith("part") else out_dir
+    seen = Seen(out_dir, site_root, bool(taste))
     for journal in [site_root / MANIFEST, *site_root.glob("part*/" + MANIFEST)]:
         try:
             with journal.open(encoding="utf-8") as handle:
                 for line in handle:
                     try:
-                        page = urllib.parse.urlsplit(json.loads(line).get("page") or "").path.rstrip("/")
+                        row = json.loads(line)
+                        page = urllib.parse.urlsplit(row.get("page") or "").path.rstrip("/")
+                        seen.urls[url_key(row.get("url") or "")] = "dup"      # уже скачано, в том числе соседним потоком
                     except (ValueError, AttributeError):
                         continue
                     while page.count("/") >= 2:
@@ -1080,25 +1183,53 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                         page = page.rsplit("/", 1)[0]
         except OSError:
             continue
-    refused = Refused(out_dir, site_root) if taste else None
     covers: dict[str, str] = {}               # страница (галерея или кадр) → превью, по которому решаем, открывать ли
     look_limit = max(200, max_photos * 12)    # вкусного мало: не перебирать сайт до бесконечности
     tasteless: set[str] = set()               # галереи, где фото были, но не понравились (это не «всё скачано»)
 
-    def worth(url, thumb, page, slack):
-        """Стоит ли открывать страницу или качать полное фото: модель судит по превью."""
-        if url in refused.urls:
+    gallery_link: dict[str, str] = {}         # путь галереи → её адрес
+    gallery_dups: dict[str, int] = {}
+    saved_before = 0
+
+    def note_dup(root):
+        """Дубль в галерее. Три дубля и ни одного нового фото: она уже есть у вас, остальное не качаем."""
+        gallery_dups[root] = gallery_dups.get(root, 0) + 1
+        if (root in gallery_link and root not in dry_galleries and gallery_dups[root] >= KNOWN_GALLERY_DUPS
+                and stats["saved"] == saved_before and gallery_progress.get(root, [0, 0])[1] == 0):
+            dry_galleries.add(root)
+            seen.add(gallery_link[root], "dup")
+            log("    (эта галерея у вас уже есть, иду к следующей)")
+            note_dry_gallery(root)
+
+    def worth(url, thumb, page, slack, root):
+        """Стоит ли открывать страницу или качать полное фото: смотрим на превью (сначала дубль ли это, потом вкус)."""
+        why = seen.why(url)
+        if why:
+            stats["skipped"] += 1
+            if why == "dup":
+                note_dup(root)
             return False
         if not thumb or thumb == url or not fetcher.allowed(thumb):
             return True                       # судить не по чему: решит само фото
         try:
-            data = fetcher.image(thumb, page)[0]
+            data = fetcher.image(thumb, page, light=True)[0]
         except (urllib.error.URLError, OSError, ValueError):
             return True
+        try:
+            with Image.open(io.BytesIO(data)) as img:
+                known = in_gallery(img, shared)
+        except Exception:
+            known = False                     # Pillow нет или превью не читается
+        if known:                             # модель такое фото уже смотрела: не тратим на него время
+            stats["duplicates"] += 1
+            seen.add(url, "dup")
+            note_dup(root)
+            return False
         stats["looked"] += 1
         good, score = taste.look(data, url, slack)
         if not good:
-            refused.add(url, score)
+            seen.add(url, "taste", score)
+            tasteless.add(root)
             stats["refused"] += 1
         return good
 
@@ -1148,17 +1279,17 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                 continue
             if taste and page_url in covers:
                 slack = taste.COVER_SLACK if page_url in post_urls else taste.THUMB_SLACK
-                if not worth(page_url, covers.pop(page_url), page_url, slack):
-                    if page_url in viewer_urls:
-                        tasteless.add(gallery_root.get(page_url, ""))
+                if not worth(page_url, covers.pop(page_url), page_url, slack, gallery_root.get(page_url, "")):
                     if progress:
                         progress(stats)
                     continue
             if fetcher.workers > 1:            # пока разбираем эту страницу, следующие уже грузятся
-                for ahead, _lvl in list(queue)[:fetcher.workers * 2]:
+                for ahead, _lvl in list(itertools.islice(queue, fetcher.workers * 2)):
+                    if gallery_root.get(ahead) in dry_galleries:
+                        continue
                     if taste and ahead in covers:       # сначала превью: страницу, может, и открывать не придётся
-                        if covers[ahead] and ahead not in refused.urls and fetcher.allowed(covers[ahead]):
-                            fetcher.prefetch_image(covers[ahead], page_url)
+                        if covers[ahead] and not seen.why(ahead) and fetcher.allowed(covers[ahead]):
+                            fetcher.prefetch_image(covers[ahead], page_url, room=5, light=True)
                         continue
                     if gallery_root.get(ahead) not in dry_galleries and fetcher.allowed(ahead):
                         fetcher.prefetch_page(ahead, viewer_images(ahead) if ahead in viewer_urls or ahead in post_urls else None)
@@ -1223,30 +1354,34 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                 # картинка внутри ссылки на другую страницу — это превью (кадра, похожей галереи, «ещё»):
                 # само превью не качаем, крупная версия берётся со страницы, куда ведёт ссылка
                 candidates = [c for c in candidates if c[1] not in parser.preview_imgs or c[0] >= 4]
-            if fetcher.workers > 1:            # фото этой страницы качаются параллельно
-                limit = 2 if page_url in viewer_urls else fetcher.workers * 2
-                queued = 0
-                for _priority, raw in candidates:
-                    if queued >= limit:
-                        break
+            coming = []                        # что с этой страницы понадобится: (адрес, превью ли это)
+            if fetcher.workers > 1:
+                for _priority, raw in candidates[:600]:
                     image_url = clean_url(base or page_url, raw)
-                    if not image_url or image_url in tried_images or (smart and image_url in junk_urls):
+                    if (not image_url or image_url in tried_images or seen.why(image_url)
+                            or smart and image_url in junk_urls):
                         continue
-                    ext = os.path.splitext(urllib.parse.urlsplit(image_url).path)[1].lower()
-                    if (ext and ext not in IMAGE_EXT) or not fetcher.allowed(image_url):
+                    if os.path.splitext(urllib.parse.urlsplit(image_url).path)[1].lower() not in {"", *IMAGE_EXT}:
                         continue
-                    if taste and image_url in refused.urls:
-                        continue
-                    ahead = thumb_of.get(image_url, image_url)
+                    small = thumb_of.get(image_url)
+                    coming.append((image_url, small or image_url, bool(small)))
+                if page_url in viewer_urls:
+                    del coming[2:]
+
+            def fetch_ahead():
+                """Следующие фото страницы качаются, пока текущее рассматривает модель."""
+                for _image, ahead, light in coming[:fetcher.workers * 2]:
                     if fetcher.allowed(ahead):
-                        fetcher.prefetch_image(ahead, page_url)
-                    queued += 1
+                        fetcher.prefetch_image(ahead, page_url, light=light)
+            root_here = gallery_root.get(page_url, "")
             attempts = 0
             for _priority, raw in candidates:
                 if stats["saved"] >= target:
                     break
                 if page_url in viewer_urls and attempts >= 4:
                     break                     # страница одного фото: главная картинка в первых кандидатах
+                if root_here in dry_galleries:
+                    break                     # выяснилось, что эта галерея у вас уже есть
                 image_url = clean_url(base or page_url, raw)
                 if not image_url or image_url in tried_images:
                     continue
@@ -1258,6 +1393,17 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                 ext = os.path.splitext(urllib.parse.urlsplit(image_url).path)[1].lower()
                 if ext and ext not in IMAGE_EXT:
                     continue
+                why = seen.why(image_url)
+                if why:                       # знакомый адрес: ни запроса, ни паузы
+                    stats["skipped"] += 1
+                    if why == "dup":
+                        note_dup(root_here)
+                    elif why == "taste":
+                        tasteless.add(root_here)
+                    continue
+                if coming:
+                    fetch_ahead()
+                    coming = [c for c in coming if c[0] != image_url]
                 if shared is not None and not shared.claim_url(image_url):
                     stats["duplicates"] += 1
                     continue                      # эту картинку уже взял другой поток
@@ -1265,15 +1411,18 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                     stats["robots"] += 1
                     continue
                 attempts += 1
-                if taste and not worth(image_url, thumb_of.get(image_url), page_url, taste.THUMB_SLACK):
-                    tasteless.add(gallery_root.get(page_url, ""))
+                if taste and not worth(image_url, thumb_of.get(image_url), page_url, taste.THUMB_SLACK, root_here):
                     continue
-                refused_before = stats["refused"]
+                refused_before, dups_before = stats["refused"], stats["duplicates"]
                 result = save_image(fetcher, image_url, page_url, out_dir, manifest,
                                     domain, min_side, min_bytes, stats, smart,
-                                    tags=cur_tags, source_tags=cur_src, shared=shared, taste=taste, refused=refused)
+                                    tags=cur_tags, source_tags=cur_src, shared=shared, taste=taste, seen=seen)
                 if stats["refused"] > refused_before:
-                    tasteless.add(gallery_root.get(page_url, ""))
+                    tasteless.add(root_here)
+                if stats["duplicates"] > dups_before:
+                    note_dup(root_here)
+                    if page_url in viewer_urls:
+                        seen.add(page_url, "dup")    # и страницу этого кадра больше не открывать
                 if result:
                     log(f"    ✓ {result}")
             idle_pages = 0 if stats["saved"] > saved_before else idle_pages + 1
@@ -1322,6 +1471,14 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                             link = clean_url(base or page_url, raw)
                             if not link or link in seen_pages:
                                 continue
+                            if seen.why(link):
+                                seen_pages.add(link)
+                                stats["skipped"] += 1
+                                if seen.why(link) == "dup":
+                                    note_dup(root)
+                                elif seen.why(link) == "taste":
+                                    tasteless.add(root)
+                                continue
                             parts = urllib.parse.urlsplit(link)
                             if (parts.netloc.lower() == here.netloc.lower()
                                     and parts.path.startswith(root) and parts.path != root):
@@ -1350,15 +1507,18 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                         if per_tag and taken >= per_tag:      # 0 = все галереи тега
                             break
                         seen_pages.add(link)
-                        if parts.path.rstrip("/") in done_galleries:
+                        if parts.path.rstrip("/") in done_galleries or seen.why(link):
                             stats["known_galleries"] = stats.get("known_galleries", 0) + 1
+                            stats["skipped"] += 1
                             continue                   # эту галерею уже качали раньше: не открываем, листаем дальше
                         if shared is not None and not shared.claim_gallery(parts.netloc, parts.path):
                             stats["known_galleries"] = stats.get("known_galleries", 0) + 1
+                            stats["skipped"] += 1
                             continue                   # её прямо сейчас качает другой поток (из другого тега)
                         taken += 1
                         post_urls.add(link)
                         gallery_root[link] = parts.path.rstrip("/") + "/"
+                        gallery_link[gallery_root[link]] = link
                         if page_source_tag:
                             gallery_tag[gallery_root[link]] = page_source_tag
                         inherited[link] = ([], [page_source_tag] if page_source_tag else [])
@@ -1473,7 +1633,8 @@ def _keep_best(out_dir, manifest, keep, stats, log, since=0.0):
 
 
 def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_bytes, stats,
-               smart=False, tags=None, source_tags=None, shared=None, taste=None, refused=None):
+               smart=False, tags=None, source_tags=None, shared=None, taste=None, seen=None):
+    remember = seen.add if seen is not None else lambda *_: None
     try:
         data, kind = fetcher.image(url, page_url)
     except (urllib.error.URLError, OSError, ValueError):
@@ -1481,10 +1642,12 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
         return None
     if len(data) < min_bytes:
         stats["small"] += 1
+        remember(url, "small")
         return None
     digest = hashlib.sha256(data).hexdigest()
     if digest in manifest.hashes or (shared is not None and digest in shared.hashes):
         stats["duplicates"] += 1
+        remember(url, "dup")
         return None
     width = height = None
     value = None
@@ -1499,7 +1662,8 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
                 width, height = img.size
                 fmt = (img.format or "").upper()
                 value = dhash(img)
-                already = in_gallery(img)
+                already = in_gallery(img, shared)
+                mark = gallery_hash(img)
                 if smart:
                     metrics = image_metrics(img)
             ext = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}.get(fmt)
@@ -1508,19 +1672,24 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
                 return None
         except Exception:
             stats["broken"] += 1
+            remember(url, "broken")
             return None
         if min(width, height) < min_side:
             stats["small"] += 1
+            remember(url, "small")
             return None
         if smart and junk_reason(metrics):
             stats["junk"] += 1
+            remember(url, "junk")
             return None
         if manifest.near_duplicate(value):
             stats["duplicates"] += 1
+            remember(url, "dup")
             return None
         if already:                                    # это фото уже есть в вашей галерее
             stats["duplicates"] += 1
             stats["in_gallery"] = stats.get("in_gallery", 0) + 1
+            remember(url, "dup")
             return None
     else:
         guessed = os.path.splitext(urllib.parse.urlsplit(url).path)[1].lower()
@@ -1537,7 +1706,7 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
         stats["looked"] += 1
         good, score = taste.look(data, url)
         if not good:
-            refused.add(url, score)
+            remember(url, "taste", score)
             stats["refused"] += 1
             return None
     name = f"{domain}_{manifest.count + 1:05d}_{digest[:8]}{ext}"
@@ -1552,6 +1721,9 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
                   **({"score": round(score, 1)} if score is not None else {}),
                   **({"tags": list(tags)} if tags else {}),
                   **({"source_tags": list(source_tags)} if source_tags else {})})
+    if shared is not None and value is not None:
+        with shared.lock:
+            shared.known.add(mark)                 # второй раз это фото узнаем уже по превью
     if score is not None:
         taste.saved()
     stats["saved"] += 1
@@ -1856,11 +2028,11 @@ def main(argv=None) -> int:
             def on_progress(stats, key=key, base_saved=base_saved, url=url):
                 with lock:
                     row = live["sites"].setdefault(key, {"saved": 0, "pages": 0, "errors": 0,
-                                                         "duplicates": 0, "small": 0, "looked": 0, "refused": 0})
+                                                         "duplicates": 0, "small": 0, "looked": 0, "refused": 0, "skipped": 0})
                     prev = base_saved.get(url, {})
-                    for name in ("saved", "pages", "errors", "duplicates", "small", "looked", "refused"):
+                    for name in ("saved", "pages", "errors", "duplicates", "small", "looked", "refused", "skipped"):
                         row[name] += stats.get(name, 0) - prev.get(name, 0)
-                    base_saved[url] = {n: stats.get(n, 0) for n in ("saved", "pages", "errors", "duplicates", "small", "looked", "refused")}
+                    base_saved[url] = {n: stats.get(n, 0) for n in ("saved", "pages", "errors", "duplicates", "small", "looked", "refused", "skipped")}
             stats = run_one(url, site_folder, shares.get(url, args.max), depth, max(pages, 2000) if tags else pages,
                             side, args.delay, True if tags else not whole, args.allow_local,
                             smart=not args.no_filter, deep=args.deep and not tags, best=args.best,

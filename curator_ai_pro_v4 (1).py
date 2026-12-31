@@ -7418,6 +7418,9 @@ class Panel:
             minutes = (target - saved) / rate
             text += f" · до цели ≈{minutes:.0f} мин" if minutes < 120 else f" · до цели ≈{minutes / 60:.1f} ч"
         text += f" · дублей {dups} · ошибок {errors}"
+        skipped = sum(v.get("skipped", 0) for v in sites.values())
+        if skipped:
+            text += f" · знакомых пропущено сразу {skipped}"
         if live.get("taste"):
             looked, refused = (sum(v.get(k, 0) for v in sites.values()) for k in ("looked", "refused"))
             text += f" · модель посмотрела {looked}, не понравилось и не скачано {refused}"

@@ -936,6 +936,174 @@ class TasteGateTests(unittest.TestCase):
             self.assertEqual(len(list((Path(tmp) / "Harvest").rglob("*.jpg"))), 3)
 
 
+class InstantDuplicateTests(unittest.TestCase):
+    """Дубли пропускаются сразу: по памяти адресов и по превью, без полного скачивания."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.hits, cls.connections, cls.cut, cls.drop = [], [0], set(), [False]
+        hits, connections, cut, drop = cls.hits, cls.connections, cls.cut, cls.drop
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self):
+                super().setup()
+                connections[0] += 1
+
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                path, kind, body = self.path.split("?")[0], "text/html", b""
+                name = re.match(r"/(f|s)/(\d+)_(\d+)\.jpg$", path)
+                if name:
+                    kind, body = "image/jpeg", cls.photo(int(name[2]), int(name[3]), name[1] == "s")
+                elif path == "/tag/x/":
+                    body = "".join(f'<a href="/gallery/{i}/"><img src="/s/{i}_0.jpg"></a>' for i in range(8)).encode()
+                elif path.startswith("/gallery/"):
+                    g = path.split("/")[2]                       # адреса с подписью: при каждом заходе новые
+                    body = "".join(f'<a href="/f/{g}_{i}.jpg?sig={len(hits)}"><img src="/s/{g}_{i}.jpg"></a>'
+                                   for i in range(1, 7)).encode()
+                elif path == "/moved":
+                    self.send_response(302)
+                    self.send_header("Location", "/tag/x/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body[:100] if path in cut else body)
+                self.close_connection = path in cut or drop[0]
+
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.server.daemon_threads = True
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.addCleanup(H.load_known, None)
+        self.addCleanup(self.drop.__setitem__, 0, False)
+        self.addCleanup(self.cut.clear)
+        self.hits.clear()
+
+    @staticmethod
+    def photo(gallery, frame, small=False):
+        rnd = random.Random(gallery * 100 + frame)
+        img = Image.new("RGB", (7, 7))
+        img.putdata([tuple(rnd.randrange(256) for _ in range(3)) for _ in range(49)])
+        img = img.resize((640, 700), Image.Resampling.BICUBIC)
+        if small:
+            img.thumbnail((200, 220))
+        out = io.BytesIO()
+        img.save(out, "JPEG", quality=85)
+        return out.getvalue()
+
+    def collect(self, out, taste=True, **kw):
+        self.hits.clear()
+        judge = RedJudge()
+        judge.score = lambda data, keep=True: 9.0
+        options = {"max_photos": 100, "delay": 0, "min_side": 300, "min_bytes": 1000, "allow_local": True, "tags": True,
+                   "log": lambda *_: None, "exact_tag": True, "per_tag": 0, "max_tags": 0, "shared": H.RunShared(),
+                   "taste": H.Taste(judge, 6, 4) if taste else None, **kw}
+        return H.harvest(self.base + "/tag/x/", out, **options)
+
+    def know(self, tmp, photos):
+        marks = [f"{H.gallery_hash(Image.open(io.BytesIO(self.photo(*p)))):016x}" for p in photos]
+        path = Path(tmp) / "known.txt"
+        path.write_text("\n".join(marks), encoding="utf-8")
+        self.assertEqual(H.load_known(str(path)), len(marks))
+
+    def test_fast_lookup_gives_the_same_answers_as_comparing_with_everything(self):
+        rnd = random.Random(1)
+        values = [rnd.getrandbits(64) for _ in range(500)]
+        for limit in (4, 6):
+            near = H.Near(limit, values)
+            for _ in range(600):
+                value = rnd.choice(values)
+                for bit in rnd.sample(range(64), rnd.randint(0, 9)):
+                    value ^= 1 << bit
+                self.assertEqual(near.has(value), any(bin(value ^ v).count("1") <= limit for v in values))
+
+    def test_photos_you_have_are_recognised_by_preview(self):
+        for workers in (1, 4):
+            with self.subTest(workers=workers), tempfile.TemporaryDirectory() as tmp:
+                # галерея 0 известна по обложке, из галереи 1 у вас три первых кадра, из галереи 2 один
+                self.know(tmp, [(0, 0), (1, 1), (1, 2), (1, 3), (2, 2)])
+                stats = self.collect(Path(tmp) / "site", workers=workers)
+                self.assertNotIn("/gallery/0/", self.hits)
+                full = {h.split("?")[0] for h in self.hits if h.startswith("/f/")}
+                self.assertFalse([h for h in full if h.startswith("/f/1_")])         # три дубля подряд: галерея ваша
+                self.assertNotIn("/f/2_2.jpg", full)
+                self.assertIn("/f/2_3.jpg", full)
+                self.assertEqual(stats["saved"], 5 + 5 * 6)
+
+    def test_duplicates_are_not_downloaded_again_by_the_next_harvest(self):
+        for taste in (True, False):
+            with self.subTest(taste=taste), tempfile.TemporaryDirectory() as tmp:
+                self.know(tmp, [(2, 2), (3, 4)])
+                out = Path(tmp) / "site"
+                self.assertEqual(self.collect(out, taste, max_photos=20)["saved"], 20)
+                self.collect(out, taste)
+                third = self.collect(out, taste)
+                self.assertEqual(third["saved"], 0)
+                self.assertFalse([h for h in self.hits if h.startswith("/f/")])      # ни одного полного фото повторно
+                self.assertGreater(third["skipped"], 0)
+
+    def test_connection_is_reused_and_survives_the_site_closing_it(self):
+        fetcher = H.Fetcher(0, True)
+        fetcher.retry_scale = 0
+        self.connections[0] = 0
+        for i in range(1, 5):
+            self.assertTrue(fetcher.image(f"{self.base}/f/1_{i}.jpg", None)[0].startswith(b"\xff\xd8"))
+        self.assertEqual(self.connections[0], 1)
+        self.drop[0] = True                              # сайт молча закрывает соединение после ответа
+        for i in range(1, 5):
+            self.assertTrue(fetcher.image(f"{self.base}/f/2_{i}.jpg", None)[0].startswith(b"\xff\xd8"))
+        self.drop[0] = False
+        self.assertIn("/gallery/0/", fetcher.page(self.base + "/moved"))
+        with self.assertRaises(H.urllib.error.HTTPError) as caught:
+            fetcher.page(self.base + "/none")
+        self.assertEqual(caught.exception.code, 404)
+        self.cut.add("/f/3_1.jpg")
+        with self.assertRaises(OSError):                 # половина фото фотографией не считается
+            fetcher.image(self.base + "/f/3_1.jpg", None)
+        fetcher.close()
+
+    def test_every_site_has_its_own_pause_and_previews_wait_less(self):
+        fetcher = H.Fetcher(0.4, True)
+        other = self.base.replace("127.0.0.1", "localhost")
+
+        def spent(calls):
+            started = time.monotonic()
+            for url, light in calls:
+                fetcher.image(url, None, light=light)
+            return time.monotonic() - started
+        small, big = self.base + "/s/1_1.jpg", self.base + "/f/1_1.jpg"
+        self.assertLess(spent([(big, False), (other + "/f/1_1.jpg", False)]), 0.35)
+        time.sleep(0.4)
+        self.assertGreaterEqual(spent([(big, False), (big, False)]), 0.4)
+        time.sleep(0.4)
+        self.assertLess(spent([(small, True)] * 3), 0.38)
+        fetcher._crawl_delay = True                      # сайт сам назвал паузу: соблюдаем полностью
+        time.sleep(0.4)
+        self.assertGreaterEqual(spent([(small, True)] * 2), 0.4)
+        fetcher.close()
+
+
 class SharedRunTests(unittest.TestCase):
     """Один запуск — одна память на все потоки; второй сбор рядом не запускается."""
 
