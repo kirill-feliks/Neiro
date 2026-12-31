@@ -119,6 +119,7 @@ FLOOR_PAIRS = 0.7              # модель угадывает хуже: сл�
 AUTO_DIR = "Авто"              # одна папка автопилота в NEIRO_Best; раньше была своя на каждый день
 AUTO_NAME = re.compile(r"(?:^|_)\d\d_([0-9a-f]{16}|[0-9a-f]{6})_")     # отпечаток фото в имени копии
 PLACES_MORE, PLACES_DRY = 3, 10   # сколько своих мест автопилот добавляет к вашим ссылкам: всегда и когда новое кончается
+VEC_JOBS = ("phone-vec", "big-vec")      # просмотр фото порциями: уступает обучению на ваших оценках
 JUDGE_FIRST = 3600             # пока сборщик отбирает фото нейросетью, вторая очередь фото ждёт, но не дольше
 TOP_SHOW = 48                  # сколько фото в разделе «Топ»
 JUDGED_FILE = "harvest_vectors.jsonl"
@@ -1403,6 +1404,11 @@ def phone_vector_targets(store):
     return rated, rest
 
 
+def portion(store, until):
+    """Смотреть ли дальше: время порции не вышло и никто не ждёт очереди."""
+    return lambda: time.time() <= until and not store.get("hurry")
+
+
 def phone_vector_index(app, seconds=PHONE_VEC_SECONDS):
     """Одна порция векторов на самом телефоне. Возвращает (посчитано, осталось оценённых, осталось остальных)."""
     import numpy as np
@@ -1431,7 +1437,7 @@ def phone_vector_index(app, seconds=PHONE_VEC_SECONDS):
             work.append((hsh, path, is_rated))
     flush()
     seen = 0
-    for i, raw in _big_module().encode_ahead(engine, [w[1] for w in work], lambda: time.time() - started <= seconds):
+    for i, raw in _big_module().encode_ahead(engine, [w[1] for w in work], portion(store, started + seconds)):
         seen = i + 1
         if isinstance(raw, Exception):
             print(yellow(f"Вектор пропущен, {Path(work[i][1]).name}: {str(raw)[:100]}"))
@@ -1497,7 +1503,7 @@ def big_vector_index(app, engine=None, seconds=PHONE_VEC_SECONDS):
             if path is not None:
                 work.append((hsh, path, kind))
     seen = 0
-    for i, vec in module.encode_ahead(engine, [w[1] for w in work], lambda: time.time() - started <= seconds):
+    for i, vec in module.encode_ahead(engine, [w[1] for w in work], portion(store, started + seconds)):
         seen = i + 1
         if isinstance(vec, Exception):
             print(yellow(f"Вектор пропущен, {Path(work[i][1]).name}: {str(vec)[:100]}"))
@@ -2404,7 +2410,7 @@ class VisionEngine:
         if not providers:
             providers = ["CPUExecutionProvider"]
         # Потоки и ускоритель подбираются измерением на этом телефоне; NEIRO_VISION_THREADS=2 — щадящий режим.
-        self.session = _big_module().fastest_session(model_path, (1, 3, 256, 256), providers)
+        self.session, self.crowd = _big_module().crowd_session(model_path, (1, 3, 256, 256), providers)
         inputs, outputs = self.session.get_inputs(), self.session.get_outputs()
         if not inputs or not outputs:
             raise RuntimeError("В ONNX-модели отсутствуют входы или выходы.")
@@ -2978,29 +2984,37 @@ class Judge:
         self.engine = (VisionEngine(Path(conf["vision"])) if self.net == "emb2" else
                        _big_module().BigVision() if self.net == "emb" else None)
         self.vectors, self.last = Path(conf["vectors"]), None
+        self.crowd = getattr(self.engine, "crowd", 1) if self.engine else 1   # сколько фото смотреть одновременно
+        self.guard = threading.Lock()
 
     def score(self, data, keep=True):
+        score, found = self.measure(data)
+        if keep and found:
+            self.last = found
+        return score
+
+    def measure(self, data):
+        """(балл, вектор для панели). Можно звать из нескольких потоков сразу."""
         feats, code, _w, _h = extract(io.BytesIO(data))
         dhash = int(code, 16)
         if self.engine is None:
-            return self.model.predict(feats, dhash)[0]
+            return self.model.predict(feats, dhash)[0], None
         import numpy as np
         known = PHONE_VECS if self.net == "emb2" else EMB_VECS
         raw = self.engine.encode(io.BytesIO(data))
         vec = np.frombuffer(raw, dtype=np.float32 if self.net == "emb2" else np.float16).astype(np.float16)
-        before = known.get(dhash)
-        known[dhash] = vec
-        try:
-            score = self.model.predict(feats, dhash)[0]
-        finally:
-            if before is None:
-                del known[dhash]
-            else:
-                known[dhash] = before
-        if keep:
-            self.last = {"h": code, "net": self.net, "model": self.engine.MODEL_ID,
-                         "v": base64.b64encode(vec.tobytes()).decode()}
-        return score
+        with self.guard:                          # вектор подставляем в общую таблицу: по очереди
+            before = known.get(dhash)
+            known[dhash] = vec
+            try:
+                score = self.model.predict(feats, dhash)[0]
+            finally:
+                if before is None:
+                    del known[dhash]
+                else:
+                    known[dhash] = before
+        return score, {"h": code, "net": self.net, "model": self.engine.MODEL_ID,
+                       "v": base64.b64encode(vec.tobytes()).decode()}
 
     def keep(self):
         if self.last:
@@ -5749,6 +5763,8 @@ class Panel:
         if self.busy() or self.pending:
             if (act, extra) not in self.waiting:
                 self.waiting.append((act, extra))
+                if self.job_act in VEC_JOBS:
+                    self.app.store.put("hurry", True)     # порция закончится на ближайшем фото, а не через 10 минут
             return "Добавил в очередь, запущу после текущей задачи."
         a = self.args
         command = [sys.executable, str(Path(__file__).resolve()), "job",
@@ -5762,6 +5778,7 @@ class Panel:
         command += list(extra)
         self.app.status_file.write_text("Начинаю", encoding="utf-8")
         self.app.store.put("job_done", "Задача прервана, нажмите ещё раз.")
+        self.app.store.put("hurry", None)
         self.worker = subprocess.Popen(command, stdin=subprocess.DEVNULL)
         if act in ("train", "train-quick", "self"):
             self.app.store.put("autotrain_n", self.app.store.db.execute(
@@ -5819,7 +5836,8 @@ class Panel:
         задания проверяем накопленное. Задания идут строго по одному."""
         if not self.autotrain_on:
             return False                      # выключено кнопкой «Автообучение»
-        if self.busy() or self.pending or self.waiting or not self.model:
+        busy = self.busy() or self.pending
+        if self.waiting or not self.model or busy and self.job_act not in VEC_JOBS:
             return False                      # первую модель создаёт auto_stage/«Обучить»
         if self.mode in ("best", "fix"):
             return False                      # в «Лучших» обучение стоит; продолжится в режиме «Оценивать»
@@ -6481,7 +6499,7 @@ class Panel:
                                              vectors.get("rated", 1) + vectors.get("rest", 1) == 0):
                 self.start("scores")
                 return
-        if self.harvest_running() and now < (self.harvest or {}).get("judge_until", 0):
+        if self.judge_busy(now):
             return                                # две нейросети сразу мешают друг другу: сначала отбор при скачивании
         left = vectors.get("rated", 1) + vectors.get("rest", 1)
         if self.night().get("stage") and self.job_act == "phone-vec" and self.big_wanted(state, now):
@@ -6498,6 +6516,9 @@ class Panel:
     # ── «Ночная учёба»: обе нейросети смотрят всё, что успеют, под утро полное обучение и отчёт ──
     def night(self):
         return self.app.store.get("night") or {}
+
+    def ratings_count(self):
+        return self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
 
     def night_counts(self):
         one = lambda sql: self.app.store.db.execute(sql).fetchone()[0]
@@ -6533,7 +6554,7 @@ class Panel:
             until = now + 1200
         store.put("night", {"stage": "look", "until": until, "finish": 600 if trial else NIGHT_FINISH,
                             "smart": self.smart_on, "auto": self.autotrain_on,
-                            "quality": self.night_quality(), **self.night_counts()})
+                            "quality": self.night_quality(), "ratings": self.ratings_count(), **self.night_counts()})
         store.put("night_model", store.get("model"))    # сравнивать будем с тем, что было вечером
         store.put("phone_vec", None)              # пересчитать, сколько осталось, уже по ночным правилам
         store.put("big_vec", None)
@@ -6576,7 +6597,12 @@ class Panel:
                 self.harvest_stop()               # скачанное сохраняется; новые фото подхватит сканирование
             if not idle:
                 return True                       # порция закончится, и начнём обучение
-            store.put("night", {**night, "stage": "train"})
+            base = {}
+            if self.ratings_count() - night.get("ratings", 0) >= 10 and "ratings" in night:
+                # вы оценивали во время ночи: вечерняя модель этих оценок не знает, сравниваем с последней
+                store.put("night_model", store.get("model"))
+                base = {"base": self.night_quality()}
+            store.put("night", {**night, "stage": "train", **base})
             self.start_full()
             return True
         if not idle:
@@ -6584,9 +6610,10 @@ class Panel:
         old, new = night.get("quality") or [None, None], self.night_quality()
         kind = 0 if old[0] is not None and new[0] is not None else 1
         old, new = old[kind], new[kind]
+        line = night["base"][kind] if night.get("base") else old
         failed = self.done.startswith(("Ошибка", "Задача прервана"))
         if stage == "train" and store.get("night_model") and (
-                failed or old is not None and new is not None and new < old - 0.01):
+                failed or line is not None and new is not None and new < line - 0.01):
             store.put("model", store.get("night_model"))      # утром модель не должна быть хуже, чем вечером
             self.model = load_model(store)
             store.put("night", {**night, "stage": "back", "why": self.done[:150] if failed else ""})
@@ -6598,7 +6625,8 @@ class Panel:
         if now_counts["photos"] <= night["photos"]:
             lines.append("Почему нет новых: " + (self.harvest_last or self.smart_note or "сбор не запускался."))
         if stage == "back":
-            lines.append("Новое обучение не получилось лучше, оставил вечернюю модель. " + night.get("why", ""))
+            lines.append("Новое обучение не получилось лучше, оставил " + (
+                "модель, которая уже знает ваши последние оценки. " if night.get("base") else "вечернюю модель. ") + night.get("why", ""))
         elif old is not None and new is not None:
             lines.append(f"Угадывает ваш вкус вслепую: {old:.1%} → {new:.1%}.")
         lines.append("Теперь нажмите «⬇ Лучшие фото: нажал и скачал», а потом пройдите «🎓 Урок».")
@@ -7681,6 +7709,22 @@ class Panel:
                     ". Загрузите его в Google Диск (с заменой) и запустите блокнот NEIRO_vectors.")
         return "⚠ Архив для Colab не собран: " + last
 
+    def judge_load(self, live=None):
+        """Нейросеть сборщика: (секунд на фото, доля времени в работе, фото сразу) или None, если данных мало."""
+        try:
+            live = live or json.loads(Path(self.harvest["live"]).read_text(encoding="utf-8"))
+            spent, count, wall, crowd = (list(live.get("judge") or (0, 0, 0)) + [1])[:4]
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return None
+        return (spent / count / crowd, min(1.0, spent / wall / crowd), crowd) if count >= 10 and wall > 0 else None
+
+    def judge_busy(self, now):
+        """Сборщик загрузил нейросеть отбором: остальной просмотр ждёт. Если он сам ждёт сайт, телефон не простаивает."""
+        if not self.harvest_running() or now >= (self.harvest or {}).get("judge_until", 0):
+            return False
+        load = self.judge_load()
+        return load is None or load[1] >= 0.5
+
     def harvest_live(self):
         """Живая статистика сбора: всего, скорость, сколько осталось, по сайтам."""
         try:
@@ -7722,9 +7766,12 @@ class Panel:
         if live.get("taste"):
             looked, refused = (sum(v.get(k, 0) for v in sites.values()) for k in ("looked", "refused"))
             text += f" · модель посмотрела {looked}, не понравилось и не скачано {refused}"
-            spent, count, wall = live.get("judge") or (0, 0, 0)
-            if count >= 10 and wall > 0:
-                text += f" · {spent / count:.1f} с на фото, нейросеть занята {min(1.0, spent / wall):.0%} времени"
+            load = self.judge_load(live)
+            if load:
+                each, busy, crowd = load
+                text += (f" · {each:.1f} с на фото" + (f" (сразу по {crowd})" if crowd > 1 else "")
+                         + f", нейросеть занята {busy:.0%} времени: " + (
+                             "предел в телефоне" if busy > 0.8 else "предел в сайте" if busy < 0.5 else "всё загружено ровно"))
         if len(sites) > 1:
             top = sorted(sites.items(), key=lambda kv: -kv[1].get("saved", 0))[:6]
             text += " | " + ", ".join(f"{name.split(':')[0]}: {v.get('saved', 0)}" for name, v in top)

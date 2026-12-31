@@ -1066,12 +1066,43 @@ class SmartCrawlTests(unittest.TestCase):
             for i in range(11):
                 self.photo(g, i, True), self.photo(g, i, False)      # чтобы мерить сборщик, а не рисование
         spent = []
-        for early in (0, H.Taste.EARLY):
+        for early in (-1, H.Taste.EARLY):           # -1: наперёд ничего не смотрит
             with tempfile.TemporaryDirectory() as tmp, mock.patch.object(H.Taste, "EARLY", early):
                 started = time.monotonic()
                 self.assertEqual(self.collect(tmp, self.taste(tmp, 0.1), max_photos=15, workers=4)["saved"], 15)
                 spent.append(time.monotonic() - started)
         self.assertLess(spent[1], spent[0] * 0.9, spent)
+
+    def test_judge_looks_at_several_photos_at_once(self):
+        now, most, lock = [], [], threading.Lock()
+
+        class Crowd:
+            crowd, last = 3, None
+
+            def measure(self, data):
+                with lock:
+                    now.append(data)
+                    most.append(len(now))
+                time.sleep(0.05)
+                with lock:
+                    now.remove(data)
+                return 9.0, data
+
+            def keep(self):
+                kept.append(self.last)
+        kept, taste = [], H.Taste(Crowd(), 6, 4)
+        photos = [bytes([n]) for n in range(8)]
+        for data in photos[:4]:
+            taste.warm(data)
+        threads = [threading.Thread(target=lambda d=d: (taste.look(d), taste.saved())) for d in photos]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        taste.close()
+        self.assertEqual(max(most), 3)                       # не больше, чем выбрано на этом телефоне
+        self.assertEqual(sorted(kept), photos)               # и векторы не перепутаны
+        self.assertEqual(taste.count, 8)
 
     def test_each_thread_keeps_the_vector_of_its_own_photo(self):
         kept = []

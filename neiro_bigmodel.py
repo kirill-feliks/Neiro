@@ -216,6 +216,72 @@ def fastest_session(path, shape, providers=("CPUExecutionProvider",), say=print)
     return session
 
 
+def crowd_session(path, shape, providers=("CPUExecutionProvider",), say=print):
+    """(нейросеть, сколько фото смотреть одновременно).
+
+    Одно фото на всех ядрах ждёт самое медленное ядро, поэтому несколько фото сразу часто идут быстрее.
+    Телефоны разные: один раз измеряем и берём это, только если выигрыш заметный. В памяти всегда одна
+    копия нейросети: сильная занимает 300 МБ, и с двумя Android может закрыть Termux."""
+    import numpy as np
+    import onnxruntime as ort
+    from concurrent.futures import ThreadPoolExecutor
+    path, cores = Path(path), os.cpu_count() or 2
+
+    def build(threads):
+        options = ort.SessionOptions()
+        options.intra_op_num_threads, options.inter_op_num_threads = threads, 1
+        options.enable_mem_pattern = False
+        return ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+
+    def read(suffix):
+        try:
+            return json.loads(path.with_suffix(suffix).read_text())
+        except (OSError, ValueError):
+            return {}
+    gentle = os.environ.get("NEIRO_VISION_THREADS") or cores < 4
+    now, saved = [ort.__version__, cores, path.stat().st_size, list(providers)], read(".crowd.json")
+    if not gentle and saved.get("crowd", 1) > 1 and saved.get("key", [None])[0] == now:
+        return build(saved["threads"]), saved["crowd"]
+    session = fastest_session(path, shape, providers, say)
+    plan = read(".speed.json")
+    # ускоритель один на всех, а щадящий режим просили сами
+    if gentle or plan.get("key") != now or plan.get("providers") != ["CPUExecutionProvider"]:
+        return session, 1
+    key = [now, plan["threads"]]
+    if saved.get("key") == key:
+        return session, 1
+    say("Проверяю, быстрее ли смотреть несколько фото сразу (один раз, до трёх минут)…")
+    x, name = np.random.default_rng(0).random(shape, dtype=np.float32), session.get_inputs()[0].name
+
+    def rate(net, crowd):
+        count = crowd * 2 if crowd > 1 else 3
+        net.run(None, {name: x})
+        with ThreadPoolExecutor(crowd) as pool:
+            began = time.perf_counter()
+            list(pool.map(lambda _: net.run(None, {name: x}), range(count)))
+            return count / (time.perf_counter() - began)
+    alone = best = rate(session, 1)
+    session, threads, crowd = None, plan["threads"], 1
+    room = max(4, cores - 2)                           # пару ядер оставляем панели и самому телефону
+    for step in range(3):
+        one, many = [(2, 2), (1, 4), (1, 6) if crowd == 4 else (2, 3)][step]     # третий: то, что уже помогло, но больше
+        if one * many > room or step == 2 and crowd == 1:
+            continue
+        try:
+            speed = rate(build(one), many)
+        except Exception:                              # не хватило памяти: останется прежняя настройка
+            continue
+        if speed > max(best * 1.05, alone * 1.1):
+            best, threads, crowd = speed, one, many
+    say(f"Выбрано: фото одновременно {crowd}, {best:.2f} фото в секунду (по одному было {alone:.2f}).")
+    try:
+        path.with_suffix(".crowd.json").write_text(json.dumps(
+            {"key": key, "threads": threads, "crowd": crowd, "rate": round(best, 3), "alone": round(alone, 3)}))
+    except OSError:
+        pass                                           # в следующий раз измерим снова
+    return build(threads), crowd
+
+
 def encode_ahead(engine, paths, more=lambda: True, ahead=3):
     """Пары (номер, вектор или ошибка). Пока нейросеть занята одним фото, следующие уже читаются с диска."""
     from concurrent.futures import ThreadPoolExecutor
@@ -228,12 +294,15 @@ def encode_ahead(engine, paths, more=lambda: True, ahead=3):
             except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
                 yield i, exc
         return
-    with ThreadPoolExecutor(2) as pool:
-        waiting, at = [], 0
+    crowd = max(1, getattr(engine, "crowd", 1))
+    many = crowd > 1                              # несколько сразу: читает и смотрит один и тот же поток
+    work = (lambda path: engine.infer(engine.load(path))) if many else engine.load
+    with ThreadPoolExecutor(crowd if many else 2) as pool:
+        waiting, at, ahead = [], 0, crowd + 1 if many else ahead
         try:
             while more():
                 while at < len(paths) and len(waiting) < ahead:
-                    waiting.append((at, pool.submit(engine.load, paths[at])))
+                    waiting.append((at, pool.submit(work, paths[at])))
                     at += 1
                 if not waiting:
                     return
@@ -243,7 +312,7 @@ def encode_ahead(engine, paths, more=lambda: True, ahead=3):
                 except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
                     yield i, exc
                     continue
-                yield i, engine.infer(x)
+                yield i, x if many else engine.infer(x)
         finally:
             for _i, job in waiting:
                 job.cancel()
@@ -259,7 +328,7 @@ class BigVision:
         if not path.is_file():
             raise RuntimeError("Сильная нейросеть не установлена.")
         self.np = np
-        self.session = fastest_session(path, (1, 3, SIDE, SIDE))
+        self.session, self.crowd = crowd_session(path, (1, 3, SIDE, SIDE))
         self.name = self.session.get_inputs()[0].name
 
     def encode(self, path) -> bytes:

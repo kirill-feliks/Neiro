@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import threading
 import concurrent.futures
+import contextlib
 import hashlib
 import math
 import shutil
@@ -801,17 +802,19 @@ class Manifest:
 class Taste:
     """Ваша обученная модель прямо в сборщике: смотрит превью и фото и решает, стоит ли их скачивать.
 
-    Модель и нейросеть берутся из панели (файл настроек от неё). Одна на все потоки, смотрит по одному фото."""
+    Модель и нейросеть берутся из панели (файл настроек от неё). Одна на все потоки, смотрит crowd фото сразу."""
     THUMB_SLACK, COVER_SLACK = 1.0, 1.5  # превью мелкое, а обложка говорит о галерее лишь примерно: к ним мягче
     # Доля скачанного, которую берём на пробу чуть ниже порога (до 1 балла). Без проб модель видит только то, в чём и так
     # уверена, и за неделю глупеет: проверено на 32 вкусах, 🔥 в топе 35% без проб и 42% с ними за те же 6 дней.
     TRY, TRY_BAND, TRY_START = 0.3, 1.0, 5
-    EARLY = 2                            # сколько картинок может ждать просмотра наперёд: больше незачем, модель одна
+    EARLY = 1                            # сколько картинок ждёт просмотра наперёд сверх тех, что модель уже смотрит
 
     def __init__(self, judge, gate: float, floor: float, rejected=None):
         self.judge, self.gate, self.floor, self.rejected = judge, gate, floor, rejected
         self.lock, self.guard, self.mine = threading.Lock(), threading.Lock(), threading.local()
         self.good = self.tries = 0
+        self.crowd = max(1, getattr(judge, "crowd", 1))      # сколько фото нейросеть смотрит одновременно
+        self.turn, self.free, self.urgent = threading.Condition(), self.crowd, 0
         self.pool, self.early = None, {}
         self.spent, self.count = 0.0, 0      # сколько секунд смотрела модель и сколько картинок
 
@@ -826,27 +829,48 @@ class Taste:
         return cls(module.Judge(conf), float(conf["gate"]), float(conf.get("floor") or 0),
                    Rejected(Path(conf["vectors"]).parent / "refused"))
 
-    def _score(self, data):
-        with self.lock:
+    @contextlib.contextmanager
+    def _slot(self, urgent):
+        """Место у нейросети. urgent: этого фото уже ждут, оно идёт раньше просмотра наперёд."""
+        with self.turn:
+            self.urgent += urgent
+            self.turn.wait_for(lambda: self.free and (urgent or not self.urgent))
+            self.urgent -= urgent
+            self.free -= 1
+        try:
+            yield
+        finally:
+            with self.turn:
+                self.free += 1
+                self.turn.notify_all()
+
+    def _score(self, data, urgent=False):
+        with self._slot(urgent):
             began = time.monotonic()
             try:
+                if hasattr(self.judge, "measure"):
+                    return self.judge.measure(data)
                 return self.judge.score(data, keep=True), getattr(self.judge, "last", None)
             finally:
-                self.spent += time.monotonic() - began
-                self.count += 1
+                with self.lock:
+                    self.spent += time.monotonic() - began
+                    self.count += 1
 
-    def warm(self, data, slack=0.0, good=None):
+    def warm(self, data, slack=0.0, good=None, alive=None):
         """Посмотреть заранее, пока основной поток занят сетью. good() — картинка подходит: можно качать дальше."""
         with self.guard:
             key = hashlib.sha1(data).digest()
-            if key in self.early or sum(not f.done() for f in self.early.values()) >= self.EARLY:
+            room = self.crowd * 3 if self.crowd > 1 else 1 + self.EARLY       # смотрит несколько: запас больше
+            if key in self.early or sum(not f.done() for f in self.early.values()) >= room:
                 return
             while len(self.early) >= 32:
-                self.early.pop(next(iter(self.early)))
+                self.early.pop(next(iter(self.early))).cancel()
             if self.pool is None:
-                self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.crowd)
 
             def job():
+                if alive is not None and not alive():
+                    return None                # эту галерею уже бросили: время нейросети не тратим
                 found = self._score(data)
                 if good is not None and found[0] >= self.gate - slack:
                     good()                     # до ответа: иначе основной поток начнёт качать то же самое сам
@@ -865,7 +889,9 @@ class Taste:
         with self.guard:
             ready = self.early.pop(hashlib.sha1(data).digest(), None)
         try:
-            score, self.mine.last = ready.result() if ready is not None else self._score(data)
+            # запас большой, а эта картинка ещё не начата: смотрим сами, не дожидаясь остальных
+            found = ready.result() if ready is not None and not (self.crowd > 1 and ready.cancel()) else None
+            score, self.mine.last = found or self._score(data, urgent=True)
         except Exception:
             return True, None
         if slack:                              # превью: решает полное фото, здесь отсекаем только явно слабое
@@ -1366,7 +1392,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             if known_photo(data):
                 suspect.add(root)
             else:
-                taste.warm(data, slack, None if only_look else good)
+                taste.warm(data, slack, None if only_look else good, lambda: root not in dry_galleries)
         return then
 
     def glance_full(data):
@@ -2234,7 +2260,7 @@ def main(argv=None) -> int:
             return
         with lock:
             if taste:                              # что тормозит: нейросеть или сайт
-                live["judge"] = [round(taste.spent, 1), taste.count, round(time.time() - live["started"], 1)]
+                live["judge"] = [round(taste.spent, 1), taste.count, round(time.time() - live["started"], 1), taste.crowd]
             data = json.dumps(live, ensure_ascii=False)
         try:
             tmp = Path(args.stats).with_suffix(".tmp")

@@ -3101,6 +3101,39 @@ class SmartModeTests(unittest.TestCase):
         self.assertEqual((store.get("model")["stamp"], kept["stamp"]), (evening["stamp"],) * 2)
         self.assertIn("оставил вечернюю", self.panel.night_info()["text"])
 
+    def test_night_compares_with_the_model_that_knows_your_night_ratings(self):
+        store, panel = self.app.store, self.panel
+        with mock.patch.object(panel, "night_quality", side_effect=[(None, 0.9), (None, 0.8), (None, 0.81), (None, 0.81)]):
+            panel.night_toggle({"hour": 7})
+            learned = {**store.get("model"), "stamp": time.time() + 1}       # днём бы это сделало дообучение после урока
+            store.put("model", learned)
+            store.put("night", {**store.get("night"), "ratings": panel.ratings_count() - 40,
+                                "until": time.time() + 60, "finish": 3600})
+            self.spin(1)
+            self.assertEqual(store.get("night_model")["stamp"], learned["stamp"])
+            self.spin(2)
+        text = panel.night_info()["text"]
+        self.assertIn("90.0% → 81.0%", text)                 # честно: новые оценки труднее
+        self.assertNotIn("не получилось лучше", text)         # но модель, которая их знает, осталась
+
+    def test_looking_at_photos_gives_way_to_training_on_your_ratings(self):
+        store, panel = self.app.store, self.panel
+        panel.job_act, panel.model = "phone-vec", APP.load_model(store)
+        store.put("hurry", None)
+        go_on = APP.portion(store, time.time() + 600)
+        self.assertTrue(go_on())
+        with mock.patch.object(panel, "busy", return_value=True), mock.patch.object(APP, "retrain_gap", return_value=0):
+            store.put("autotrain_n", 0)
+            panel.start = lambda act, extra=(): APP.Panel.start(panel, act, extra)     # настоящая очередь
+            self.assertTrue(panel.autotrain())
+            self.assertEqual(panel.waiting, [("train-quick", ())])
+            self.assertFalse(go_on())                          # порция закончится сейчас, а не через 10 минут
+            self.assertFalse(panel.autotrain())                # второй раз в очередь не встаёт
+            panel.waiting.clear()
+            panel.job_act = "train"
+            self.assertFalse(panel.autotrain())
+        self.assertFalse(APP.portion(store, time.time() - 1)())
+
     def test_day_does_not_look_again_at_photos_colab_has_seen(self):
         store = self.app.store
         targets = lambda: APP.phone_vector_targets(store)[1]
@@ -3333,9 +3366,13 @@ class SmartModeTests(unittest.TestCase):
         panel.smart_on = True
         panel.model.d["rev"] = APP.MODEL_REV
         panel.smart_set(full_ts=time.time(), scores_ts=time.time(), harvest_next=time.time() + 999, need_scores=False)
-        for until, ran in ((time.time() + 60, []), (0, ["phone-vec"])):
+        live = Path(self.app.db_path).parent / "live.json"
+        for until, busy, ran in ((time.time() + 60, 90, []), (0, 90, ["phone-vec"]), (time.time() + 60, 20, ["phone-vec"])):
+            live.write_text(json.dumps({"judge": [busy * 2, 50, 100, 2]}), encoding="utf-8")     # занята busy% времени
             with mock.patch.object(panel, "harvest_running", return_value=True):
-                panel.harvest = {"judge_until": until}
+                panel.harvest = {"judge_until": until, "live": str(live)}
+                self.app.store.put("phone_vec", None)
+                panel.smart_set(sighted=True, sighted_big=True, need_scores=False)
                 self.ran.clear()
                 panel.smart_tick()
                 self.assertEqual(self.ran, ran)
@@ -3840,6 +3877,58 @@ class BigModelTests(unittest.TestCase):
             self.assertEqual(pick(), 6)
             built.clear()
             self.assertEqual((pick(), len(built)), (6, 1))        # второй раз не измеряет
+
+    def test_several_photos_at_once_only_when_it_is_faster(self):
+        import numpy as np
+        for crowd_helps, wanted in ((True, (1, 6)), (False, (4, 1))):
+            path, built, busy = self.dir / f"c{crowd_helps}.onnx", [], []
+            path.write_bytes(b"x")
+
+            class Session:
+                def __init__(self, _path, sess_options, providers):
+                    self.threads = sess_options.intra_op_num_threads
+                    built.append(self.threads)
+
+                def get_inputs(self):
+                    return [SimpleNamespace(name="x")]
+
+                def run(self, _names, _x):
+                    busy.append(1)
+                    time.sleep({4: 0.03}.get(self.threads, 0.06) * (1 if crowd_helps else len(busy)))
+                    busy.pop()
+                    return [np.array([1.0, 0.0])]
+            ort = SimpleNamespace(SessionOptions=SimpleNamespace, InferenceSession=Session, __version__="1")
+            with mock.patch.dict(sys.modules, {"onnxruntime": ort}), mock.patch.object(os, "cpu_count", lambda: 8), \
+                    mock.patch.dict(os.environ, {"NEIRO_VISION_THREADS": ""}):
+                pick = lambda: self.big.crowd_session(path, (1, 3, 8, 8), say=lambda _s: None)
+                session, crowd = pick()
+                self.assertEqual((session.threads, crowd), wanted)
+                built.clear()
+                session, crowd = pick()                      # второй раз не измеряет
+                self.assertEqual((session.threads, crowd), wanted)
+                self.assertLessEqual(len(built), 2)
+                with mock.patch.dict(os.environ, {"NEIRO_VISION_THREADS": "2"}):     # щадящий режим
+                    self.assertEqual(pick()[1], 1)
+
+    def test_crowd_keeps_order_and_errors(self):
+        now, most = [], []
+
+        def infer(x):
+            now.append(x)
+            most.append(len(now))
+            time.sleep(0.01 * (6 - x))
+            now.remove(x)
+            return x * 10
+
+        def load(path):
+            if path == 3:
+                raise OSError("битый")
+            return path
+        got = list(self.big.encode_ahead(SimpleNamespace(load=load, infer=infer, crowd=3), list(range(6))))
+        self.assertEqual([i for i, _v in got], list(range(6)))
+        self.assertIsInstance(got[3][1], OSError)
+        self.assertEqual([v for i, v in got if i != 3], [0, 10, 20, 40, 50])
+        self.assertEqual(max(most), 3)
 
     def test_reading_ahead_keeps_order_errors_and_stops_in_time(self):
         def load(path):
