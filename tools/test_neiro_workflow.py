@@ -2470,6 +2470,44 @@ class GoldJudgeTests(unittest.TestCase):
         gold = {s[3] for s in self.samples if s[1] == 10}
         self.assertGreater(sum(i["dhash"] in gold for i in items[:20]), 14)
 
+    def test_photos_like_past_mistakes_go_down(self):
+        half, y = self.samples[:400], [s[1] for s in self.samples[:400]]
+        trap = lambda i: self.vecs[i, 2] > 0.6                       # модель вслепую переоценила именно такие
+        blind = [9.0 if trap(i) else 5.0 for i in range(400)]
+        state = APP.hard_fit(half, y, blind)
+        marks = {int(h, 16) for h in state["emb"]["marks"]}
+        self.assertTrue(all(y[h - 1] < APP.TASTY_LINE for h in marks))
+        self.assertGreater(sum(trap(h - 1) for h in marks), 0.9 * len(marks))
+        model = APP.Model({"nets": [], "hard": state})
+        order = [i["dhash"] for i in APP.top_order(model, [{"score": 9.0, "dhash": s[3]} for s in self.samples[400:]])]
+        self.assertGreater(sum(trap(h - 1) for h in order[-60:]), 2 * sum(trap(h - 1) for h in order[:60]))
+        self.assertEqual(model.top_extra([999999]), [0.0])           # без вектора не трогаем
+        self.assertEqual(APP.hard_fit(half[:50], y[:50], blind[:50]), {})
+
+    def test_chance_is_honest_and_never_grows_when_the_score_falls(self):
+        r = random.Random(4)
+        blind = [r.uniform(0, 10) for _ in range(3000)]
+        y = [8.5 if r.random() < p / 10 else 6.0 for p in blind]     # 👌 вкусным не считается
+        model = APP.Model({"nets": [], "odds": APP.odds_table(blind, y)})
+        chances = [APP.odds(model, p / 10) for p in range(0, 101)]
+        self.assertEqual(chances, sorted(chances))
+        for p in (2, 5, 8):
+            self.assertAlmostEqual(APP.odds(model, p), p / 10, delta=0.09)
+        self.assertIsNone(APP.odds(None, 5))
+
+    def test_top_metrics_are_blind_and_show_the_price_of_strictness(self):
+        r = random.Random(6)
+        y = [s[1] for s in self.samples]
+        blind = [max(0, min(10, v + r.gauss(0, 2.5))) for v in y]
+        with mock.patch.object(APP, "GOLD_MIN", 40):
+            top = APP.top_check({}, self.samples, y, blind, APP.make_folds(self.samples, 5))
+        self.assertGreater(top["p10"], 0.8)
+        self.assertGreaterEqual(top["ndcg"], top["before"]["ndcg"] - 0.03)
+        fill = [top["strict"][k][0] for k in ("50", "70", "90")]
+        self.assertEqual(fill, sorted(fill, reverse=True))
+        self.assertIn("P@10", " ".join(APP.check_lines({"pairs": 0.9, "top": top})))
+        self.assertIsNone(APP.top_check({}, self.samples[:100], y[:100], blind[:100], [0] * 100))
+
     def test_too_few_gold_photos_do_not_make_a_judge(self):
         with mock.patch.object(APP, "GOLD_MIN", 5000):
             self.assertEqual(APP.gold_fit(self.samples), {})
@@ -2852,7 +2890,7 @@ class SmartModeTests(unittest.TestCase):
     def test_bad_settings_are_clamped_and_running_search_is_not_doubled(self):
         self.panel.smart_config({"count": "abc", "tags": 999, "hours": -4, "speed": "warp"})
         self.assertEqual(self.panel.smart_settings(),
-                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "pick": 30, "floor": 4, "gate": 6})
+                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "pick": 30, "floor": 4, "gate": 6, "strict": 60, "variety": 1})
         with mock.patch.object(self.panel, "harvest_running", return_value=True):
             self.assertIn("уже идёт", self.panel.smart_config({"go": True})["msg"])
         self.assertEqual(self.harvests, [])
@@ -3399,6 +3437,31 @@ class SmartModeTests(unittest.TestCase):
             self.assertTrue(seen[hashes[2]] and seen[hashes[3]])
         APP.scan(self.app)
         self.assertFalse([p for (p,) in store.db.execute("SELECT path FROM photos") if "Топ" in p])      # копии не кандидаты
+
+    def test_strict_top_is_honestly_empty_and_doubtful_photos_have_their_list(self):
+        panel = self.panel
+        panel.start("scores")
+        table = [[9.0, 0.9], [5.0, 0.5], [1.0, 0.1]]
+        with mock.patch.multiple(APP, SERIES_SIMILAR=2.0, MIN_BEST_QUALITY=-1), mock.patch.dict(panel.model.d, {"odds": table}), \
+                mock.patch.object(type(panel.model), "sees", return_value=True):
+            for n, path in enumerate(panel.scores):
+                panel.scores[path] = (n % 10 + 0.0, 0)
+            panel.smart_config({"strict": 80})
+            top = panel.recent_photos({"kind": "top"})
+            self.assertTrue(top["items"] and all(x["score"] >= 8 for x in top["items"]))
+            self.assertEqual((top["strict"], top["variety"]), (80, 1))
+            self.assertTrue(all(i["score"] >= 8 for i in (panel.best_grid({}), panel.best_items.values())[1]))
+            doubt = panel.recent_photos({"kind": "doubt"})["items"]
+            self.assertEqual(doubt[0]["score"], 5.0)
+            gaps = [min(4, abs(x["score"] - 5)) for x in doubt]          # за краями таблицы шанс одинаковый
+            self.assertEqual(gaps, sorted(gaps))
+            panel.smart_config({"strict": 95})
+            empty = panel.recent_photos({"kind": "top"})
+            self.assertEqual(empty["items"], [])
+            self.assertIn("9–10 не найдено", empty["note"])
+            page = panel.best_grid({})
+            self.assertTrue(page["items"] == [] and page["more"])
+            self.assertTrue(panel.best_grid({"all": True})["items"])
 
     def test_night_can_be_stopped(self):
         self.panel.night_toggle({"hour": 6})

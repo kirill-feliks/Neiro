@@ -94,10 +94,13 @@ MIN_BEST_QUALITY = 4.0         # ниже — технический брак, �
 BROWSE_MODES = ("v_all", "v_liked", "v_disliked")   # режимы просмотра с кнопками «Назад/Дальше»
 IMPORT_BATCH = 300             # сколько фото из выбранной папки добавлять за один раз
 PHONE_VEC_SECONDS = 600        # векторы на телефоне: одна порция, потом очередь отдаётся обучению
-MODEL_REV = 2                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
+MODEL_REV = 3                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
 SMART_TICK = 15                # «Умный режим»: как часто решать, что делать дальше, сек
-SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "pick": 30, "floor": 4, "gate": 6}   # настройки поиска
+SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "pick": 30, "floor": 4, "gate": 6, "strict": 60, "variety": 1}   # настройки поиска
 SMART_TAG_REST = 3 * 86400     # недавно собранный тег отдыхает, пока есть другие
+TASTY_LINE = 8.0               # «вкусное»: 👍 и 🔥, но не 👌
+HARD_SHARE, HARD_MIN = 0.2, 60 # анти-якорь: доля неудачных, которые модель вслепую ставила выше всех; меньше стольких неудачных: нечему учиться
+HARD_PULL = 0.5                # сила анти-якоря; с 1.4 уже вредит. При обучении проверяется на ваших оценках и отключается, если не помог
 BEST_GRID_TOP = 10             # сетка «Выбрать и скачать»: только верхние 10% рейтинга
 NEAR_K = 5                     # модели, обученные раньше: сколько ближайших лайков смотреть
 KERN_MARKS = 2500              # «островки вкуса»: с какими оценёнными фото сравнивать каждое новое
@@ -922,6 +925,31 @@ class Model:
             return linear
         row = np.exp(kern["gamma"] * ((marks @ near_unit(vec[None, :], mean)[0]).astype(np.float64) - 1))
         return clamp((1 - kern["mix"]) * linear + kern["mix"] * clamp(float(row @ weights) + kern["bias"]))
+
+    def top_extra(self, hashes):
+        """Поправка к порядку лучших: сходство с 🔥 минус сходство с прошлыми промахами модели."""
+        out = [self.gold(h) if self.d.get("gold") else 0.0 for h in hashes]
+        if not self.d.get("hard"):
+            return out
+        import numpy as np
+        total, seen = np.zeros(len(hashes)), np.zeros(len(hashes))
+        for key, vectors in (("emb", EMB_VECS), ("emb2", PHONE_VECS)):
+            state = self.d["hard"].get(key)
+            if not state:
+                continue
+            mean = np.asarray(state["mean"], dtype=np.float32)
+            fits = lambda h: h in vectors and vectors[h].shape == mean.shape
+            if ("hard", key) not in self._near:
+                marks = [vectors[h] for h in (int(x, 16) for x in state["marks"]) if fits(h)]
+                self._near["hard", key] = near_unit(np.stack(marks), mean) if len(marks) >= NEAR_K else None
+            marks, have = self._near["hard", key], [n for n, h in enumerate(hashes) if fits(h)]
+            if marks is None or not have:
+                continue
+            near = near_top(near_unit(np.stack([vectors[hashes[n]] for n in have]), mean) @ marks.T)
+            total[have] += (near - state["avg"]) / state["std"]
+            seen[have] += 1
+        pull = HARD_PULL * total / np.maximum(seen, 1)
+        return [a - float(b) for a, b in zip(out, pull)]
 
     def gold(self, dhash):
         """Насколько фото похоже на ваши 🔥, 0..10."""
@@ -1758,12 +1786,113 @@ def gold_fit(samples):
     return out
 
 
+def hard_fit(samples, y, blind):
+    """Анти-якорь: фото, которым модель вслепую дала высокий балл, а вам они не понравились (👎 и 👌).
+
+    Нужен только для порядка среди лучших: похожее на прошлые промахи опускается. Обучение и сам балл не меняются."""
+    import numpy as np
+    out = {}
+    for key, vectors in (("emb", EMB_VECS), ("emb2", PHONE_VECS)):
+        rows = [i for i, smp in enumerate(samples) if smp[3] in vectors]
+        rows = [i for i in rows if vectors[samples[i][3]].shape == vectors[samples[rows[0]][3]].shape]
+        weak = sorted((n for n, i in enumerate(rows) if y[i] < TASTY_LINE), key=lambda n: -blind[rows[n]])
+        if len(weak) < HARD_MIN or len(rows) - len(weak) < HARD_MIN:
+            continue
+        marks = weak[:max(15, int(len(weak) * HARD_SHARE))]
+        X = np.stack([vectors[samples[i][3]] for i in rows]).astype(np.float32)
+        mean = X.mean(0)
+        unit = near_unit(X, mean)
+        sims = unit @ unit[marks].T
+        sims[marks, np.arange(len(marks))] = -1.0           # сам на себя не похож: иначе шкала сместится
+        near = near_top(sims)
+        out[key] = {"marks": [f"{samples[rows[n]][3]:016x}" for n in marks], "mean": [round(float(v), 6) for v in mean],
+                    "avg": round(float(near.mean()), 6), "std": round(max(float(near.std()), 1e-6), 6)}
+    return out
+
+
 def top_order(model, items, limit=400):
-    """Лучшие первыми: общий балл плюс мнение судьи по эталонам (если он уже обучен)."""
+    """Лучшие первыми: общий балл, плюс сходство с эталонами 🔥, минус сходство с прошлыми промахами."""
     items = sorted(items, key=lambda i: -i["score"])
-    if model is None or not model.d.get("gold"):
+    if model is None or not (model.d.get("gold") or model.d.get("hard")):
         return items
-    return sorted(items[:limit], key=lambda i: -(i["score"] + model.gold(i["dhash"]))) + items[limit:]
+    best = items[:limit]
+    extra = dict(zip((i["dhash"] for i in best), model.top_extra([i["dhash"] for i in best])))
+    return sorted(best, key=lambda i: -(i["score"] + extra[i["dhash"]])) + items[limit:]
+
+
+def odds_table(blind, y):
+    """[[балл, шанс 👍/🔥 у фото с таким баллом]] по прогнозам вслепую. В отличие от calib это шанс самого фото, а не
+    среднее по всем, кто выше: середнячок не прячется за спинами лучших."""
+    ranked = sorted(zip(blind, y), key=lambda pair: -pair[0])
+    size, bins = max(20, len(ranked) // 25), []
+    for at in range(0, len(ranked), size):
+        part = ranked[at:at + size]
+        bins.append([sum(p for p, _t in part), sum(t >= TASTY_LINE for _p, t in part), len(part)])
+        while len(bins) > 1 and bins[-1][1] / bins[-1][2] > bins[-2][1] / bins[-2][2]:
+            last = bins.pop()                               # балл ниже, а шанс выше: это случайность, объединяем
+            bins[-1] = [a + b for a, b in zip(bins[-1], last)]
+    return [[round(p / n, 3), round(good / n, 3)] for p, good, n in bins]
+
+
+def odds(model, score):
+    """Шанс, что фото с таким баллом вам понравится, или None."""
+    table = model.d.get("odds") if model else None
+    if not table:
+        return calib_rate(model.d.get("calib"), score) if model else None
+    if score >= table[0][0]:
+        return table[0][1]
+    for (high, p_high), (low, p_low) in zip(table, table[1:]):
+        if score >= low:
+            return p_low + (p_high - p_low) * (score - low) / max(high - low, 1e-9)
+    return table[-1][1]
+
+
+def top_check(data, samples, y, blind, folds, batch=100, rounds=30):
+    """Что попадает в верхушку, если показывать пачками: всё вслепую, серии целиком в одном фолде.
+
+    Возвращает {p5, p10, ndcg, gold10, before: то же без судьи и анти-якоря, hard: помог ли анти-якорь, strict: {строгость: [заполнено мест, вкусных]}}."""
+    import numpy as np
+    vectors = max((EMB_VECS, PHONE_VECS), key=lambda v: sum(smp[3] in v for smp in samples))
+    rows = [i for i, smp in enumerate(samples) if smp[3] in vectors]
+    rows = [i for i in rows if vectors[samples[i][3]].shape == vectors[samples[rows[0]][3]].shape]
+    if len(rows) < 3 * batch:
+        return None
+    fold = series_folds(np.stack([vectors[samples[i][3]] for i in rows]), np.asarray([folds[i] for i in rows]))
+    judge, memory = np.zeros(len(rows)), np.zeros(len(rows))
+    for f in np.unique(fold):
+        train = [rows[n] for n in np.flatnonzero(fold != f)]
+        part, target = [samples[i] for i in train], [y[i] for i in train]
+        test = np.flatnonzero(fold == f)
+        hashes = [samples[rows[n]][3] for n in test]
+        judge[test] = Model({"nets": [], "gold": gold_fit(part)}).top_extra(hashes)
+        memory[test] = Model({"nets": [], "hard": hard_fit(part, target, [blind[i] for i in train])}).top_extra(hashes)
+    base, truth = np.asarray([blind[i] for i in rows]), np.asarray([y[i] for i in rows])
+    good, gold = truth >= TASTY_LINE, truth >= GOLD_LINE
+    gain, slope = good + 2.0 * gold, 1 / np.log2(np.arange(2, 12))
+    # шанс для порога считаем по другим фолдам, иначе проверка подглядывала бы в ответы
+    chance = np.zeros(len(rows))
+    for f in np.unique(fold):
+        table = Model({"nets": [], "odds": odds_table(base[fold != f].tolist(), truth[fold != f].tolist())})
+        chance[fold == f] = [odds(table, p) for p in base[fold == f]]
+    rnd = np.random.default_rng(1)
+    picks = [rnd.choice(len(rows), batch, replace=False) for _ in range(rounds)]
+
+    def rate(key):
+        out = []
+        for pick in picks:
+            top = pick[np.argsort(-key[pick], kind="stable")][:10]
+            ideal = np.sort(gain[pick])[::-1][:10] @ slope
+            out.append((good[top[:5]].mean(), good[top].mean(), gold[top].mean(), gain[top] @ slope / max(ideal, 1e-9)))
+        return dict(zip(("p5", "p10", "gold10", "ndcg"), np.mean(out, 0).round(3).tolist()))
+
+    helps = bool(memory.any()) and rate(base + judge + memory)["ndcg"] >= rate(base + judge)["ndcg"]
+    extra, strict = judge + memory if helps else judge, {}
+    for line in (50, 60, 70, 80, 90):
+        shown = [good[[n for n in pick[np.argsort(-(base + extra)[pick], kind="stable")] if chance[n] * 100 >= line][:10]]
+                 for pick in picks]
+        count = sum(len(x) for x in shown)
+        strict[str(line)] = [round(count / (10 * rounds), 3), round(sum(x.sum() for x in shown) / count, 3) if count else None]
+    return {**rate(base + extra), "before": rate(base), "strict": strict, "hard": helps, "n": len(rows)}
 
 
 def refresh_heads(store):
@@ -1923,6 +2052,15 @@ def check_lines(metrics):
     c, lines = metrics.get("check") or {}, []
     if c.get("strict") is not None:
         lines.append(f"Самая строгая проверка, на незнакомых сериях фото: {c['strict']:.0%}.")
+    top = metrics.get("top")
+    if top:
+        old = top["before"]
+        lines.append(f"Верхушка пачки из 100 незнакомых фото: нравятся {top['p5'] * 5:.1f} из первых 5 и {top['p10'] * 10:.1f} из 10 "
+                     f"(P@5 {top['p5']:.0%}, P@10 {top['p10']:.0%}, NDCG@10 {top['ndcg']:.2f}). Без судьи и памяти о промахах: "
+                     f"P@10 {old['p10']:.0%}, NDCG@10 {old['ndcg']:.2f}.")
+        lines.append("Строгость топа: " + "; ".join(
+            f"{line}%: " + (f"заполнено {fill:.0%}, нравятся {good:.0%}" if good is not None else "пусто")
+            for line, (fill, good) in top["strict"].items()) + ".")
     if c.get("best", 0) - metrics["pairs"] >= 0.02:
         lines.append(f"Ранжирование {metrics['pairs']:.0%}, лучшее было {c['best']:.0%} "
                      f"({time.strftime('%d.%m', time.localtime(c['best_ts']))}, оценок тогда {c['best_n']}).")
@@ -2137,9 +2275,20 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
             **({"emb": emb_state} if emb_state else {}),
             **({"emb2": phone_state} if phone_state else {}),
             "gold": gold_fit(samples) if members else {},
+            "hard": hard_fit(samples, y, strict) if members else {},
+            "odds": odds_table(strict, y),
             "full": not quick, "stamp": time.time(), "rev": MODEL_REV,
             "memory": [(weigh(z[i], rel, top), y[i], wt[i])
                        for i in range(min(len(y), KNN_MEMORY))]}
+    if members and check:
+        try:
+            top_metrics = top_check(data, samples, y, strict, folds)
+            if top_metrics:
+                metrics["top"] = top_metrics
+                if not top_metrics["hard"]:       # на ваших оценках память о промахах не помогла
+                    data["hard"] = {}
+        except Exception as exc:                  # это только отчёт: обучение из-за него не падает
+            print(yellow(f"  проверка верхушки пропущена: {str(exc)[:80]}"))
     if not save:
         return Model(data)
     store.put("model", data)
@@ -4939,8 +5088,8 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <select id="k_kind" class="sin"><option value="junk">Убрать мусор</option><option value="top">Оставить только топ</option></select></div>
 <div id="k_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="k_cells"></div>
 <div class="bar"><button id="k_go" class="yes" style="grid-column:1/3">🧹 Убрать отмеченные</button><button id="k_undo">↩ Вернуть последнее</button><button id="k_close">✖ Закрыть</button></div></div>
-<div id="fgrid" class="gridbox"><div id="f_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="f_cells"></div>
-<div class="bar"><button id="f_save" class="yes" style="grid-column:1/3;display:none">💾 Сохранить топ в папку (кроме 👎)</button><select id="f_kind" class="sin"><option value="top">🏆 Топ-48</option><option value="">🆕 Все новые</option><option value="picked">🤖 Что отобрал автопилот</option><option value="swept">🗑 Отсев: что убрал сам</option><option value="mine">✏️ Мои оценки: исправить</option></select><button id="f_close">✖ Закрыть</button></div></div>
+<div id="fgrid" class="gridbox"><div id="f_tune" class="row" style="display:none;align-items:center;gap:8px;color:#93a0bb;margin:6px 2px"><span id="f_strict_t"></span><input id="f_strict" type="range" min="0" max="95" step="5" style="flex:1"><label><input id="f_variety" type="checkbox"> без похожих</label></div><div id="f_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="f_cells"></div>
+<div class="bar"><button id="f_save" class="yes" style="grid-column:1/3;display:none">💾 Сохранить топ в папку (кроме 👎)</button><select id="f_kind" class="sin"><option value="top">🏆 Топ-48</option><option value="doubt">🎯 Спорные: учат сильнее всего</option><option value="">🆕 Все новые</option><option value="picked">🤖 Что отобрал автопилот</option><option value="swept">🗑 Отсев: что убрал сам</option><option value="mine">✏️ Мои оценки: исправить</option></select><button id="f_close">✖ Закрыть</button></div></div>
 <div id="dgrid" class="gridbox"><div id="d_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="d_cells"></div>
 <div class="bar"><button id="d_close" style="grid-column:1/3">✖ Закрыть</button></div></div>
 <div id="wgrid" class="gridbox"><div id="w_info" style="color:#93a0bb;margin:4px 2px"></div>
@@ -5343,21 +5492,25 @@ let freshNext=0,freshBusy=false,freshKind='',freshWeak=0;const freshMarks={wow:'
 let freshIds=[];
 function freshLeave(d,mine){clearTimeout(d.leave);d.classList.toggle('gone',!!mine&&freshKind!=='mine');if(!mine||freshKind==='mine')return;
  d.leave=setTimeout(()=>{const kind=freshKind;d.remove();if($('fgrid').style.display==='none'||document.querySelector('#f_cells>div'))return;
-  if(kind==='top'){freshNext=0;freshGo(false,true)}else if(freshNext!==null)freshGo(false);else $('f_info').textContent='Здесь всё оценено.'},2500)}
-async function freshGo(first,keep){if(freshBusy||freshNext===null)return;freshBusy=true;try{const r=await api('/recent',{from:freshNext,kind:freshKind,keep:!!keep});freshNext=r.next;if(first){$('f_cells').textContent='';freshWeak=0;freshIds=[]}freshIds.push(...r.items.map(x=>x.id));if(keep)$('f_info').textContent=r.items.length?'Следующие лучшие.':'Топ весь оценён. Нажмите «Сохранить», а новые появятся после поиска.';freshWeak+=r.weak;
+  if(kind==='top'||kind==='doubt'){freshNext=0;freshGo(false,true)}else if(freshNext!==null)freshGo(false);else $('f_info').textContent='Здесь всё оценено.'},2500)}
+async function freshGo(first,keep){if(freshBusy||freshNext===null)return;freshBusy=true;try{const r=await api('/recent',{from:freshNext,kind:freshKind,keep:!!keep});freshNext=r.next;if(first){$('f_cells').textContent='';freshWeak=0;freshIds=[]}freshIds.push(...r.items.map(x=>x.id));if(keep)$('f_info').textContent=r.items.length?(freshKind==='doubt'?'Следующие спорные.':'Следующие лучшие.'):freshKind==='doubt'?'Спорные закончились.':'Топ весь оценён. Нажмите «Сохранить», а новые появятся после поиска.';freshWeak+=r.weak;
   r.items.forEach(x=>{const d=document.createElement('div'),im=document.createElement('img'),i=document.createElement('i'),p=document.createElement('p');im.loading='lazy';im.src='/img?t='+T+'&id='+x.id+'&s=360';
    im.onclick=()=>{$('zoom').firstChild.src='/img?t='+T+'&id='+x.id;$('zoom').style.display='block'};if(x.saved)d.dataset.saved=1;d.dataset.id=x.id;i.textContent=(x.saved?'💾 ':'')+(x.score!==null?'модель: '+x.score:x.mine?'оценено вами':'ещё без балла');
    const mark=m=>[...p.children].forEach(b=>b.classList.toggle('me',b.dataset.f===m));
    for(const k in freshMarks){const b=document.createElement('b');b.dataset.f=k;b.textContent=freshMarks[k];b.onclick=async()=>{try{const a=await api('/recentrate',{id:x.id,answer:k});mark(a.mine);freshLeave(d,a.mine);if(a.msg)$('f_info').textContent=a.msg}catch(e){$('f_info').textContent='Ошибка связи. Нажмите ещё раз.'}};p.appendChild(b)}
    mark(x.mine);d.append(im,i,p);$('f_cells').appendChild(d)});
   if(first)$('f_info').textContent=r.items.length?'Свежие сверху. 🔥 лучше лайка, 👍 нравится, 👌 нормально, 👎 нет. Оценённое исчезает через 2 секунды; ещё раз по той же кнопке: отменить.':freshKind==='picked'?'Автопилот ещё ничего не отложил.':freshKind?'Отсев пуст.':'Новых фото пока нет.';
-  if(first&&freshKind==='top')$('f_info').textContent=r.items.length?'Лучшее из всей галереи, что вы ещё не оценили. Оцените и сохраните: оценённые исчезают, за ними придут следующие.':'Топа пока нет: нужен рейтинг. Нажмите «🧠 Обучить» или дождитесь умного режима.';
+  if(first&&freshKind==='top')$('f_info').textContent=r.items.length?'Лучшее из всей галереи, что вы ещё не оценили. Оцените и сохраните: оценённые исчезают, за ними придут следующие.':r.note||'Топа пока нет: нужен рейтинг. Нажмите «🧠 Обучить» или дождитесь умного режима.';
+  if(first&&freshKind==='doubt')$('f_info').textContent=r.items.length?'Модель сомневается: шанс около 50%. Одна оценка здесь учит больше, чем в топе.':r.note||'Нужен рейтинг: сначала обучите модель.';
+  if(r.strict!==undefined){$('f_strict').value=r.strict;$('f_variety').checked=!!r.variety;strictText()}
   if(first&&freshKind==='mine')$('f_info').textContent='Ваши оценки, последние сверху. Нажмите другую, чтобы исправить.';
   if(first&&freshKind==='swept'&&r.items.length)$('f_info').textContent='Это я убрал сам. Если фото хорошее, поставьте оценку: оно вернётся на место, а я запомню.';
   if(first&&!freshKind&&r.waiting)$('f_info').textContent+=' Ещё проверяю новых: '+r.waiting+'.';
   if(!freshKind&&freshWeak){let w=$('f_weak');if(!w){w=document.createElement('div');w.id='f_weak';$('f_info').after(w)}w.style.cssText='color:#93a0bb;margin:4px 2px';w.textContent='Скрыто слабых (ниже '+r.floor+'): '+freshWeak}else if($('f_weak'))$('f_weak').textContent='';
   if(!r.items.length&&freshNext!==null)setTimeout(()=>freshGo(false),50)}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{freshBusy=false}}
-function freshOpen(kind){freshKind=kind;$('f_kind').value=kind;$('f_save').style.display=kind==='top'?'block':'none';$('fgrid').style.display='block';$('fgrid').scrollTop=0;$('f_cells').textContent='';$('f_info').textContent='Секунду…';freshNext=0;freshBusy=false;freshGo(true)}
+function strictText(){$('f_strict_t').textContent='Строгость '+$('f_strict').value+'%'}
+$('f_strict').oninput=strictText;$('f_strict').onchange=$('f_variety').onchange=async()=>{try{await api('/smart',{strict:$('f_strict').value,variety:$('f_variety').checked?1:0});freshOpen('top')}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}};
+function freshOpen(kind){$('f_tune').style.display=kind==='top'?'flex':'none';freshKind=kind;$('f_kind').value=kind;$('f_save').style.display=kind==='top'?'block':'none';$('fgrid').style.display='block';$('fgrid').scrollTop=0;$('f_cells').textContent='';$('f_info').textContent='Секунду…';freshNext=0;freshBusy=false;freshGo(true)}
 $('t_open').onclick=()=>freshOpen('top');$('f_open').onclick=()=>freshOpen('');$('f_kind').onchange=()=>freshOpen($('f_kind').value);
 $('f_save').onclick=async()=>{const b=$('f_save');b.disabled=true;try{const r=await api('/topsave',{ids:freshIds});$('f_info').textContent=r.msg;$('fgrid').scrollTop=0}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{b.disabled=false}};
 $('f_close').onclick=()=>{$('fgrid').style.display='none';call('/next',{mode})};
@@ -5911,7 +6064,12 @@ class Panel:
                 + ("Держите телефон на зарядке и Wi-Fi, Termux не закрывайте." if ready else
                    "⚠ Вставьте ссылки на теги или сайты в поле ниже: без них мне негде искать."))
 
-    def distinct(self, items, taken):
+    def worthy(self, score):
+        """Проходит ли фото порог строгости из настроек."""
+        chance = odds(self.model, score)
+        return chance is None or chance * 100 >= self.smart_settings()["strict"]
+
+    def distinct(self, items, taken, variety=True):
         """Из отсортированных фото: без брака, без копий уже взятых и по одному кадру из серии."""
         series = []
         for item in items:
@@ -5920,7 +6078,7 @@ class Panel:
                 continue
             vec = EMB_VECS.get(item["dhash"])
             vec = PHONE_VECS.get(item["dhash"]) if vec is None else vec
-            if vec is not None:
+            if vec is not None and variety:
                 vec = vec.astype("float32")
                 if any(v.shape == vec.shape and float(v @ vec) > SERIES_SIMILAR for v in series):
                     continue
@@ -5938,15 +6096,24 @@ class Panel:
         part.replace(target)
         return target
 
-    def top_items(self):
-        """Лучшие неоценённые фото всей галереи, как в отчёте с графиками."""
+    def top_items(self, doubt=False):
+        """Лучшие неоценённые фото всей галереи, прошедшие порог строгости. doubt: наоборот, самые спорные."""
         if not self.model or not self.scores:
             return []
         with focus_scope(self.app, ""):
             pool = [{**i, "score": self.scores[i["path"]][0]} for i in candidates(self.app) if i["path"] in self.scores]
-        rated = rated_hashes(self.app.store)
-        ranked = (item for item, _repeat in series_last(top_order(self.model, pool), rated))
-        return list(itertools.islice(self.distinct(ranked, HashIndex(rated)), TOP_SHOW))
+        rated, variety = rated_hashes(self.app.store), bool(self.smart_settings()["variety"])
+        if doubt:                                 # шанс около половины: здесь одна ваша оценка учит больше всего
+            pool = [(abs((odds(self.model, i["score"]) or 0) - 0.5), i) for i in pool if self.model.sees(i["dhash"]) or self.blind()]
+            ranked = (i for _gap, i in sorted(pool, key=lambda row: (row[0], row[1]["path"])))
+            return list(itertools.islice(self.distinct(ranked, HashIndex(rated)), 30))
+        pool = top_order(self.model, [i for i in pool if self.worthy(i["score"])])
+        ranked = (item for item, _repeat in series_last(pool, rated)) if variety else pool
+        return list(itertools.islice(self.distinct(ranked, HashIndex(rated), variety), TOP_SHOW))
+
+    def blind(self):
+        """Модель обучена без нейросети: её мнения о фото не будет, сколько ни жди."""
+        return not (self.model.d.get("emb") or self.model.d.get("emb2"))
 
     def top_save(self, data):
         """Сохранить показанный топ в NEIRO_Best/Топ. Фото с 👎 не сохраняются, сохранённые раньше не повторяются."""
@@ -5993,9 +6160,7 @@ class Panel:
                     if i["path"] in self.scores and i["path"] not in copied and self.scores[i["path"]][0] >= line]
         folder = self.app.best_dir / time.strftime("Авто %Y-%m-%d")
         done, limit = [], self.smart_settings()["pick"]
-        calib = self.model.d.get("calib")
-        # лучше отложить меньше, чем добивать средними
-        pool = [i for i in pool if (lambda chance: chance is None or chance >= 0.5)(calib_rate(calib, i["score"]))]
+        pool = [i for i in pool if self.worthy(i["score"])]    # лучше отложить меньше, чем добивать средними
         for item in self.distinct(top_order(self.model, pool), taken):
             if len(done) >= limit:
                 break
@@ -6019,7 +6184,8 @@ class Panel:
         saved = {**SMART_DEFAULTS, **(self.smart_get().get("settings") or {})}
         if data:
             for key, low, high in (("count", 1, 50000), ("tags", 1, 60), ("hours", 1, 168),
-                                   ("total", 0, 50000), ("pick", 1, 300), ("floor", 0, 7), ("gate", 0, 9)):
+                                   ("total", 0, 50000), ("pick", 1, 300), ("floor", 0, 7), ("gate", 0, 9),
+                                   ("strict", 0, 95), ("variety", 0, 1)):
                 try:
                     saved[key] = max(low, min(int(data[key]), high))
                 except (KeyError, TypeError, ValueError):
@@ -6502,7 +6668,9 @@ class Panel:
                 if learned and len(order) >= 200 and not data.get("all") and not want else 0.0)
         more = bool(pool)
         pool = top_order(self.model if learned else None, (i for i in pool if i["score"] >= line))
-        series, calib = [], self.model.d.get("calib") if learned else None
+        if learned and not data.get("all") and not want:      # середнячками не добиваем: они по кнопке «остальные»
+            pool = [i for i in pool if self.worthy(i["score"])]
+        series, variety = [], bool(self.smart_settings()["variety"])
         # оценённое, скачанное, показанное раньше и все их копии больше не предлагаем
         taken, out, repeats = HashIndex(met), [], False
         for item, repeat in ((i, False) for i in pool) if data.get("all") else series_last(pool, met):
@@ -6516,7 +6684,7 @@ class Panel:
                 continue
             vec = EMB_VECS.get(item["dhash"])
             vec = PHONE_VECS.get(item["dhash"]) if vec is None else vec
-            if vec is not None:                   # кадр той же серии: останется для следующей страницы
+            if vec is not None and variety:       # кадр той же серии: останется для следующей страницы
                 vec = vec.astype("float32")
                 if any(v.shape == vec.shape and float(v @ vec) > SERIES_SIMILAR for v in series):
                     continue
@@ -6524,7 +6692,7 @@ class Panel:
             taken.add(item["dhash"])
             self.grid_serial += 1
             self.best_items[self.grid_serial] = item
-            chance = calib_rate(calib, item["score"])
+            chance = odds(self.model, item["score"]) if learned else None
             out.append({"id": self.grid_serial, "score": round(float(item["score"]), 1),
                         "chance": round(chance * 100) if chance is not None else None})
         note = ("" if learned else "Рейтинг ещё не посчитан, поэтому фото пока идут вперемешку." if self.model else
@@ -6538,8 +6706,8 @@ class Panel:
         if want and not out:
             return {"items": [], "more": False, "tags": tags, "tag": want,
                     "msg": f"Новые фото с тегом «{want}» закончились. Выберите другой тег или «Все»."}
-        return {"items": out, "more": more and not out and line > 0, "tags": tags, "tag": want, "msg": note if out else
-                f"Лучшие {BEST_GRID_TOP}% просмотрены. Найдите новые («🔎 Искать сейчас») или посмотрите остальные." if more else
+        return {"items": out, "more": more and not out and not data.get("all"), "tags": tags, "tag": want, "msg": note if out else
+                f"Достойных 9–10 больше нет: лучшие {BEST_GRID_TOP}% просмотрены. Найдите новые («🔎 Искать сейчас») или посмотрите остальные." if more else
                 "Новых лучших фото пока нет: дождитесь подсчёта рейтинга или следующего сбора."}
 
     def grab_item(self, item, score=9.0, origin="manual"):
@@ -6929,14 +7097,20 @@ class Panel:
             self.recent_items = {}
         fields = "SELECT path,size,mtime,feats,dhash,w,h FROM photos WHERE feats IS NOT NULL AND ver=? "
         kind, floor = data.get("kind"), self.smart_settings()["floor"]
-        if kind == "top":
+        if kind in ("top", "doubt"):
+            note, settings = "", self.smart_settings()
             saved, out = set(self.app.store.get("top_saved") or []), []
-            for item in self.top_items():
+            for item in self.top_items(kind == "doubt"):
                 self.grid_serial += 1
                 self.recent_items[self.grid_serial] = item
                 out.append({"id": self.grid_serial, "score": round(item["score"], 1), "mine": "",
                             "saved": f"{item['dhash']:016x}" in saved})
-            return {"items": out, "next": None, "weak": 0, "waiting": 0, "floor": floor}
+            if not out and self.model and self.scores:
+                note = ("Спорных фото сейчас нет." if kind == "doubt" else
+                        f"В этой пачке 9–10 не найдено: ни у одного фото шанс понравиться не дотягивает до {settings['strict']}%. "
+                        "Найдите новые («🔎 Искать сейчас») или сдвиньте строгость влево.")
+            return {"items": out, "next": None, "weak": 0, "waiting": 0, "floor": floor, "note": note,
+                    "strict": settings["strict"], "variety": settings["variety"]}
         shown, out, weak, waiting, more = {i["dhash"] for i in self.recent_items.values()}, [], 0, 0, True
         # оценённое (и его копии) больше не показываем; исправить оценку можно в списке «Мои оценки»
         rated = HashIndex(rated_hashes(self.app.store)) if kind != "mine" else None
