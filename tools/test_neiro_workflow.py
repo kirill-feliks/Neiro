@@ -3177,7 +3177,7 @@ class SmartModeTests(unittest.TestCase):
         panel.smart_settings({"pick": 3})
         with mock.patch.multiple(APP, SERIES_SIMILAR=2.0, AUTO_PICK_FROM=5, AUTO_PICK_TOP=60), mock.patch.object(APP, "MIN_BEST_QUALITY", -1):
             self.assertIn("негде искать", panel.pilot_toggle({}))
-            files = sorted(self.app.best_dir.glob("Авто */*"))
+            files = sorted(self.app.best_dir.glob("Авто/*"))
             self.assertTrue(0 < len(files) <= 3)
             self.assertEqual(len(store.get("auto_picked")), len(files))
             source = next(p for p in panel.scores if Path(p).read_bytes() == files[0].read_bytes())
@@ -3189,6 +3189,7 @@ class SmartModeTests(unittest.TestCase):
             shown = panel.recent_photos({"kind": "picked"})["items"]
             self.assertEqual([f"{panel.recent_items[x['id']]['dhash']:016x}" for x in shown], again[::-1])
             self.assertEqual(len(again), len(set(again)))        # уже отложенное не повторяется
+            self.assertEqual([p.name for p in self.app.best_dir.iterdir()], ["Авто"])    # всё в одной папке
         self.assertEqual(store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], ratings)   # это не лайки
         self.assertTrue(panel.smart_info()["pilot"])
         panel.pilot_toggle({})
@@ -3302,10 +3303,122 @@ class SmartModeTests(unittest.TestCase):
         panel.toggle_tag("beach", "https://a.example/tag/beach")
         links = "https://a.example/tag/old"
         self.assertEqual(panel.fresh_places(links), [])                  # сборов ещё не было
-        for saved, wanted in ((3, []), (0, ["https://a.example/tag/beach"])):
-            live.write_text(json.dumps({"done": True, "sites": {"a": {"saved": saved}}}), encoding="utf-8")
+        beach = ["https://a.example/tag/beach"]
+        for saved, wanted in ((30, []), (3, beach), (0, beach)):          # собрал меньше четверти: новое кончается
+            live.write_text(json.dumps({"done": True, "target": 100, "sites": {"a": {"saved": saved}}}), encoding="utf-8")
             self.assertEqual(panel.fresh_places(links), wanted)
+        live.unlink()
+        self.assertEqual(panel.fresh_places(links, True), beach)          # автопилот пробует свои места всегда
         self.assertEqual(panel.fresh_places("https://a.example/tag/beach"), [])
+
+    def test_places_come_from_tags_seen_on_your_sites_and_take_turns(self):
+        panel, now = self.panel, time.time()
+        site = self.root / "Harvest" / "a.example"
+        site.mkdir(parents=True)
+        tags = {name: f"https://a.example/tag/{name}" for name in ("beach", "sea", "forest", "city", "night", "snow")}
+        panel._tag_files = (0.0, {})
+        (site / "tag_links.json").write_text(json.dumps(tags), encoding="utf-8")
+        for name in tags:
+            panel.toggle_tag(name, "")
+        first = panel.fresh_places("https://a.example/", True)
+        self.assertEqual(len(first), APP.PLACES_MORE)
+        self.app.store.put("place_used", dict.fromkeys(first, now))
+        second = panel.fresh_places("https://a.example/", True)
+        self.assertFalse(set(first) & set(second))
+        self.assertTrue(set(first) | set(second) <= set(tags.values()))
+
+    def test_second_network_waits_while_the_harvester_uses_it(self):
+        panel = self.panel
+        panel.start("scores")
+        panel.smart_on = True
+        panel.model.d["rev"] = APP.MODEL_REV
+        panel.smart_set(full_ts=time.time(), scores_ts=time.time(), harvest_next=time.time() + 999, need_scores=False)
+        for until, ran in ((time.time() + 60, []), (0, ["phone-vec"])):
+            with mock.patch.object(panel, "harvest_running", return_value=True):
+                panel.harvest = {"judge_until": until}
+                self.ran.clear()
+                panel.smart_tick()
+                self.assertEqual(self.ran, ran)
+
+    def refuse(self, *rows):
+        folder = Path(self.app.db_path).parent / "refused"
+        folder.mkdir(exist_ok=True)
+        with (folder / "list.jsonl").open("a", encoding="utf-8") as handle:
+            for name, score, kind in rows:
+                make_photo(folder / name, 0.4, 9000 + int(score * 10))
+                handle.write(json.dumps({"f": name, "url": f"https://a.example/{name}", "page": "https://a.example/g/",
+                                         "score": score, "kind": kind, "ts": 1}) + "\n")
+            handle.write("мусор\n")
+
+    def test_missed_photos_are_found_among_low_scores(self):
+        panel, store = self.panel, self.app.store
+        panel.start("scores")
+        rated = {r[0] for r in store.db.execute("SELECT dhash FROM ratings")}
+        paths = [p for p, h in store.db.execute("SELECT path,dhash FROM photos ORDER BY path") if h not in rated]
+        panel.scores = {p: (score, 0.0) for p, score in zip(paths, (9.0, 5.7, 4.2, 1.0))}
+        self.refuse(("a.jpg", 5.8, "photo"), ("b.jpg", 3.3, "gallery"), ("c.jpg", 2.0, "photo"))
+        got = panel.recent_photos({"kind": "low"})
+        with mock.patch.object(APP.HashIndex, "near", return_value=False):       # пробные фото похожи: здесь это не важно
+            got = panel.recent_photos({"kind": "low"})
+        self.assertEqual([x["score"] for x in got["items"]], [5.8, 5.7, 4.2, 3.3, 2.0, 1.0])
+        self.assertEqual([x["kind"] for x in got["items"]], ["refused", "", "", "refused", "refused", ""])
+        self.assertEqual([x["whole"] for x in got["items"]], [False, False, False, True, False, False])
+        self.assertEqual({b["name"]: b["n"] for b in got["bands"]}, {"5–6": 2, "4–5": 1, "3–4": 1, "ниже 3": 2})
+        self.assertEqual([x["score"] for x in panel.recent_photos({"kind": "low", "band": "3-4"})["items"]], [3.3])
+        before = store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        one = panel.recent_photos({"kind": "low"})["items"][0]
+        self.assertEqual(panel.recent_rate({"id": one["id"], "answer": "bad"})["mine"], "bad")   # согласны: просто убрать
+        self.assertEqual(store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], before)
+        self.assertNotIn(5.8, [x["score"] for x in panel.recent_photos({"kind": "low"})["items"]])
+        fresh = panel.recent_photos({})
+        self.assertEqual([x["score"] for x in fresh["items"]], [9.0])            # в «Новых» только удачные
+        self.assertEqual(fresh["weak"], 3)
+        panel.scores[paths[0]] = (3.0, 0.0)
+        self.assertIn("от 6 сейчас нет", panel.recent_photos({})["note"])
+
+    def test_autopilot_folder_is_one_and_can_be_corrected(self):
+        panel, store, best = self.panel, self.app.store, self.app.best_dir
+        panel.start("scores")
+        rated = {r[0] for r in store.db.execute("SELECT dhash FROM ratings")}
+        pool = {h: p for p, h in store.db.execute("SELECT path,dhash FROM photos ORDER BY path") if h not in rated}
+        codes = list(pool)[:4]
+        self.assertEqual(len(codes), 4)
+        store.put("auto_picked", codes)
+        for n, code in enumerate(codes):                           # как раскладывала прошлая версия: по папке на день
+            day = best / f"Авто 2026-12-0{1 + n // 2}"
+            day.mkdir(parents=True, exist_ok=True)
+            shutil.copy(pool[code], day / f"0{n + 1}_{code[:6]}_x.jpg")
+        (best / "Авто 2026-12-02" / "sub").mkdir()                 # чужое не трогаем
+        panel.scores.update({pool[c]: (float(9 - n), 0.0) for n, c in enumerate(codes)})
+        got = panel.recent_photos({"kind": "auto"})
+        self.assertEqual([x["score"] for x in got["items"]], [6.0, 7.0, 8.0, 9.0])          # слабые сверху
+        self.assertEqual(got["folder"], "NEIRO_Best/Авто")
+        self.assertEqual({p.name for p in best.iterdir()}, {"Авто", "Авто 2026-12-02"})
+        inside = lambda: len(list((best / "Авто").iterdir()))
+        self.assertEqual(inside(), 4)
+        weak, second, *rest = [x["id"] for x in got["items"]]
+        count = lambda: store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        before = count()
+        self.assertTrue(panel.kept_edit({"id": weak})["gone"])     # ✖ убирает без оценки, ещё раз возвращает
+        self.assertEqual((inside(), count()), (3, before))
+        self.assertFalse(panel.kept_edit({"id": weak})["gone"])
+        self.assertEqual(inside(), 4)
+        panel.recent_rate({"id": second, "answer": "bad"})         # 👎 убирает и учит
+        self.assertEqual((inside(), count()), (3, before + 1))
+        panel.recent_rate({"id": second, "answer": "bad"})         # отменили
+        self.assertEqual((inside(), count()), (4, before))
+        panel.recent_rate({"id": second, "answer": "bad"})
+        panel.kept_edit({"id": weak})
+        self.assertEqual(panel.kept_edit({"ids": [weak, second, *rest]})["done"], 2)        # остальные хорошие
+        self.assertEqual(count(), before + 3)
+        self.assertTrue(all(Path(p).is_file() for p in pool.values()))                      # оригиналы на месте
+        self.assertEqual(panel.recent_photos({"kind": "auto"})["total"], 2)
+        self.assertEqual(panel.kept_edit({"ids": rest})["done"], 0)
+        shutil.copy(pool[codes[0]], best / "Авто" / f"2026-12-05_01_{codes[0]}_y.jpg")      # 👎 в другом разделе
+        with store.db:
+            store.db.execute("UPDATE ratings SET score=1 WHERE dhash=?", (codes[0],))
+        panel.auto_gather()
+        self.assertEqual(inside(), 1)
 
     def test_model_of_an_older_version_is_retrained_once(self):
         self.panel.start("scores")
@@ -3971,6 +4084,28 @@ class SiteBrowserTests(unittest.TestCase):
         self.site.like({"id": inside[1]["id"]})
         self.assertIn("Уже скачано", self.wait(inside[1]["id"])[1])
         self.assertEqual(self.hits.count("/f/2.jpg"), 1)
+
+    def test_refused_photo_is_downloaded_when_you_like_it(self):
+        db, folder = self.app.store.db, Path(self.app.db_path).parent / "refused"
+        folder.mkdir()
+        rows = [("p.jpg", "/f/2.jpg", "photo", "wow", 10.0), ("v.jpg", "/one/7/", "frame", "like", 9.0)]
+        (folder / "list.jsonl").write_text("".join(json.dumps(
+            {"f": name, "url": self.home + url, "page": self.home + "/gallery/c/", "score": 3.0, "kind": kind}) + "\n"
+            for name, url, kind, *_ in rows), encoding="utf-8")
+        for name, *_ in rows:
+            make_photo(folder / name, 0.5, 5)
+        self.panel.low_queue = []
+        for name, url, kind, answer, score in rows:
+            item = next(r for r in self.panel.refused_rows() if r["f"] == name)
+            number = self.panel.recent_add({"path": item["path"], "score": 3.0, "refused": item, "dhash": None})["id"]
+            got = self.site.low({"id": number, "answer": answer})
+            self.assertEqual(got["state"], "wait")
+            self.assertEqual(self.wait(got["tile"])[0], "ok")
+            self.assertEqual(db.execute("SELECT score,origin FROM ratings ORDER BY ts DESC,score LIMIT 1").fetchone()[1], "manual")
+            self.assertIn((score,), db.execute("SELECT score FROM ratings").fetchall())
+        self.assertEqual(sorted(h for h in self.hits if h.startswith("/f/")), ["/f/2.jpg", "/f/7.jpg"])
+        self.assertEqual(self.panel.refused_rows(), [])          # разобрано: второй раз не показываем
+        self.assertEqual(self.site.low({"id": 10**9})["state"], "")
 
     def test_cancelled_photo_can_be_liked_again(self):
         first = self.site.show({"url": self.home + "/tags/beach/"})["items"][0]

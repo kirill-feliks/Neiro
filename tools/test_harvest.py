@@ -9,6 +9,7 @@ import re
 import time
 import contextlib
 import importlib.util
+import functools
 import io
 import random
 import tempfile
@@ -945,6 +946,173 @@ class TasteGateTests(unittest.TestCase):
             self.assertEqual(len(list((Path(tmp) / "Harvest").rglob("*.jpg"))), 3)
 
 
+class SmartCrawlTests(unittest.TestCase):
+    """Сборщик с моделью: лучшие галереи первыми, скучные бросает, забракованное показывает, смотрит параллельно сети."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.hits, cls.pause = [], [0.0]
+        hits, pause = cls.hits, cls.pause
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                kind, body, code = "text/html", b"", 200
+                name = re.match(r"/(f|s)/(\d+)_(\d+)\.jpg$", self.path)
+                if name:
+                    time.sleep(pause[0])
+                    kind, body = "image/jpeg", cls.photo(int(name[2]), int(name[3]), name[1] == "s")
+                elif self.path == "/tags/":
+                    body = b'<a href="/tag/x/">Beach</a> <a href="/tag/y/">Red Car</a>'
+                elif self.path == "/tag/x/":
+                    body = "".join(f'<a href="/gallery/{i}/"><img src="/s/{i}_0.jpg"></a>' for i in range(8)).encode()
+                elif self.path.startswith("/gallery/"):
+                    g = self.path.split("/")[2]
+                    body = ('<a href="/tag/red-car/">Red car</a>' + "".join(
+                        f'<a href="/f/{g}_{i}.jpg"><img src="/s/{g}_{i}.jpg"></a>' for i in range(1, 11))).encode()
+                else:
+                    code = 404
+                self.send_response(code)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.server.daemon_threads = True
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    # яркость красного = балл: обложка (кадр 0) и кадры галереи. Галерея 2 обманывает обложкой.
+    COVERS = [3, 6, 9, 3, 7, 9, 3, 8]
+    FRAMES = [9, 9, 2, 9, 9, 9, 9, 9]
+
+    @classmethod
+    @functools.lru_cache(maxsize=None)
+    def photo(cls, gallery, frame, small):
+        rnd = random.Random(gallery * 100 + frame)
+        value = cls.FRAMES[gallery] if frame else cls.COVERS[gallery]
+        img = Image.new("RGB", (7, 7))
+        img.putdata([(value * 25, rnd.randrange(256), rnd.randrange(256)) for _ in range(49)])
+        img = img.resize((640, 700), Image.Resampling.BICUBIC)
+        if small:
+            img.thumbnail((200, 220))
+        out = io.BytesIO()
+        img.save(out, "JPEG", quality=92)
+        return out.getvalue()
+
+    def taste(self, tmp, slow=0.0):
+        judge = RedJudge()
+
+        def score(data, keep=True):
+            time.sleep(slow)
+            with Image.open(io.BytesIO(data)) as img:
+                red = img.convert("RGB").resize((1, 1), Image.Resampling.BOX).getpixel((0, 0))[0]
+            judge.last = {"red": red}
+            return red / 25
+        judge.score = score
+        return H.Taste(judge, 6.5, 0, H.Rejected(Path(tmp) / "refused"))
+
+    def collect(self, tmp, taste, **kw):
+        self.hits.clear()
+        options = {"max_photos": 100, "delay": 0, "min_side": 300, "min_bytes": 1000, "allow_local": True, "tags": True,
+                   "log": lambda *_: None, "exact_tag": True, "per_tag": 0, "max_tags": 0, "shared": H.RunShared(),
+                   "workers": 2, "taste": taste, **kw}
+        return H.harvest(self.base + "/tag/x/", Path(tmp) / "site", **options)
+
+    def rejected(self, tmp):
+        return [json.loads(line) for line in (Path(tmp) / "refused" / "list.jsonl").read_text("utf-8").splitlines()]
+
+    def test_best_covers_first_and_a_boring_gallery_is_left(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stats = self.collect(tmp, self.taste(tmp))
+            opened = [h for h in dict.fromkeys(self.hits) if h.startswith("/gallery/")]
+            self.assertEqual(set(opened[:2]), {"/gallery/2/", "/gallery/5/"})    # обложки на 9 баллов
+            self.assertEqual(stats["saved"], 4 * 10)     # галереи 1, 4, 5 и 7; у 2 хороша только обложка
+
+    def test_two_galleries_of_a_tag_are_the_best_two(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.collect(tmp, self.taste(tmp), per_tag=2)
+            opened = {h for h in self.hits if h.startswith("/gallery/")}
+            self.assertEqual(opened, {"/gallery/2/", "/gallery/5/"})
+
+    def test_refused_photos_can_be_looked_through_later(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.collect(tmp, self.taste(tmp))
+            rows = self.rejected(tmp)
+            self.assertTrue({"gallery", "photo"} <= {r["kind"] for r in rows}, rows)
+            self.assertTrue(all((Path(tmp) / "refused" / r["f"]).is_file() and r["url"].startswith("http") for r in rows))
+            boring = [r for r in rows if "/f/2_" in r["url"]]
+            self.assertEqual(len(boring), H.BORING)      # шесть кадров мимо: остальные четыре уже не смотрим
+            with mock.patch.object(H.Rejected, "KEEP", 3):
+                H.Rejected(Path(tmp) / "refused")
+            self.assertEqual(len(self.rejected(tmp)), 3)
+            self.assertEqual(len(list((Path(tmp) / "refused").glob("*.jpg"))), 3)
+
+    def test_model_looks_while_the_site_is_loading(self):
+        self.addCleanup(self.pause.__setitem__, 0, 0.0)
+        self.pause[0] = 0.15
+        for g in range(8):
+            for i in range(11):
+                self.photo(g, i, True), self.photo(g, i, False)      # чтобы мерить сборщик, а не рисование
+        spent = []
+        for early in (0, H.Taste.EARLY):
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(H.Taste, "EARLY", early):
+                started = time.monotonic()
+                self.assertEqual(self.collect(tmp, self.taste(tmp, 0.1), max_photos=15, workers=4)["saved"], 15)
+                spent.append(time.monotonic() - started)
+        self.assertLess(spent[1], spent[0] * 0.9, spent)
+
+    def test_each_thread_keeps_the_vector_of_its_own_photo(self):
+        kept = []
+        judge = RedJudge()
+        judge.score = lambda data, keep=True: setattr(judge, "last", data) or 9.0
+        judge.keep = lambda: kept.append(judge.last)
+        taste = H.Taste(judge, 6, 4)
+        looked, go = threading.Event(), threading.Event()
+
+        def other():
+            taste.look(b"first")
+            looked.set()
+            go.wait(5)
+            taste.saved()
+        thread = threading.Thread(target=other)
+        thread.start()
+        looked.wait(5)
+        taste.look(b"second")
+        go.set()
+        thread.join()
+        taste.saved()
+        self.assertEqual(kept, [b"first", b"second"])
+
+    def test_near_misses_are_looked_at_again_sooner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            seen = H.Seen(out, out, True)
+            seen.add("http://a/near.jpg", "taste", 5.6, near=True)
+            seen.add("http://a/far.jpg", "taste", 2.0)
+            old = time.time() + 6 * 86400
+            with mock.patch.object(H.time, "time", return_value=old):
+                later = H.Seen(out, out, True)
+            self.assertEqual([later.why("http://a/near.jpg"), later.why("http://a/far.jpg")], ["", "taste"])
+
+    def test_addresses_of_tags_are_remembered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.collect(tmp, None)
+            links = json.loads((Path(tmp) / "site" / H.TAG_LINKS).read_text("utf-8"))
+            self.assertEqual(links["red car"], self.base + "/tag/red-car/")
+
+
 class InstantDuplicateTests(unittest.TestCase):
     """Дубли пропускаются сразу: по памяти адресов и по превью, без полного скачивания."""
 
@@ -1055,7 +1223,9 @@ class InstantDuplicateTests(unittest.TestCase):
                 stats = self.collect(Path(tmp) / "site", workers=workers)
                 self.assertNotIn("/gallery/0/", self.hits)
                 full = {h.split("?")[0] for h in self.hits if h.startswith("/f/")}
-                self.assertFalse([h for h in full if h.startswith("/f/1_")])         # три дубля подряд: галерея ваша
+                if workers == 1:                         # с загрузкой наперёд пара лишних кадров могла успеть начаться
+                    self.assertFalse([h for h in full if h.startswith("/f/1_")])     # три дубля подряд: галерея ваша
+                self.assertFalse(full & {"/f/1_1.jpg", "/f/1_2.jpg", "/f/1_3.jpg"})
                 self.assertNotIn("/f/2_2.jpg", full)
                 self.assertIn("/f/2_3.jpg", full)
                 self.assertEqual(stats["saved"], 5 + 5 * 6)
