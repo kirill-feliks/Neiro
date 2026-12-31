@@ -2547,6 +2547,7 @@ class PhoneVectorTests(unittest.TestCase):
     def reset():
         APP.EMB_VECS.clear()
         APP.PHONE_VECS.clear()
+        APP.CENTER_VECS.clear()
         APP._EMB_COUNT[0] = APP._PHONE_COUNT[0] = -1
 
     def index(self, **kw):
@@ -2603,6 +2604,45 @@ class PhoneVectorTests(unittest.TestCase):
         with silence():
             APP.train(store, quick=True, verbose=False)
         self.assertEqual(APP.phone_view(store), "whole")                         # быстрое обучение вид не меняет
+
+    def test_photos_not_yet_seen_whole_keep_the_opinion_of_the_old_view(self):
+        store = self.compared(False)                             # сначала модель на прежнем взгляде
+        before = APP.load_model(store)
+        self.assertTrue(before.d.get("emb2"))
+        code = store.db.execute("SELECT dhash FROM phone_vectors WHERE dhash NOT IN (SELECT value FROM json_each(?)) LIMIT 1",
+                                (json.dumps((before.d["emb2"].get("kern") or {}).get("marks", [])),)).fetchone()
+        code = (code or store.db.execute("SELECT dhash FROM phone_vectors LIMIT 1").fetchone())[0]
+        feats = APP.unpack(store.db.execute("SELECT feats FROM ratings WHERE dhash=?", (code,)).fetchone()[0])
+        head = before.phone_score(int(code, 16))
+        with store.db:                                           # целиком это фото ещё не посмотрено
+            store.db.execute("DELETE FROM whole_vectors WHERE dhash=?", (code,))
+        store.put("view_check", {"center": .7, "whole": .8, "n": 500, "rated": 500, "win": True, "ts": 1})
+        with mock.patch.multiple(APP, VIEW_FROM=100), silence():
+            APP.train(store, verbose=False)
+        model = APP.load_model(store)
+        self.assertEqual((APP.phone_view(store), model.d["emb2old"]), ("whole", before.d["emb2"]))
+        self.assertNotIn(int(code, 16), APP.PHONE_VECS)
+        self.assertTrue(model.sees(int(code, 16)))
+        base, share = model.predict(feats)[0], before.d["emb2"]["share"]
+        self.assertAlmostEqual(model.predict(feats, int(code, 16))[0], APP.clamp((1 - share) * base + share * head), places=3)
+        self.assertAlmostEqual(model.predict_many([feats], [int(code, 16)])[0][0], model.predict(feats, int(code, 16))[0], places=3)
+        with silence():
+            APP.train(store, quick=True, verbose=False)          # следующее обучение прежнего судью не теряет
+        self.assertEqual(APP.load_model(store).d["emb2old"], before.d["emb2"])
+
+    def test_after_a_win_all_rated_photos_are_looked_at_before_the_switch(self):
+        store = self.app.store
+        train_on_gallery(self.app, 20)
+        with mock.patch.multiple(APP, VIEW_FROM=10, view_spare=lambda s: 0), silence():
+            store.put("view_check", {"center": .7, "whole": .8, "n": 9, "rated": 20, "win": True, "ts": 1})
+            left = APP.view_targets(store)
+            rated = {r[0] for r in store.db.execute("SELECT dhash FROM ratings")}
+            self.assertTrue(rated <= set(left))
+            self.assertIn(f"осталось {len(left)}", APP.view_line(store))
+            self.assertEqual(APP.choose_view(store, [], [], [], [], [], []), "center")
+            self.index()
+            self.assertTrue(store.get("view_ready"))
+            self.assertEqual(APP.choose_view(store, [], [], [], [], [], []), "whole")
 
     def test_new_view_that_does_not_help_is_dropped(self):
         store = self.compared(False)

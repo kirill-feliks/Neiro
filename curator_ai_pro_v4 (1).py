@@ -998,6 +998,10 @@ class Model:
             if opinion is not None:
                 share = self.d[key]["share"]
                 return clamp((1 - share) * score + share * opinion), doubt
+        old = self.d.get("emb2old")
+        opinion = self._heads(old, "old", CENTER_VECS, [dhash])[0] if old and dhash is not None else None
+        if opinion is not None:
+            return clamp((1 - old["share"]) * score + old["share"] * opinion), doubt
         return score, doubt
 
     def predict_many(self, feats, hashes):
@@ -1030,13 +1034,16 @@ class Model:
         for key, vectors in (("emb", EMB_VECS), ("emb2", PHONE_VECS)):
             if (d.get(key) or {}).get("share"):
                 seen[key] = self._heads(d[key], key, vectors, hashes)
-        both = (d.get("emb") or {}).get("both")
+        both, old = (d.get("emb") or {}).get("both"), d.get("emb2old")
+        before = self._heads(old, "old", CENTER_VECS, hashes) if old else None
         for i in range(len(score)):
             got = [(key, own[i]) for key, own in seen.items() if own[i] is not None]
             if both and len(got) == 2:
                 share, opinion = both["share"], both["w"] * got[0][1] + (1 - both["w"]) * got[1][1]
             elif got:
                 share, opinion = d[got[0][0]]["share"], got[0][1]
+            elif before and before[i] is not None:    # целиком ещё не посмотрено: верим прежнему взгляду
+                share, opinion = old["share"], before[i]
             else:
                 continue
             score[i] = clamp((1 - share) * score[i] + share * opinion)
@@ -1071,7 +1078,8 @@ class Model:
 
     def sees(self, dhash):
         """Есть ли у прогноза мнение нейросети об этом фото."""
-        return bool(self.d.get("emb") and dhash in EMB_VECS or self.d.get("emb2") and dhash in PHONE_VECS)
+        return bool(self.d.get("emb") and dhash in EMB_VECS or self.d.get("emb2") and dhash in PHONE_VECS
+                    or self.d.get("emb2old") and dhash in CENTER_VECS)
 
     def _predict_base(self, feats):
         d = self.d
@@ -1122,6 +1130,10 @@ def load_model(store):
             phone_vectors(store, data.get("view") or "center")
         except Exception:
             pass
+    try:
+        center_vectors(store, data or {})
+    except Exception:
+        pass
     return Model(data) if data and data.get("ver") == FEATURE_VERSION else None
 
 
@@ -1338,6 +1350,7 @@ def emb_vectors(store):
 
 PHONE_VECS: dict = {}            # отпечаток фото (int) → вектор MobileCLIP, посчитанный на телефоне
 _PHONE_COUNT = [-1]
+CENTER_VECS: dict = {}           # прежний взгляд (средний квадрат) для фото, которые целиком ещё не посмотрены
 
 
 # Как нейросеть телефона видит фото. center: только средний квадрат (у вертикального фото треть кадра, голова или ноги,
@@ -1444,31 +1457,51 @@ def phone_vector_targets(store):
     return rated, rest
 
 
+def center_vectors(store, data):
+    """После перехода на «фото целиком»: векторы прежнего взгляда там, где новых ещё нет. Иначе тысячи уже просмотренных фото
+    разом остались бы без мнения нейросети. Держим и образцы, по которым прежний судья сравнивает."""
+    old = data.get("emb2old")
+    if not old:
+        CENTER_VECS.clear()
+    elif not CENTER_VECS:
+        marks = {int(h, 16) for h in (old.get("kern") or {}).get("marks", ())}
+        CENTER_VECS.update((h, vec) for h, vec in read_vectors(store, "center").items() if h in marks or h not in PHONE_VECS)
+    return CENTER_VECS
+
+
+def view_spare(store):
+    """Сколько фото можно не досмотреть перед переходом: новые оценки идут всё время, ждать каждую незачем."""
+    return max(50, store.db.execute("SELECT COUNT(DISTINCT dhash) FROM ratings").fetchone()[0] // 20)
+
+
 def view_targets(store):
     """Что посмотреть целиком для проверки: выборка оценённых и лучшие новые. Пусто: проверка закончена или не нужна."""
     db, check = store.db, store.get("view_check") or {}
     total = db.execute("SELECT COUNT(DISTINCT dhash) FROM ratings WHERE dhash!=''").fetchone()[0]
-    if phone_view(store) == "whole" or total < VIEW_FROM or check and total < check["rated"] * 1.5:
+    won = bool(check.get("win"))
+    if phone_view(store) == "whole" or total < VIEW_FROM or check and not won and total < check["rated"] * 1.5:
         return {}
     done = {r[0] for r in db.execute("SELECT dhash FROM whole_vectors")}
-    out, all_rated = rated_for_vectors(store, done, everything=False)
+    out, all_rated = rated_for_vectors(store, done, everything=won)
     scores, known = load_scores(store), {}
     for hsh, path in db.execute("SELECT dhash,path FROM photos WHERE feats IS NOT NULL AND dhash!=''"):
         if path in scores and hsh not in all_rated:
             known.setdefault(hsh, []).append(path)
-    top = sorted(known, key=lambda h: -max(scores[p][0] for p in known[h]))[:VIEW_TOP]
+    top = sorted(known, key=lambda h: -max(scores[p][0] for p in known[h]))[:PHONE_TOP if won else VIEW_TOP]
     return {**out, **{h: known[h] for h in top if h not in done}}
 
 
 def choose_view(store, samples, y, wt, folds, used, final, verbose=False):
     """Каким видом учиться: сравниваем оба вслепую на одних и тех же ваших оценках."""
     view = phone_view(store)
+    check = store.get("view_check") or {}
+    if check.get("win") and view != "whole":               # победа уже есть: переходим, когда досмотрены ваши оценки
+        return "whole" if len(view_targets(store)) <= view_spare(store) else view
     if view == "whole" or view_targets(store):
         return view
     total = store.db.execute("SELECT COUNT(DISTINCT dhash) FROM ratings WHERE dhash!=''").fetchone()[0]
-    check = store.get("view_check") or {}
-    if check and total < check["rated"] * 1.5:            # уже проверяли (победу помним: обучение могло прерваться)
-        return "whole" if check["win"] else view
+    if check and total < check["rated"] * 1.5:            # уже проверяли, не помогло
+        return view
     whole = read_vectors(store, "whole")
     center = read_vectors(store, "center")
     ids = [i for i, smp in enumerate(samples) if smp[3] in whole and smp[3] in center]
@@ -1487,6 +1520,9 @@ def choose_view(store, samples, y, wt, folds, used, final, verbose=False):
     if verbose:
         print(f"  фото целиком: {found['whole'][1]:.1%}, только центр: {found['center'][1]:.1%} "
               f"(на {len(ids)} оценках)", flush=True)
+    if win and len(view_targets(store)) > view_spare(store):
+        store.put("view_new", "look")                     # сравнивали на выборке; учиться целиком пока почти не на чем
+        return view
     return "whole" if win else view
 
 
@@ -1496,6 +1532,9 @@ def view_line(store):
     if phone_view(store) == "whole":
         return ("👁 Нейросеть смотрит фото целиком, а не только середину" + (
             f": на ваших оценках {check['center']:.1%} → {check['whole']:.1%}." if check else "."))
+    if check and check["win"]:
+        return (f"👁 Фото целиком нейросеть понимает лучше, чем середину: {check['center']:.1%} → {check['whole']:.1%} на ваших "
+                f"оценках. Досматриваю так остальные, осталось {len(view_targets(store))}, потом перейду сама.")
     if check and check["whole"] == check["center"] == 0.5:      # нейросеть вкуса не добавляет ни так, ни так
         return ""
     if check:
@@ -2446,6 +2485,11 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
             print(yellow(f"  проверка верхушки пропущена: {str(exc)[:80]}"))
     if not save:
         return Model(data)
+    before = store.get("model") or {}
+    if view == "whole":                           # прежний судья остаётся для фото, которые целиком ещё не посмотрены
+        old = before.get("emb2old") or ((before.get("emb2") or {}) if (before.get("view") or "center") == "center" else {})
+        if old and not old.get("near"):
+            data["emb2old"] = old
     if view != phone_view(store):                 # у нового взгляда своя очередь на просмотр
         store.put("view_new", True)
     save_model(store, data)
@@ -6714,10 +6758,11 @@ class Panel:
             self.app.store.put("phone_vec", None)
         elif self.job_act in ("train", "train-quick", "self", "scores") and not failed:
             self.smart_set(need_scores=False, scores_ts=time.time())
-            if self.app.store.get("view_new"):    # модель перешла на «фото целиком»: досмотреть так и остальные
+            moved = self.app.store.get("view_new")
+            if moved:                             # новый взгляд победил или уже включён: досмотреть целиком остальные
                 self.app.store.put("view_new", None)
                 self.app.store.put("phone_vec", None)
-                self.smart_set(sighted=False, vision_next=0)
+                self.smart_set(vision_next=0, **({} if moved == "look" else {"sighted": False}))
             self.auto_sweep()
         elif self.job_act == "take":
             found = not failed and (self.app.store.get("take_done") or {}).get("n")
