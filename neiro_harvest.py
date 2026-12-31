@@ -785,11 +785,14 @@ class Taste:
 
     Модель и нейросеть берутся из панели (файл настроек от неё). Одна на все потоки, смотрит по одному фото."""
     THUMB_SLACK, COVER_SLACK = 1.0, 1.5  # превью мелкое, а обложка говорит о галерее лишь примерно: к ним мягче
-    TRY = 0.05                           # доля средних фото, которые берём на пробу: иначе модель не узнает об ошибках
+    # Доля скачанного, которую берём на пробу чуть ниже порога (до 1 балла). Без проб модель видит только то, в чём и так
+    # уверена, и за неделю глупеет: проверено на 32 вкусах, 🔥 в топе 35% без проб и 42% с ними за те же 6 дней.
+    TRY, TRY_BAND, TRY_START = 0.3, 1.0, 5
 
     def __init__(self, judge, gate: float, floor: float):
         self.judge, self.gate, self.floor = judge, gate, floor
         self.lock = threading.Lock()
+        self.good = self.tries = 0
 
     @classmethod
     def load(cls, path):
@@ -801,17 +804,24 @@ class Taste:
         spec.loader.exec_module(module)
         return cls(module.Judge(conf), float(conf["gate"]), float(conf.get("floor") or 0))
 
-    def look(self, data: bytes, key: str, slack: float = 0.0):
+    def look(self, data: bytes, slack: float = 0.0):
         """(брать ли, балл). Не удалось оценить: берём, пусть решает человек."""
         try:
             with self.lock:
                 score = self.judge.score(data, keep=not slack)
         except Exception:
             return True, None
-        if score >= self.gate - slack:
-            return True, score
-        lucky = int(hashlib.sha256(key.encode()).hexdigest()[:8], 16) / 0xffffffff < self.TRY
-        return score >= self.floor and lucky, score
+        if slack:                              # превью: решает полное фото, здесь отсекаем только явно слабое
+            return score >= self.gate - slack, score
+        with self.lock:
+            if score >= self.gate:
+                self.good += 1
+                return True, score
+            if (score >= max(self.floor, self.gate - self.TRY_BAND)
+                    and self.tries < self.TRY_START + self.good * self.TRY / (1 - self.TRY)):
+                self.tries += 1
+                return True, score
+        return False, score
 
     def saved(self):
         """Последнее оценённое фото сохранено: его вектор пригодится панели, второй раз смотреть не придётся."""
@@ -1226,7 +1236,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             note_dup(root)
             return False
         stats["looked"] += 1
-        good, score = taste.look(data, url, slack)
+        good, score = taste.look(data, slack)
         if not good:
             seen.add(url, "taste", score)
             tasteless.add(root)
@@ -1704,7 +1714,7 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
     score = None
     if taste is not None:                          # главный вопрос: понравится ли вам. Нет: файл не сохраняем
         stats["looked"] += 1
-        good, score = taste.look(data, url)
+        good, score = taste.look(data)
         if not good:
             remember(url, "taste", score)
             stats["refused"] += 1
@@ -1912,10 +1922,17 @@ def main(argv=None) -> int:
     parser.add_argument("--out-json", help="куда записать список тегов (для --list-tags)")
     parser.add_argument("--shares", help="файл JSON {ссылка: сколько фото}: своё число для каждой ссылки вместо --max")
     parser.add_argument("--judge", help="файл JSON от панели: качать только то, что понравится по мнению вашей модели")
+    parser.add_argument("--judge-test", help="проверить отбор на одном фото и выйти (для панели)")
     parser.add_argument("--known", help="файл с отпечатками фото вашей галереи (по одному в строке): "
                                          "такие фото не скачиваются повторно")
     parser.add_argument("--allow-local", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.judge_test:                       # тот же путь, что при настоящем сборе: модель, нейросеть, оценка
+        judge, data = Taste.load(args.judge).judge, Path(args.judge_test).read_bytes()
+        judge.score(data)
+        started = time.time()
+        print(json.dumps({"score": round(judge.score(data), 2), "seconds": round(time.time() - started, 2)}))
+        return 0
     links = read_links(args)
     if args.list_tags:
         return run_list_tags(links, args)
@@ -1967,18 +1984,20 @@ def main(argv=None) -> int:
             pid_file.write_text(str(os.getpid()), encoding="utf-8")
         except OSError:
             pid_file = None
-    taste = None
+    taste, taste_error = None, ""
     if args.judge:
         try:
             taste = Taste.load(args.judge)
             print(f"Модель смотрит фото до скачивания: беру только с баллом от {taste.gate:g}.", flush=True)
         except Exception as exc:               # без отбора лучше, чем совсем без фото
-            print(f"Отбор по вкусу не запустился, качаю без него: {str(exc)[:200]}", flush=True)
+            taste_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+            print(f"Отбор по вкусу не запустился, качаю без него: {taste_error}", flush=True)
     shared = RunShared()                       # одна память на все потоки этого запуска
     total = {"saved": 0, "errors": 0}
     lock = threading.Lock()
     live = {"started": time.time(), "speed": args.speed, "target": sum(shares.get(url, args.max) for url in links),
-            "links": len(links), "sites": {}, "done": False, "pid": os.getpid(), "taste": taste.gate if taste else 0}
+            "links": len(links), "sites": {}, "done": False, "pid": os.getpid(), "taste": taste.gate if taste else 0,
+            "taste_error": taste_error}
 
     def write_live():
         if not args.stats:

@@ -911,17 +911,26 @@ class TasteGateTests(unittest.TestCase):
                 self.assertFalse([h for h in self.hits if h[:3] in ("/c/", "/s/", "/f/") and int(re.findall(r"\d+", h)[0]) % 2])
 
     def test_search_stops_when_nothing_fits_the_taste(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(RedJudge, "score", return_value=5.0), \
-                mock.patch.object(H.Taste, "TRY", 0):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(RedJudge, "score", return_value=5.0):
             stats = self.collect(Path(tmp), H.Taste(RedJudge(), 9, 4))
             self.assertEqual((stats["saved"], stats["looked"]), (0, 8))
-        with mock.patch.object(H.Taste, "TRY", 1):                               # средние иногда берём на пробу, мусор нет
-            taste = H.Taste(RedJudge(), 9.5, 4)
-            taste.judge.score = lambda data, keep=True: 5.0
-            self.assertTrue(taste.look(b"", "a")[0])
-            taste.judge.score = lambda data, keep=True: 3.9
-            self.assertFalse(taste.look(b"", "a")[0])
-        self.assertEqual(H.Taste(RedJudge(), 9, 4).look(b"broken", "a"), (True, None))    # не смогла оценить: берём
+        self.assertEqual(H.Taste(RedJudge(), 9, 4).look(b"broken"), (True, None))    # не смогла оценить: берём
+
+    def test_a_third_of_downloads_are_trials_just_below_the_gate(self):
+        taste = H.Taste(RedJudge(), 6, 4)
+        rnd = random.Random(2)
+        taken = []
+        for _ in range(4000):
+            score = rnd.uniform(0, 8)
+            taste.judge.score = lambda data, keep=True, score=score: score
+            if taste.look(b"")[0]:
+                taken.append(score)
+        self.assertTrue(all(score >= 5 for score in taken))
+        self.assertAlmostEqual(sum(score < 6 for score in taken) / len(taken), 0.3, delta=0.03)
+        poor = H.Taste(RedJudge(), 6, 4)                 # вкусного нет совсем: пробы не превращаются в поток середнячков
+        poor.judge.score = lambda data, keep=True: 5.5
+        self.assertEqual(sum(poor.look(b"")[0] for _ in range(100)), H.Taste.TRY_START)
+        self.assertEqual([poor.look(b"", 1.0)[0], H.Taste(poor.judge, 7, 4).look(b"", 1.0)[0]], [True, False])
 
     def test_harvest_goes_on_without_a_working_judge(self):
         with tempfile.TemporaryDirectory() as tmp:

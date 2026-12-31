@@ -5058,6 +5058,8 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <button id="f_open" style="width:100%;margin-top:8px">🆕 Новые фото: посмотреть и оценить</button>
 <button id="k_open" style="width:100%;margin-top:8px">🧹 Уборка папки: убрать лишнее, оставить топ</button>
 <button id="d_open" style="width:100%;margin-top:8px">📥 Скачанные фото</button>
+<button id="r_open" style="width:100%;margin-top:8px">✅ Проверка: всё ли готово и работает</button>
+<div id="r_box" style="display:none;margin:8px 2px;color:#c9d3ea;font-size:14px"></div>
 <button id="c_open" style="width:100%;margin-top:8px">🔍 Перепроверить мои оценки (делает умнее)</button></div>
 <div class="row one"><button id="auto_mode" class="yes">🔁 Авто-цикл: вы оцениваете, остальное сама</button></div>
 <div class="row one"><button id="autotrain_btn">🤖 Автообучение…</button></div>
@@ -5515,6 +5517,13 @@ $('t_open').onclick=()=>freshOpen('top');$('f_open').onclick=()=>freshOpen('');$
 $('f_save').onclick=async()=>{const b=$('f_save');b.disabled=true;try{const r=await api('/topsave',{ids:freshIds});$('f_info').textContent=r.msg;$('fgrid').scrollTop=0}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{b.disabled=false}};
 $('f_close').onclick=()=>{$('fgrid').style.display='none';call('/next',{mode})};
 $('fgrid').addEventListener('scroll',()=>{const g=$('fgrid');if(g.scrollTop+g.clientHeight>g.scrollHeight-900)freshGo(false)});
+const readyMarks={ok:'✅',warn:'⚠️',bad:'❌',wait:'⏳'};let readyRun=0;
+async function readyGo(start){const run=start?++readyRun:readyRun,box=$('r_box');try{const r=await api('/ready',{start});if(run!==readyRun)return;box.textContent='';
+  const h=document.createElement('b');h.textContent=r.title||r.msg||'';box.appendChild(h);
+  for(const x of r.rows||[]){const d=document.createElement('div');d.style.margin='6px 0';d.textContent=readyMarks[x.mark]+' '+x.name+': '+x.text;
+   if(x.todo){const t=document.createElement('div');t.style.color='#93a0bb';t.textContent='→ '+x.todo;d.appendChild(t)}box.appendChild(d)}
+  if(r.wait)setTimeout(()=>{if(run===readyRun&&box.style.display!=='none')readyGo(false)},2000)}catch(e){box.textContent='Ошибка связи. Повторите.'}}
+$('r_open').onclick=()=>{const b=$('r_box');if(b.style.display!=='none'){b.style.display='none';return}b.style.display='block';b.textContent='Проверяю…';readyGo(true)};
 let savedNext=0,savedBusy=false;
 async function savedGo(first){if(savedBusy||savedNext===null)return;savedBusy=true;try{const r=await api('/saved',{from:savedNext});savedNext=r.next;
   if(first)$('d_cells').textContent='';r.items.forEach(id=>{const d=document.createElement('div'),im=document.createElement('img');im.loading='lazy';im.src='/img?t='+T+'&id='+id+'&s=360';d.appendChild(im);
@@ -5667,7 +5676,7 @@ class Panel:
         self.tag_list, self.tags_rev = [], 0
         self.after_harvest = False
         self.thumbs_proc, self.thumbs_out = None, None
-        self.harvest_last = ""
+        self.harvest_last, self.judge_test = "", None
         self._tag_cache = None
         self.grid_items, self.grid_serial, self.grid_done = {}, 1000000, []
         self.smart_on, self.smart_note = bool(app.store.get("smart_on", False)), ""
@@ -7418,6 +7427,8 @@ class Panel:
             minutes = (target - saved) / rate
             text += f" · до цели ≈{minutes:.0f} мин" if minutes < 120 else f" · до цели ≈{minutes / 60:.1f} ч"
         text += f" · дублей {dups} · ошибок {errors}"
+        if live.get("taste_error"):
+            text += f" · ⚠ отбор по вкусу не запустился: {live['taste_error'][:120]}"
         skipped = sum(v.get("skipped", 0) for v in sites.values())
         if skipped:
             text += f" · знакомых пропущено сразу {skipped}"
@@ -7874,6 +7885,106 @@ class Panel:
             else:
                 shown.append(tag)
         return "теги: " + ", ".join(shown)
+
+    def ready_check(self, data):
+        """«Проверка готовности»: всё ли работает на этом телефоне и что сделать, если нет. Отбор проверяется по-настоящему,
+        отдельным процессом, как при сборе; пока он идёт, страница спрашивает ещё раз (wait)."""
+        store, state, settings = self.app.store, self.smart_get(), self.smart_settings()
+        folder = Path(self.app.db_path).parent
+        rows, one = [], lambda sql, *a: store.db.execute(sql, a).fetchone()[0]
+
+        def add(mark, name, text, todo=""):
+            rows.append({"mark": mark, "name": name, "text": text, "todo": todo})
+        model = self.model.d if self.model else {}
+        metrics = model.get("metrics") or {}
+        total = one("SELECT COUNT(DISTINCT dhash) FROM ratings")
+        bad = one("SELECT COUNT(DISTINCT dhash) FROM ratings WHERE score<=?", STRONG_MINUS)
+        gold = one("SELECT COUNT(DISTINCT dhash) FROM ratings WHERE score>=?", GOLD_LINE)
+        if not model:
+            add("bad", "Модель", "ещё не обучена", "Оцените хотя бы 30 фото (и 👍, и 👎): первую модель панель обучит сама.")
+        elif model.get("rev", 0) < MODEL_REV:
+            add("warn", "Модель", "обучена прошлой версией программы", "Нажмите «🧠 Обучить» или включите автопилот: он переучит сам.")
+        else:
+            pairs = metrics.get("pairs", 0)
+            add("ok" if pairs >= FLOOR_PAIRS else "warn", "Модель", f"угадывает {pairs:.0%} пар, оценок {total}",
+                "" if pairs >= FLOOR_PAIRS else f"Для отбора нужно {FLOOR_PAIRS:.0%}: сделайте несколько уроков.")
+        add("ok" if gold >= GOLD_MIN else "warn", "Эталоны 🔥", f"{gold} из {GOLD_MIN}",
+            "" if gold >= GOLD_MIN else "Самым сочным ставьте 🔥 вместо 👍: включится судья, который ищет «10 из 10».")
+        if total >= 100:
+            share = bad / total
+            add("ok" if share >= 0.15 else "warn", "Дизлайки", f"{share:.0%} оценок",
+                "" if share >= 0.15 else "Мало 👎: модель плохо знает, что вам не нравится. Делайте «🎓 Урок» и «🎯 Спорные».")
+        seen = one("SELECT COUNT(DISTINCT r.dhash) FROM ratings r WHERE r.dhash IN (SELECT dhash FROM phone_vectors WHERE length(vec)>0) "
+                   "OR r.dhash IN (SELECT dhash FROM photo_vectors WHERE length(vec)>0)")
+        need = min(total, max(VEC_RATED, total * 2 // 5))
+        if state.get("vision_error"):
+            add("bad", "Нейросеть", "не работает: " + state["vision_error"][:160], "Пришлите мне этот текст.")
+        else:
+            add("ok" if model.get("emb") or model.get("emb2") else "warn", "Нейросеть",
+                f"посмотрела {seen} из {total} оценённых" + ("" if model.get("emb") or model.get("emb2") else ", в прогнозе пока не участвует"),
+                "" if model.get("emb") or model.get("emb2") else
+                ("Включите автопилот или «🌙 Ночная учёба»: досмотрит и переобучится." if seen < need else "Нажмите «🧠 Обучить»."))
+        conf, wait = self.judge_conf(folder), False
+        if not settings["gate"]:
+            add("warn", "Отбор до скачивания", "выключен", "В «⚙ Настройки поиска» поставьте «Скачивать только фото с баллом от»: 6.")
+        elif conf is None:
+            add("warn", "Отбор до скачивания", "пока не включится: модель слабая или нейросеть недоступна", "Сначала исправьте строки выше.")
+        else:
+            if data.get("start"):
+                self.judge_test = None
+            if self.judge_test is None:
+                self.judge_test = {}
+                path = next((p for (p,) in store.db.execute("SELECT path FROM photos WHERE feats IS NOT NULL ORDER BY mtime DESC LIMIT 50")
+                             if Path(p).is_file()), None)
+                threading.Thread(target=self.run_judge_test, args=(conf, folder, path, self.judge_test), daemon=True).start()
+            test = self.judge_test
+            if not test:
+                wait = True
+                add("wait", "Отбор до скачивания", "проверяю, это до минуты…")
+            elif "score" in test:
+                add("ok", "Отбор до скачивания", f"работает: {test['seconds']:.1f} с на фото, качает от {settings['gate']} баллов")
+            else:
+                add("bad", "Отбор до скачивания", test["error"], "Пришлите мне этот текст. Без отбора сборщик качает всё подряд.")
+        links = settings["links"].count("http") or len(self.tag_list) or len(self.favourite_links())
+        add("ok" if links else "bad", "Где искать", f"ссылок и тегов: {links}" if links else "ссылок нет",
+            "" if links else "Вставьте ссылки в «⚙ Настройки поиска».")
+        try:
+            live = json.loads((folder / "harvest_live.json").read_text(encoding="utf-8"))
+            sites = live.get("sites") or {}
+        except (OSError, ValueError, AttributeError):
+            live, sites = {}, {}
+        empty = [name.split(":")[0] for name, v in sites.items() if not v.get("saved")]
+        if sites:
+            saved = sum(v.get("saved", 0) for v in sites.values())
+            add("ok" if saved else "warn", "Последний сбор", f"новых фото: {saved}" + (f"; ничего не дали: {', '.join(empty[:5])}" if empty else ""),
+                "Замените эти ссылки другими тегами или сайтами." if empty and live.get("done") else "")
+        on = self.smart_on and state.get("pilot")
+        add("ok" if on else "warn", "Автопилот", "включён" if on else "выключен", "" if on else "Нажмите «🤖 Автопилот».")
+        free = self.smart_free_gb()
+        add("ok" if free >= SMART_FREE_GB else "bad", "Место", f"свободно {free:.0f} ГБ",
+            "" if free >= SMART_FREE_GB else f"Нужно хотя бы {SMART_FREE_GB} ГБ: проверьте «🗑 Отсев» и удалите папку «{SWEEP_DIR}».")
+        whole = store.db.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok"
+        add("ok" if whole else "bad", "База оценок", "цела" if whole else "повреждена", "" if whole else "Не удаляйте её и напишите мне.")
+        good = sum(r["mark"] == "ok" for r in rows)
+        return {"rows": rows, "wait": wait, "title": "Проверяю…" if wait else
+                "✅ Всё готово на 100%" if good == len(rows) else f"Готово {good} из {len(rows)}. Остальное ниже:"}
+
+    @staticmethod
+    def run_judge_test(conf, folder, path, result):
+        try:
+            if path is None:
+                raise RuntimeError("в галерее нет ни одного фото для проверки")
+            file = Path(folder) / "harvest_judge_test.json"
+            file.write_text(json.dumps({**conf, "vectors": str(file) + ".vec"}, ensure_ascii=False), encoding="utf-8")
+            done = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "neiro_harvest.py"), "--judge", str(file),
+                                   "--judge-test", path], capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
+            if done.returncode:
+                raise RuntimeError((done.stderr.strip().splitlines() or [f"код {done.returncode}"])[-1][:200])
+            result.update(json.loads(done.stdout.strip().splitlines()[-1]))
+        except subprocess.TimeoutExpired:
+            result["error"] = "не ответил за 3 минуты"
+        except (OSError, ValueError, IndexError, RuntimeError) as exc:
+            result["error"] = f"не запустился: {exc}"
 
     def health_info(self):
         cache = getattr(self, "_health_cache", None)
@@ -8860,7 +8971,7 @@ def serve(app, args):
                        "/folder": panel.folder,
                        "/grid": panel.grid, "/gridsave": panel.grid_save, "/gridundo": panel.grid_undo,
                        "/best": panel.best_grid, "/bestsave": panel.best_download, "/grab": panel.grab,
-                       "/smart": panel.smart_config, "/versus": panel.versus_step, "/recent": panel.recent_photos, "/sweep": panel.sweep_list, "/sweepgo": panel.sweep_go, "/recentrate": panel.recent_rate, "/topsave": panel.top_save, "/saved": panel.saved_photos, "/recheck": panel.recheck, "/flip": panel.flip,
+                       "/smart": panel.smart_config, "/ready": panel.ready_check, "/versus": panel.versus_step, "/recent": panel.recent_photos, "/sweep": panel.sweep_list, "/sweepgo": panel.sweep_go, "/recentrate": panel.recent_rate, "/topsave": panel.top_save, "/saved": panel.saved_photos, "/recheck": panel.recheck, "/flip": panel.flip,
                        "/favtags": panel.fav_tags, "/tagfav": panel.tag_fav}
             outside = {"/site": site.show, "/sitemore": site.more, "/sitelike": site.like, "/sitestate": site.states}   # сеть: без общего замка
             actions.update(outside)

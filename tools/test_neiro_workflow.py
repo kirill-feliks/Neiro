@@ -3463,6 +3463,29 @@ class SmartModeTests(unittest.TestCase):
             self.assertTrue(page["items"] == [] and page["more"])
             self.assertTrue(panel.best_grid({"all": True})["items"])
 
+    def test_ready_check_runs_the_real_judge_and_says_what_to_fix(self):
+        panel = self.panel
+        rows = lambda got: {r["name"]: r for r in got["rows"]}
+        with mock.patch.object(APP, "FLOOR_PAIRS", 0):
+            got = panel.ready_check({"start": True})
+            self.assertTrue(got["wait"])
+            for _ in range(200):
+                if panel.judge_test:
+                    break
+                time.sleep(0.1)
+            got = panel.ready_check({"start": False})
+            self.assertFalse(got["wait"])
+            judged = rows(got)["Отбор до скачивания"]
+            self.assertEqual(judged["mark"], "ok", judged)
+            self.assertEqual(rows(got)["База оценок"]["mark"], "ok")
+            self.assertEqual(rows(got)["Где искать"]["mark"], "bad")
+            self.assertIn("Вставьте ссылки", rows(got)["Где искать"]["todo"])
+            self.assertIn("Готово", got["title"])
+            self.assertTrue(all(r["todo"] for r in got["rows"] if r["mark"] in ("bad", "warn")), got["rows"])
+        broken = {}
+        panel.run_judge_test({"panel": "/нет.py", "gate": 6}, self.root, next(self.root.rglob("*.jpg")), broken)
+        self.assertIn("не запустился", broken["error"])
+
     def test_night_can_be_stopped(self):
         self.panel.night_toggle({"hour": 6})
         self.assertTrue(self.panel.night_info()["on"])
