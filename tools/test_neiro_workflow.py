@@ -2568,6 +2568,96 @@ class PhoneVectorTests(unittest.TestCase):
         with silence():
             return APP.phone_vector_index(self.app, **kw)
 
+    def test_whole_photo_is_seen_with_head_and_legs(self):
+        import numpy as np
+        path = self.root / "tall.png"
+        tall = Image.new("RGB", (200, 400), (0, 0, 255))
+        tall.paste((255, 0, 0), (0, 350, 200, 400))                # «ноги»: вне среднего квадрата
+        tall.save(path)
+        engine = APP.VisionEngine.__new__(APP.VisionEngine)
+        engine.np = np
+        red = lambda e: float((e.load(path)[0][0] > 0.9).mean())
+        whole = APP.eye(engine, "whole")
+        self.assertEqual(whole.load(path).shape, (1, 3, 256, 256))
+        self.assertEqual(red(engine), 0.0)
+        self.assertAlmostEqual(red(whole), 0.5 * 50 / 400, delta=0.01)
+        self.assertFalse(engine.whole)
+        self.assertNotEqual(whole.MODEL_ID, engine.MODEL_ID)
+
+    def compared(self, whole_is_better):
+        """500 оценок: вкус виден только в одном из двух взглядов."""
+        import numpy as np
+        rng, store = np.random.default_rng(1), self.app.store
+        taste = rng.normal(size=512)
+        with store.db:
+            store.db.execute("DELETE FROM ratings")
+            for i in range(500):
+                good, noise, code = rng.normal(size=512), rng.normal(size=512), f"{int(rng.integers(1, 2**62)):016x}"
+                score = 9.0 if good @ taste > 0 else 1.0
+                feats = [float(v) for v in rng.normal(size=len(APP.extract(str(next(self.root.rglob("*.jpg"))))[0]))]
+                store.db.execute("INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)", (
+                    f"k{i}", code, "", score, APP.pack(feats), 1, time.time(), None, "manual", APP.FEATURE_VERSION))
+                center, whole = (noise, good) if whole_is_better else (good, noise)
+                for table, vec, name in (("phone_vectors", center, ""), ("whole_vectors", whole, "/whole")):
+                    store.db.execute(f"INSERT OR REPLACE INTO {table} VALUES(?,?,?)", (
+                        code, vec.astype("float16").tobytes(), APP.VisionEngine.MODEL_ID + name))
+        with mock.patch.multiple(APP, VIEW_FROM=100, VIEW_TOP=0), silence():
+            self.assertEqual(APP.view_targets(store), {})
+            APP.train(store, verbose=False)
+        return store
+
+    def test_new_view_is_used_only_if_it_wins_on_your_ratings(self):
+        store = self.compared(True)
+        check, model = store.get("view_check"), APP.load_model(store)
+        self.assertTrue(check["win"] and check["whole"] > check["center"] + 0.1, check)
+        self.assertEqual((APP.phone_view(store), model.d["view"], store.get("view_new")), ("whole", "whole", True))
+        self.assertGreater(model.d["metrics"]["pairs"], 0.7)
+        some = store.db.execute("SELECT dhash,vec FROM whole_vectors LIMIT 1").fetchone()
+        self.assertEqual(APP.PHONE_VECS[int(some[0], 16)].tobytes(), some[1])    # прогноз берёт те же векторы
+        self.assertIn("фото целиком", APP.model_health(self.app)["text"])
+        with silence():
+            APP.train(store, quick=True, verbose=False)
+        self.assertEqual(APP.phone_view(store), "whole")                         # быстрое обучение вид не меняет
+
+    def test_new_view_that_does_not_help_is_dropped(self):
+        store = self.compared(False)
+        self.assertFalse(store.get("view_check")["win"])
+        self.assertEqual((APP.phone_view(store), store.get("view_new")), ("center", None))
+        self.assertIn("оставил как было", APP.view_line(store))
+
+    def test_sample_for_the_new_view_waits_for_usual_work_by_day_and_goes_first_at_night(self):
+        store = self.app.store
+        train_on_gallery(self.app, 20)
+        count = lambda table: store.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        with mock.patch.multiple(APP, VIEW_FROM=10):
+            for night, first in ((False, "phone_vectors"), (True, "whole_vectors")):
+                with store.db:
+                    store.db.execute("DELETE FROM phone_vectors")
+                    store.db.execute("DELETE FROM whole_vectors")
+                store.put("night", {"stage": "look"} if night else {})
+                store.put("view_ready", None)
+                rated = len(APP.phone_vector_targets(store)[0])
+                left = iter([True] * (rated + 5))
+                with mock.patch.object(APP, "portion", return_value=lambda: next(left, False)):
+                    made, _rated, rest = self.index()
+                self.assertGreater(rest, 0)
+                self.assertGreater(count(first), rated if first == "phone_vectors" else 0)
+                self.assertEqual(count("whole_vectors") > 0, night)
+                self.assertIsNone(store.get("view_ready"))
+                self.assertEqual(self.index()[1:], (0, 0))
+                self.assertTrue(store.get("view_ready"))
+                self.assertEqual(APP.view_targets(store), {})
+
+    def test_vectors_from_the_harvester_go_to_their_own_table(self):
+        import base64
+        store, folder = self.app.store, Path(self.app.db_path).parent
+        rows = [{"h": f"{n:016x}", "net": "emb2", "model": APP.VisionEngine.MODEL_ID + tail, "v": base64.b64encode(b"ab").decode()}
+                for n, tail in ((1, ""), (2, "/whole"))]
+        (folder / APP.JUDGED_FILE).write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        self.assertEqual(APP.take_judged(store, folder), 2)
+        for table, code in (("phone_vectors", 1), ("whole_vectors", 2)):
+            self.assertEqual(store.db.execute(f"SELECT dhash FROM {table}").fetchall(), [(f"{code:016x}",)])
+
     def test_whole_gallery_is_indexed_rated_first_and_resumed(self):
         train_on_gallery(self.app, 10)
         rated, rest = APP.phone_vector_targets(self.app.store)
@@ -3133,6 +3223,28 @@ class SmartModeTests(unittest.TestCase):
             panel.job_act = "train"
             self.assertFalse(panel.autotrain())
         self.assertFalse(APP.portion(store, time.time() - 1)())
+
+    def test_night_returns_the_old_view_together_with_the_old_model(self):
+        store = self.app.store
+        with mock.patch.object(self.panel, "night_quality", side_effect=[(None, 0.9), (None, 0.8), (None, 0.9)]):
+            self.panel.night_toggle({"hour": 7})
+            store.put("night", {**store.get("night"), "stage": "look", "until": time.time() + 60, "finish": 3600})
+            self.spin(1)
+            store.put("phone_view", "whole")                       # обучение переключило взгляд, но стало хуже
+            store.put("view_check", {"center": .8, "whole": .82, "n": 9, "rated": 9, "win": True, "ts": 1})
+            self.spin(2)
+        self.assertEqual(APP.phone_view(store), "center")
+        self.assertFalse(store.get("view_check")["win"])
+
+    def test_comparison_of_views_starts_by_itself(self):
+        store, panel = self.app.store, self.panel
+        panel.start("scores")
+        panel.smart_on = True
+        panel.smart_set(full_ts=time.time(), harvest_next=time.time() + 999, vision_next=time.time() + 999, sighted=True)
+        store.put("view_ready", True)
+        self.ran.clear()
+        panel.smart_tick()
+        self.assertEqual((self.ran, store.get("view_ready")), (["train"], None))
 
     def test_day_does_not_look_again_at_photos_colab_has_seen(self):
         store = self.app.store
@@ -3996,6 +4108,27 @@ class BigModelTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             APP.big_vector_index(app, FakeBig())
         self.assertEqual(app.store.db.execute("SELECT COUNT(*) FROM photo_vectors").fetchone()[0], 1)
+
+
+class ReportNumbersTests(unittest.TestCase):
+    """Отчёт: честное «да/нет» и кто на самом деле решает."""
+
+    def test_yes_no_does_not_depend_on_the_scale(self):
+        rng = random.Random(3)
+        y = [9.0 if rng.random() < 0.6 else 1.0 for _ in range(3000)]
+        raw = [rng.gauss(1.35 if t > 5 else 0, 1) for t in y]
+        rates = [APP.yes_no_rate([shift + zoom * v for v in raw], y) for shift, zoom in ((5, 1), (3, 1), (5.4, 0.2))]
+        self.assertLess(max(rates) - min(rates), 1e-9)
+        self.assertGreater(rates[0], 0.72)
+        self.assertEqual(APP.yes_no_rate([3.0] * 10, [9.0] * 7 + [1.0] * 3), 0.7)
+
+    def test_big_networks_are_shown_among_deciders(self):
+        base = {"blend": [0.1, 0.0, 0.0, 0.9]}
+        self.assertEqual([r[:2] for r in APP.deciders(base)], [("цвет", 10), ("деревья", 90)])
+        both = {**base, "emb": {"share": 0.7, "both": {"w": 0.5, "share": 0.8}}, "emb2": {"share": 0.6}}
+        self.assertEqual([r[:2] for r in APP.deciders(both)],
+                         [("сильная", 40), ("на телефоне", 40), ("цвет", 2), ("деревья", 18)])
+        self.assertEqual(APP.deciders({**base, "emb2": {"share": 0.6}})[0][:2], ("на телефоне", 60))
 
 
 class RankingDropTests(unittest.TestCase):

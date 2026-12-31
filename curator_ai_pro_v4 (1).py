@@ -23,6 +23,7 @@ import argparse
 import base64
 import bisect
 import contextlib
+import copy
 import hashlib
 import heapq
 import html
@@ -129,6 +130,8 @@ SMART_QUIET = 180              # сек без действий: можно ме
 BIG_TOP = 1000                 # сильная нейросеть смотрит оценённые фото и столько лучших новых
 PHONE_TOP = 1500               # быстрая нейросеть: новые и столько лучших по рейтингу, а не вся галерея
 VEC_RATED = 3000               # оценённых фото с вектором хватает для обучения
+VIEW_FROM = 600                # с такого числа оценок сравниваем взгляд «фото целиком» с прежним
+VIEW_TOP = 600                 # столько лучших новых смотрим целиком заранее, чтобы после переключения рейтинг не просел
 VEC_RECENT = 1000              # последние оценки получают вектор всегда: на них модель учится новому
 SITE_GALLERY = 40              # ❤ на обложке галереи: сколько кадров скачать
 BACKUP_KEEP = 5                # сколько резервных копий базы хранить
@@ -271,6 +274,8 @@ CREATE INDEX IF NOT EXISTS ratings_dhash ON ratings(dhash);
 CREATE TABLE IF NOT EXISTS photo_vectors(
     dhash TEXT PRIMARY KEY, vec BLOB, model TEXT);
 CREATE TABLE IF NOT EXISTS phone_vectors(
+    dhash TEXT PRIMARY KEY, vec BLOB, model TEXT);
+CREATE TABLE IF NOT EXISTS whole_vectors(
     dhash TEXT PRIMARY KEY, vec BLOB, model TEXT);
 CREATE TABLE IF NOT EXISTS photo_tags(
     dhash TEXT, tag TEXT, PRIMARY KEY(dhash, tag));
@@ -1113,7 +1118,7 @@ def load_model(store):
             pass
     if data and data.get("emb2"):
         try:
-            phone_vectors(store)
+            phone_vectors(store, data.get("view") or "center")
         except Exception:
             pass
     return Model(data) if data and data.get("ver") == FEATURE_VERSION else None
@@ -1334,24 +1339,57 @@ PHONE_VECS: dict = {}            # отпечаток фото (int) → век�
 _PHONE_COUNT = [-1]
 
 
-def phone_vectors(store):
+# Как нейросеть телефона видит фото. center: только средний квадрат (у вертикального фото треть кадра, голова или ноги,
+# пропадает). whole: фото целиком с полями. Векторы разные, поэтому лежат отдельно, и вид записан в самой модели.
+PHONE_TABLES = {"center": "phone_vectors", "whole": "whole_vectors"}
+
+
+def phone_view(store):
+    """Каким видом пользуется нынешняя модель."""
+    view = store.get("phone_view")
+    return view if view in PHONE_TABLES else "center"
+
+
+def save_model(store, data):
+    store.put("model", data)
+    store.put("phone_view", (data or {}).get("view") or "center")
+
+
+def eye(engine, view):
+    """Та же нейросеть, но смотрит фото другим видом."""
+    if view == "center":
+        return engine
+    twin = copy.copy(engine)
+    twin.whole, twin.MODEL_ID = True, f"{engine.MODEL_ID}/{view}"
+    return twin
+
+
+def read_vectors(store, view):
+    import numpy as np
+    found = {}
+    wanted = VisionEngine.MODEL_ID + ("" if view == "center" else f"/{view}")
+    for hsh, blob in store.db.execute(f"SELECT dhash,vec FROM {PHONE_TABLES[view]} WHERE length(vec)>0 AND model=?", (wanted,)):
+        try:
+            found[int(hsh, 16)] = np.frombuffer(blob, dtype=np.float16)
+        except (ValueError, TypeError):
+            continue
+    return found
+
+
+def phone_vectors(store, view=None):
     """Векторы, посчитанные на телефоне. Хранятся отдельно: с векторами из Colab их смешивать нельзя."""
     try:
-        import numpy as np
+        import numpy as np  # noqa: F401
     except ImportError:
         PHONE_VECS.clear()
         return PHONE_VECS
-    count = store.db.execute("SELECT COUNT(*) FROM phone_vectors").fetchone()[0]
-    if count == _PHONE_COUNT[0]:
+    view = view if view in PHONE_TABLES else phone_view(store)
+    key = (view, store.db.execute(f"SELECT COUNT(*) FROM {PHONE_TABLES[view]}").fetchone()[0])
+    if key == _PHONE_COUNT[0]:
         return PHONE_VECS
     PHONE_VECS.clear()
-    for hsh, blob in store.db.execute("SELECT dhash,vec FROM phone_vectors WHERE length(vec)>0 AND model=?",
-                                      (VisionEngine.MODEL_ID,)):
-        try:
-            PHONE_VECS[int(hsh, 16)] = np.frombuffer(blob, dtype=np.float16)
-        except (ValueError, TypeError):
-            continue
-    _PHONE_COUNT[0] = count
+    PHONE_VECS.update(read_vectors(store, view))
+    _PHONE_COUNT[0] = key
     return PHONE_VECS
 
 
@@ -1360,7 +1398,7 @@ def night_active(store):
     return bool((store.get("night") or {}).get("stage"))
 
 
-def rated_for_vectors(store, done):
+def rated_for_vectors(store, done, everything=None):
     """Оценённые фото, которым нужен вектор: последние оценки и постоянная выборка из остальных."""
     db, paths = store.db, {}
     for hsh, path in db.execute(
@@ -1371,7 +1409,8 @@ def rated_for_vectors(store, done):
         "SELECT dhash FROM ratings WHERE dhash!='' ORDER BY ts DESC LIMIT ?", (VEC_RECENT,))}
     # порядок случайный, но постоянный: доля лайков в выборке такая же, как у вас
     order = sorted(paths, key=lambda h: (h not in recent, zlib.crc32(h.encode())))
-    enough = len(paths) if night_active(store) else max(VEC_RATED, len(paths) * 2 // 5) - len(done & set(paths))
+    everything = night_active(store) if everything is None else everything
+    enough = len(paths) if everything else max(VEC_RATED, len(paths) * 2 // 5) - len(done & set(paths))
     todo = [h for h in order if h not in done]
     return {h: paths[h] for n, h in enumerate(todo) if n < enough or h in recent}, set(paths)
 
@@ -1382,7 +1421,7 @@ def phone_vector_targets(store):
     Остальные: новые, ещё без рейтинга, и PHONE_TOP лучших. Вся галерея заняла бы сутки, а низ рейтинга
     вы всё равно не увидите."""
     db = store.db
-    done = {r[0] for r in db.execute("SELECT dhash FROM phone_vectors")}
+    done = {r[0] for r in db.execute(f"SELECT dhash FROM {PHONE_TABLES[phone_view(store)]}")}
     rated, all_rated = rated_for_vectors(store, done)
     night = night_active(store)
     if not night and len(rated) < VEC_DAY and len(done & all_rated) >= 300:
@@ -1404,6 +1443,68 @@ def phone_vector_targets(store):
     return rated, rest
 
 
+def view_targets(store):
+    """Что посмотреть целиком для проверки: выборка оценённых и лучшие новые. Пусто: проверка закончена или не нужна."""
+    db, check = store.db, store.get("view_check") or {}
+    total = db.execute("SELECT COUNT(DISTINCT dhash) FROM ratings WHERE dhash!=''").fetchone()[0]
+    if phone_view(store) == "whole" or total < VIEW_FROM or check and total < check["rated"] * 1.5:
+        return {}
+    done = {r[0] for r in db.execute("SELECT dhash FROM whole_vectors")}
+    out, all_rated = rated_for_vectors(store, done, everything=False)
+    scores, known = load_scores(store), {}
+    for hsh, path in db.execute("SELECT dhash,path FROM photos WHERE feats IS NOT NULL AND dhash!=''"):
+        if path in scores and hsh not in all_rated:
+            known.setdefault(hsh, []).append(path)
+    top = sorted(known, key=lambda h: -max(scores[p][0] for p in known[h]))[:VIEW_TOP]
+    return {**out, **{h: known[h] for h in top if h not in done}}
+
+
+def choose_view(store, samples, y, wt, folds, used, final, verbose=False):
+    """Каким видом учиться: сравниваем оба вслепую на одних и тех же ваших оценках."""
+    view = phone_view(store)
+    if view == "whole" or view_targets(store):
+        return view
+    total = store.db.execute("SELECT COUNT(DISTINCT dhash) FROM ratings WHERE dhash!=''").fetchone()[0]
+    check = store.get("view_check") or {}
+    if check and total < check["rated"] * 1.5:            # уже проверяли (победу помним: обучение могло прерваться)
+        return "whole" if check["win"] else view
+    whole = read_vectors(store, "whole")
+    center = read_vectors(store, "center")
+    ids = [i for i, smp in enumerate(samples) if smp[3] in whole and smp[3] in center]
+    if len(ids) < max(300, len(samples) // 3):            # сравнивать не на чем: вернёмся, когда оценок станет больше
+        store.put("view_check", {"center": 0.5, "whole": 0.5, "n": len(ids), "rated": total, "win": False, "ts": time.time()})
+        return view
+    found = {}
+    for name, vectors in (("center", center), ("whole", whole)):
+        some = {samples[i][3]: vectors[samples[i][3]] for i in ids}
+        own = emb_fit(samples, y, wt, folds, used, True, final, vectors=some)
+        guess = [own["strict"][i] for i in ids] if own else [sum(y) / len(y)] * len(ids)
+        found[name] = (sum(wt[i] * (g - y[i]) ** 2 for i, g in zip(ids, guess)), pair_rate(guess, [y[i] for i in ids]) or 0.5)
+    win = found["whole"][0] < 0.995 * found["center"][0] and found["whole"][1] >= found["center"][1]
+    store.put("view_check", {"center": round(found["center"][1], 4), "whole": round(found["whole"][1], 4),
+                             "n": len(ids), "rated": total, "win": win, "ts": time.time()})
+    if verbose:
+        print(f"  фото целиком: {found['whole'][1]:.1%}, только центр: {found['center'][1]:.1%} "
+              f"(на {len(ids)} оценках)", flush=True)
+    return "whole" if win else view
+
+
+def view_line(store):
+    """Строка про «фото целиком» для «Что с моделью»."""
+    check = store.get("view_check")
+    if phone_view(store) == "whole":
+        return ("👁 Нейросеть смотрит фото целиком, а не только середину" + (
+            f": на ваших оценках {check['center']:.1%} → {check['whole']:.1%}." if check else "."))
+    if check and check["whole"] == check["center"] == 0.5:      # нейросеть вкуса не добавляет ни так, ни так
+        return ""
+    if check:
+        return (f"👁 Проверил взгляд на фото целиком: {check['whole']:.1%} против {check['center']:.1%} по середине. "
+                "Модель от этого лучше не стала, оставил как было.")
+    seen = store.db.execute("SELECT COUNT(*) FROM whole_vectors").fetchone()[0]
+    left = len(view_targets(store)) if seen else 0
+    return f"👁 Учусь смотреть фото целиком (голова и ноги тоже): осталось {left} фото, потом сравню на ваших оценках." if left else ""
+
+
 def portion(store, until):
     """Смотреть ли дальше: время порции не вышло и никто не ждёт очереди."""
     return lambda: time.time() <= until and not store.get("hurry")
@@ -1415,43 +1516,54 @@ def phone_vector_index(app, seconds=PHONE_VEC_SECONDS):
     engine, store = get_vision(app), app.store
     take_judged(store, Path(app.db_path).parent)
     rated, rest = phone_vector_targets(store)
-    todo = [(h, p, True) for h, p in rated.items()] + [(h, p, False) for h, p in rest.items()]
-    started, made, left, buffer = time.time(), 0, [0, 0], []
-
-    def flush():
-        if buffer:
-            with store.db:
-                store.db.executemany("INSERT OR REPLACE INTO phone_vectors VALUES(?,?,?)", buffer)
-            buffer.clear()
-
+    trial, view = view_targets(store), phone_view(store)
+    # днём проверка нового взгляда ждёт обычной работы; ночью идёт раньше остальной галереи: та за ночь не кончится
+    groups = [(rated, view, 0), (trial, "whole", 1), (rest, view, 1)]
+    if not night_active(store):
+        groups[1:] = groups[:0:-1]
+    started, made, left = time.time(), 0, [0, 0]
+    more = portion(store, started + seconds)
     ready = {r[0]: r[1] for r in store.db.execute(
         "SELECT path,embedding FROM vision_embeddings WHERE model_id=?", (engine.MODEL_ID,))}
-    work = []
-    for hsh, paths, is_rated in todo:
-        path = next((p for p in paths if Path(p).is_file()), None)
-        if path in ready:
-            buffer.append((hsh, np.frombuffer(ready[path], dtype=np.float32).astype(np.float16).tobytes(),
-                           engine.MODEL_ID))
-            made += 1
-        elif path is not None:                # недоступный сейчас файл попробуем в другой раз
-            work.append((hsh, path, is_rated))
-    flush()
-    seen = 0
-    for i, raw in _big_module().encode_ahead(engine, [w[1] for w in work], portion(store, started + seconds)):
-        seen = i + 1
-        if isinstance(raw, Exception):
-            print(yellow(f"Вектор пропущен, {Path(work[i][1]).name}: {str(raw)[:100]}"))
-            vec = b""                         # файл не читается: помечаем, чтобы не пробовать вечно
-        else:
-            vec = np.frombuffer(raw, dtype=np.float32).astype(np.float16).tobytes()
-        buffer.append((work[i][0], vec, engine.MODEL_ID))
-        made += bool(vec)
-        if len(buffer) >= 20:
-            flush()
-            progress(seen, len(work), started, "Нейросеть смотрит фото")
-    for _hsh, _path, is_rated in work[seen:]:
-        left[0 if is_rated else 1] += 1
-    flush()
+    total = sum(len(group) for group, _view, _kind in groups)
+    before = 0
+    for group, view, kind in groups:
+        looker, table, buffer, work = eye(engine, view), PHONE_TABLES[view], [], []
+
+        def flush():
+            if buffer:
+                with store.db:
+                    store.db.executemany(f"INSERT OR REPLACE INTO {table} VALUES(?,?,?)", buffer)
+                buffer.clear()
+        for hsh, paths in group.items():
+            path = next((p for p in paths if Path(p).is_file()), None)
+            if path in ready and view == "center":
+                buffer.append((hsh, np.frombuffer(ready[path], dtype=np.float32).astype(np.float16).tobytes(),
+                               looker.MODEL_ID))
+                made += 1
+            elif path is not None:                # недоступный сейчас файл попробуем в другой раз
+                work.append((hsh, path))
+            elif group is trial:                  # а проверка из-за удалённых файлов ждать не должна
+                buffer.append((hsh, b"", looker.MODEL_ID))
+        flush()
+        seen = 0
+        for i, raw in _big_module().encode_ahead(looker, [w[1] for w in work], more):
+            seen = i + 1
+            if isinstance(raw, Exception):
+                print(yellow(f"Вектор пропущен, {Path(work[i][1]).name}: {str(raw)[:100]}"))
+                vec = b""                         # файл не читается: помечаем, чтобы не пробовать вечно
+            else:
+                vec = np.frombuffer(raw, dtype=np.float32).astype(np.float16).tobytes()
+            buffer.append((work[i][0], vec, looker.MODEL_ID))
+            made += bool(vec)
+            if len(buffer) >= 20:
+                flush()
+                progress(before + seen, total, started, "Нейросеть смотрит фото")
+        flush()
+        left[kind] += len(work) - seen
+        before += len(group)
+        if group is trial and trial and seen == len(work):
+            store.put("view_ready", True)         # можно сравнивать: панель запустит полное обучение
     return made, left[0], left[1]
 
 
@@ -2089,6 +2201,30 @@ def check_lines(metrics):
     return lines
 
 
+def yes_no_rate(scores, y):
+    """Доля верных ответов «понравится или нет».
+
+    Прогноз сжат к середине, поэтому граница 5,5 балла для него не подходит. Ищем её на одной половине
+    оценок, а считаем на другой, и наоборот: число остаётся честным."""
+    def best_line(rows):
+        rows = sorted(rows)
+        right = best = sum(liked for _s, liked in rows)          # граница ниже всех: «да» всему
+        line = rows[0][0] if rows else LIKE_LINE
+        for n, (score, liked) in enumerate(rows):
+            right += -1 if liked else 1
+            after = rows[n + 1][0] if n + 1 < len(rows) else score + 1
+            if right > best and after > score:
+                best, line = right, (score + after) / 2
+        return line
+    rows = [(p, t >= LIKE_LINE) for p, t in zip(scores, y)]
+    halves = rows[::2], rows[1::2]
+    right = 0
+    for own, other in (halves, halves[::-1]):
+        line = best_line(own or other)
+        right += sum((p >= line) == liked for p, liked in other)
+    return right / len(rows)
+
+
 def train(store, quick=False, verbose=True, samples=None, save=True):
     """Кросс-валидация → выбор регуляризации и долей ансамбля → финал."""
     if samples is None:
@@ -2207,12 +2343,18 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
         best_blend, gb_cal = best_blend[:3], None      # деревья не пригодились — не храним
 
     emb_state = phone_state = None
+    view = phone_view(store) if store is not None else "center"
+    if store is not None and save and not quick and k >= 2:
+        try:
+            view = choose_view(store, samples, y, wt, folds, used, final, verbose)
+        except Exception as exc:                  # проверка нового взгляда обучению не мешает
+            print(yellow(f"  взгляд на фото целиком пропущен: {str(exc)[:80]}"))
     before_emb, strict, members = final, list(final), {}   # оба вида векторов сравниваем с одной основой
     for key, name, loader, vectors in (("emb", "ViT-L-14", emb_vectors, EMB_VECS),
                                        ("emb2", "телефона", phone_vectors, PHONE_VECS)):
         try:
             if store is not None:
-                loader(store)
+                loader(store, view) if key == "emb2" else loader(store)
             found = emb_fit(samples, y, wt, folds, used, quick, before_emb, vectors=vectors,
                             ignored=ignored_photos(store), days=rating_days(store)) if k >= 2 else None
             if found:
@@ -2244,8 +2386,7 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
     mae = sum(abs(p - t) for p, t in zip(final, y)) / len(y)
     avg = sum(y) / len(y)
     base = sum(abs(avg - t) for t in y) / len(y) or 1e-9
-    accuracy = sum((p >= LIKE_LINE) == (t >= LIKE_LINE)
-                   for p, t in zip(final, y)) / len(y)
+    accuracy = yes_no_rate(final, y)
     pairs = pair_rate(final, y)
     if pairs is None:
         pairs = 0.5
@@ -2287,7 +2428,7 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
             "gold": gold_fit(samples) if members else {},
             "hard": hard_fit(samples, y, strict) if members else {},
             "odds": odds_table(strict, y),
-            "full": not quick, "stamp": time.time(), "rev": MODEL_REV,
+            "full": not quick, "stamp": time.time(), "rev": MODEL_REV, "view": view,
             "memory": [(weigh(z[i], rel, top), y[i], wt[i])
                        for i in range(min(len(y), KNN_MEMORY))]}
     if members and check:
@@ -2301,7 +2442,9 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
             print(yellow(f"  проверка верхушки пропущена: {str(exc)[:80]}"))
     if not save:
         return Model(data)
-    store.put("model", data)
+    if view != phone_view(store):                 # у нового взгляда своя очередь на просмотр
+        store.put("view_new", True)
+    save_model(store, data)
     store.put("last_train", {"ts": time.time(), "n": len(y), "quick": bool(quick),
                              "acc": accuracy, "pairs": pairs, "mae": mae, "base": base})
     store.put("train_history",
@@ -2385,6 +2528,7 @@ class VisionEngine:
     """MobileCLIP-S2 ONNX image encoder; outputs normalized 512D embeddings."""
     # Official Xenova MobileCLIP-S2 quantized ONNX variant.
     MODEL_ID = "mobileclip-s2-xenova-quantized-256"
+    whole = False                                 # True: фото целиком с полями, а не средний квадрат (см. eye)
     EXPECTED_SHA256 = "16e40c4f6be7111ebc8230d0ae8dce6314a1e5e3ac010584e9c256e7acb7262d"
     def __init__(self, model_path):
         try:
@@ -2435,9 +2579,15 @@ class VisionEngine:
             w, h = im.size
             if w < 1 or h < 1:
                 raise ValueError("Изображение имеет нулевой размер.")
-            side = min(w, h)
-            left, top = (w - side) // 2, (h - side) // 2
-            im = im.crop((left, top, left + side, top + side))
+            if self.whole:                        # поля вместо обрезки: видно всё, пропорции фигуры не меняются
+                side = max(w, h)
+                field = Image.new("RGB", (side, side), (128, 128, 128))
+                field.paste(im.convert("RGB"), ((side - w) // 2, (side - h) // 2))
+                im = field
+            else:
+                side = min(w, h)
+                left, top = (w - side) // 2, (h - side) // 2
+                im = im.crop((left, top, left + side, top + side))
             im = im.resize((256, 256), Image.Resampling.BILINEAR).convert("RGB")
             x = np.asarray(im, dtype=np.float32) / 255.0
         # Xenova MobileCLIP-S2 preprocessor: rescale to [0,1], no mean/std normalization.
@@ -2918,6 +3068,7 @@ def model_health(app, window=150):
         b = sum(p["pairs"] for p in full[-6:-3]) / 3
         lines.append(f"Ранжирование по полным обучениям: последние 3 в среднем {a:.0%}, три до них {b:.0%}.")
     lines += check_lines(((store.get("model") or {}).get("metrics")) or {"pairs": 1.0})
+    lines.append(view_line(store))
     gold = store.db.execute("SELECT COUNT(DISTINCT dhash) FROM ratings WHERE score>=?", (GOLD_LINE,)).fetchone()[0]
     lines.append(f"🔥 Эталонов: {gold}. " + ("Отдельный судья по ним выбирает порядок среди лучших."
                  if (store.get("model") or {}).get("gold") else
@@ -2974,14 +3125,15 @@ class Judge:
             if not data or data.get("ver") != FEATURE_VERSION:
                 raise RuntimeError("модель ещё не обучена")
             self.net = conf.get("net") or ""
+            view = data.get("view") or "center"
             if self.net == "emb2":
-                phone_vectors(store)
+                phone_vectors(store, view)
             elif self.net == "emb":
                 emb_vectors(store)
         finally:
             store.db.close()
         self.model = Model(data)
-        self.engine = (VisionEngine(Path(conf["vision"])) if self.net == "emb2" else
+        self.engine = (eye(VisionEngine(Path(conf["vision"])), view) if self.net == "emb2" else
                        _big_module().BigVision() if self.net == "emb" else None)
         self.vectors, self.last = Path(conf["vectors"]), None
         self.crowd = getattr(self.engine, "crowd", 1) if self.engine else 1   # сколько фото смотреть одновременно
@@ -3038,7 +3190,9 @@ def take_judged(store, folder):
         except (ValueError, KeyError, TypeError):
             continue
     with store.db:
-        store.db.executemany("INSERT OR IGNORE INTO phone_vectors VALUES(?,?,?)", rows["emb2"])
+        for table, whole in (("phone_vectors", False), ("whole_vectors", True)):
+            store.db.executemany(f"INSERT OR IGNORE INTO {table} VALUES(?,?,?)",
+                                 [r for r in rows["emb2"] if r[2].endswith("/whole") == whole])
         store.db.executemany("INSERT OR IGNORE INTO photo_vectors VALUES(?,?,?)", rows["emb"])
     taken.unlink()
     return len(rows["emb"]) + len(rows["emb2"])
@@ -3656,7 +3810,7 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
         "SELECT MAX(ts) AS ts FROM vision_embeddings WHERE model_id=?)",
         (VisionEngine.MODEL_ID,)).fetchone()[0]
     # новые векторы телефона меняют прогноз даже при той же модели
-    phone_n = (app.store.db.execute("SELECT COUNT(*) FROM phone_vectors").fetchone()[0]
+    phone_n = (app.store.db.execute(f"SELECT COUNT(*) FROM {PHONE_TABLES[phone_view(app.store)]}").fetchone()[0]
                if model and model.d.get("emb2") else 0)
     if phone_n:
         phone_vectors(app.store)
@@ -4300,6 +4454,21 @@ def short_name(index):
     return f"{name} {NAMES[:index].count(name) + 1}"
 
 
+def deciders(data):
+    """Кто сколько решает в итоговом балле: [(имя, процент, цвет)]. Сначала сети, которые видят само содержимое фото."""
+    share = lambda key: (data.get(key) or {}).get("share") or 0.0
+    both = (data.get("emb") or {}).get("both") if share("emb") and share("emb2") else None
+    if both:
+        big, phone = both["share"] * both["w"], both["share"] * (1 - both["w"])
+    else:                                         # фото судит одна из них: главная, если она его видела
+        big, phone = (share("emb"), 0.0) if share("emb") else (0.0, share("emb2"))
+    rest = 1 - big - phone
+    out = [("сильная", big, "#ff8fd0"), ("на телефоне", phone, "#ff6b81")]
+    out += [(name, rest * part, color) for name, part, color in
+            zip(("цвет", "малая сеть", "соседи", "деревья"), data["blend"], ("#5b8cff", "#b18cff", "#35d49a", "#ffc857"))]
+    return [(name, round(100 * part), color) for name, part, color in out if part >= 0.005]
+
+
 def svg_network(data):
     """Схема первой нейросети: толщина линии = сила связи, цвет = знак."""
     if not data["nets"]:
@@ -4456,17 +4625,22 @@ def report(app, open_it=True, web=False):
         "WHERE ts>? GROUP BY d ORDER BY MIN(ts)", (time.time() - 14 * 86400,)).fetchall()
 
     kpis = [(f'{m["pairs"]:.0%}', "ранжирование (последнее обучение)"),
-            (f'{m["acc"]:.0%}', "угадывает да/нет"),
+            (f'{m["acc"]:.0%}', "угадывает «понравится или нет»"),
             (total, f"оценок всего · 👍 {plus} · 👎 {minus}"),
             (len(items), "ещё не оценено")]
-    parts = ["ridge", "нейросеть", "соседи", "деревья"][:len(data["blend"])]
+    who = deciders(data)
+    seeing = sum(part for name, part, _c in who if name in ("сильная", "на телефоне"))
+    small = next((part for name, part, _c in who if name == "малая сеть"), 0)
     sections = [
-        ("Нейросеть: что влияет на решение", svg_network(data) +
-         "<small>Зелёная связь повышает сигнал, красная понижает. "
-         "Показана одна из трёх сетей.</small>"),
         ("Кто принимает решение, %",
-         svg_bars([round(x * 100) for x in data["blend"]], parts,
-                  ["#5b8cff", "#b18cff", "#35d49a", "#ffc857"][:len(data["blend"])])),
+         svg_bars([part for _n, part, _c in who], [name for name, _p, _c in who], [color for _n, _p, color in who]) +
+         (f"<small>{seeing}% решают большие нейросети («сильная» и «на телефоне»). Они смотрят на само фото: позу, ракурс, "
+          "фигуру, внешность, одежду, обстановку. Остальные учитывают цвет, свет и композицию.</small>" if seeing else
+          "<small>⚠ Большая нейросеть пока не участвует: модель видит только цвет, свет и композицию, а позу и ракурс нет. "
+          "Включите «🌙 Ночную учёбу»: она посмотрит ваши оценённые фото.</small>")),
+        ("Малая сеть: цвет и свет", svg_network(data) +
+         f"<small>Это помощник, не главная нейросеть: его доля в решении {small}%. Больших нейросетей здесь не видно, "
+         "у них сотни признаков без названий. Зелёная связь повышает сигнал, красная понижает.</small>"),
         ("История качества ранжирования (только полные обучения)",
          svg_line([round(p["pairs"] * 100) for p in history])),
         ("Оценок по дням", svg_bars([n for _d, n in days], [d for d, _n in days],
@@ -4725,7 +4899,7 @@ def self_train(app):
     final = train(app.store, verbose=False, samples=samples + extra, save=False)
     final.d["metrics"] = full.d["metrics"]      # метрики только по вашим оценкам
     final.d["count"] = len(samples)
-    app.store.put("model", final.d)
+    save_model(app.store, final.d)
     return (f"Самообучение помогло: ошибка {before:.2f} → {after:.2f}, "
             f"добавлено {len(extra)} примеров.")
 
@@ -6449,6 +6623,10 @@ class Panel:
             self.app.store.put("phone_vec", None)
         elif self.job_act in ("train", "train-quick", "self", "scores") and not failed:
             self.smart_set(need_scores=False, scores_ts=time.time())
+            if self.app.store.get("view_new"):    # модель перешла на «фото целиком»: досмотреть так и остальные
+                self.app.store.put("view_new", None)
+                self.app.store.put("phone_vec", None)
+                self.smart_set(sighted=False, vision_next=0)
             self.auto_pick()
             self.auto_sweep()
 
@@ -6489,7 +6667,10 @@ class Panel:
             outdated = self.model.d.get("rev", 0) < MODEL_REV and now - state.get("rev_ts", 0) >= 6 * 3600
             if outdated:
                 self.smart_set(rev_ts=now)
-            if sighted or big_ready or outdated or (rested and since >= SMART_FULL_NEW):
+            compare = bool(store.get("view_ready"))       # посмотрел выборку целиком: пора сравнить на ваших оценках
+            if compare:
+                store.put("view_ready", None)
+            if sighted or big_ready or outdated or compare or (rested and since >= SMART_FULL_NEW):
                 self.smart_set(full_ts=now, sighted=state.get("sighted") or sighted,
                                sighted_big=state.get("sighted_big") or big_ready)
                 self.start_full()
@@ -6523,6 +6704,7 @@ class Panel:
     def night_counts(self):
         one = lambda sql: self.app.store.db.execute(sql).fetchone()[0]
         return {"seen": one("SELECT COUNT(*) FROM phone_vectors WHERE length(vec)>0")
+                + one("SELECT COUNT(*) FROM whole_vectors WHERE length(vec)>0")
                 + one("SELECT COUNT(*) FROM photo_vectors WHERE length(vec)>0"),
                 "photos": one("SELECT COUNT(*) FROM photos")}
 
@@ -6614,7 +6796,10 @@ class Panel:
         failed = self.done.startswith(("Ошибка", "Задача прервана"))
         if stage == "train" and store.get("night_model") and (
                 failed or line is not None and new is not None and new < line - 0.01):
-            store.put("model", store.get("night_model"))      # утром модель не должна быть хуже, чем вечером
+            check = store.get("view_check")
+            if check and check["win"] and (store.get("night_model").get("view") or "center") == "center":
+                store.put("view_check", {**check, "win": False})      # новый взгляд ночью не помог: завтра не повторять
+            save_model(store, store.get("night_model"))       # утром модель не должна быть хуже, чем вечером
             self.model = load_model(store)
             store.put("night", {**night, "stage": "back", "why": self.done[:150] if failed else ""})
             self.start("scores")
@@ -8264,7 +8449,8 @@ class Panel:
             share = bad / total
             add("ok" if share >= 0.15 else "warn", "Дизлайки", f"{share:.0%} оценок",
                 "" if share >= 0.15 else "Мало 👎: модель плохо знает, что вам не нравится. Делайте «🎓 Урок» и «🎯 Спорные».")
-        seen = one("SELECT COUNT(DISTINCT r.dhash) FROM ratings r WHERE r.dhash IN (SELECT dhash FROM phone_vectors WHERE length(vec)>0) "
+        seen = one("SELECT COUNT(DISTINCT r.dhash) FROM ratings r WHERE r.dhash IN (SELECT dhash FROM phone_vectors WHERE length(vec)>0 "
+                   "UNION SELECT dhash FROM whole_vectors WHERE length(vec)>0) "
                    "OR r.dhash IN (SELECT dhash FROM photo_vectors WHERE length(vec)>0)")
         need = min(total, max(VEC_RATED, total * 2 // 5))
         if state.get("vision_error"):
