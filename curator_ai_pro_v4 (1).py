@@ -98,13 +98,14 @@ MIN_BEST_QUALITY = 4.0         # ниже — технический брак, �
 BROWSE_MODES = ("v_all", "v_liked", "v_disliked")   # режимы просмотра с кнопками «Назад/Дальше»
 IMPORT_BATCH = 300             # сколько фото из выбранной папки добавлять за один раз
 PHONE_VEC_SECONDS = 600        # векторы на телефоне: одна порция, потом очередь отдаётся обучению
-MODEL_REV = 4                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
+MODEL_REV = 5                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
 SMART_TICK = 15                # «Умный режим»: как часто решать, что делать дальше, сек
 SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1}   # настройки поиска
 SMART_TAG_REST = 3 * 86400     # недавно собранный тег отдыхает, пока есть другие
 TASTY_LINE = 8.0               # «вкусное»: 👍 и 🔥, но не 👌
-HARD_SHARE, HARD_MIN = 0.2, 60 # анти-якорь: доля неудачных, которые модель вслепую ставила выше всех; меньше стольких неудачных: нечему учиться
-HARD_PULL = 0.5                # сила анти-якоря; с 1.4 уже вредит. При обучении проверяется на ваших оценках и отключается, если не помог
+SURE = 0.95                    # «🎯 Точность 95%»: сколько из показанных должно понравиться
+MIRROR_SIDE, MIRROR_FROM = 20, 30   # «Проверить себя»: столько лайков и столько дизлайков за раз; с какого числа ответов показывать итог
+MIRROR_REST = 12 * 3600        # только что оценённое не переспрашиваем: вы его ещё помните
 BEST_GRID_TOP = 10             # сетка «Выбрать и скачать»: только верхние 10% рейтинга
 NEAR_K = 5                     # модели, обученные раньше: сколько ближайших лайков смотреть
 KERN_PROBE = 800               # по скольким из них подбираются настройки: быстрее в десятки раз, а выбор почти тот же
@@ -986,29 +987,8 @@ class Model:
         return clamp((1 - kern["mix"]) * linear + kern["mix"] * clamp(float(row @ weights) + kern["bias"]))
 
     def top_extra(self, hashes):
-        """Поправка к порядку лучших: сходство с 🔥 минус сходство с прошлыми промахами модели."""
-        out = self.golds(hashes) if self.d.get("gold") else [0.0] * len(hashes)
-        if not self.d.get("hard"):
-            return out
-        import numpy as np
-        total, seen = np.zeros(len(hashes)), np.zeros(len(hashes))
-        for key, vectors in (("emb", EMB_VECS), ("emb2", PHONE_VECS)):
-            state = self.d["hard"].get(key)
-            if not state:
-                continue
-            mean = np.asarray(state["mean"], dtype=np.float32)
-            fits = lambda h: h in vectors and vectors[h].shape == mean.shape
-            if ("hard", key) not in self._near:
-                marks = [vectors[h] for h in (int(x, 16) for x in state["marks"]) if fits(h)]
-                self._near["hard", key] = near_unit(np.stack(marks), mean) if len(marks) >= NEAR_K else None
-            marks, have = self._near["hard", key], [n for n, h in enumerate(hashes) if fits(h)]
-            if marks is None or not have:
-                continue
-            near = near_top(near_unit(np.stack([vectors[hashes[n]] for n in have]), mean) @ marks.T)
-            total[have] += (near - state["avg"]) / state["std"]
-            seen[have] += 1
-        pull = HARD_PULL * total / np.maximum(seen, 1)
-        return [a - float(b) for a, b in zip(out, pull)]
+        """Поправка к порядку лучших: сходство с 🔥."""
+        return self.golds(hashes) if self.d.get("gold") else [0.0] * len(hashes)
 
     def golds(self, hashes):
         """Насколько каждое фото похоже на ваши 🔥, 0..10."""
@@ -2164,34 +2144,10 @@ def gold_blind(samples, rows, fold):
     return total / np.maximum(seen, 1)
 
 
-def hard_fit(samples, y, blind):
-    """Анти-якорь: фото, которым модель вслепую дала высокий балл, а вам они не понравились (👎 и 👌).
-
-    Нужен только для порядка среди лучших: похожее на прошлые промахи опускается. Обучение и сам балл не меняются."""
-    import numpy as np
-    out = {}
-    for key, vectors in (("emb", EMB_VECS), ("emb2", PHONE_VECS)):
-        rows = [i for i, smp in enumerate(samples) if smp[3] in vectors]
-        rows = [i for i in rows if vectors[samples[i][3]].shape == vectors[samples[rows[0]][3]].shape]
-        weak = sorted((n for n, i in enumerate(rows) if y[i] < TASTY_LINE), key=lambda n: -blind[rows[n]])
-        if len(weak) < HARD_MIN or len(rows) - len(weak) < HARD_MIN:
-            continue
-        marks = weak[:max(15, int(len(weak) * HARD_SHARE))]
-        X = np.stack([vectors[samples[i][3]] for i in rows]).astype(np.float32)
-        mean = X.mean(0)
-        unit = near_unit(X, mean)
-        sims = unit @ unit[marks].T
-        sims[marks, np.arange(len(marks))] = -1.0           # сам на себя не похож: иначе шкала сместится
-        near = near_top(sims)
-        out[key] = {"marks": [f"{samples[rows[n]][3]:016x}" for n in marks], "mean": [round(float(v), 6) for v in mean],
-                    "avg": round(float(near.mean()), 6), "std": round(max(float(near.std()), 1e-6), 6)}
-    return out
-
-
 def top_order(model, items, limit=400):
-    """Лучшие первыми: общий балл, плюс сходство с эталонами 🔥, минус сходство с прошлыми промахами."""
+    """Лучшие первыми: общий балл плюс сходство с эталонами 🔥."""
     items = sorted(items, key=lambda i: -i["score"])
-    if model is None or not (model.d.get("gold") or model.d.get("hard")):
+    if model is None or not model.d.get("gold"):
         return items
     best = items[:limit]
     extra = dict(zip((i["dhash"] for i in best), model.top_extra([i["dhash"] for i in best])))
@@ -2225,10 +2181,11 @@ def odds(model, score):
     return table[-1][1]
 
 
-def top_check(data, samples, y, blind, folds, batch=100, rounds=30):
+def top_check(samples, y, blind, folds, batch=100, rounds=30):
     """Что попадает в верхушку, если показывать пачками: всё вслепую, серии целиком в одном фолде.
 
-    Возвращает {p5, p10, ndcg, gold10, before: то же без судьи и анти-якоря, hard: помог ли анти-якорь, strict: {строгость: [заполнено мест, вкусных]}}."""
+    Возвращает {p5, p10, ndcg, gold10, before: то же без судьи, strict: {строгость: [заполнено мест, вкусных]},
+    sure: при какой строгости нравятся SURE показанных}."""
     import numpy as np
     vectors = max((EMB_VECS, PHONE_VECS), key=lambda v: sum(smp[3] in v for smp in samples))
     rows = [i for i, smp in enumerate(samples) if smp[3] in vectors]
@@ -2236,13 +2193,7 @@ def top_check(data, samples, y, blind, folds, batch=100, rounds=30):
     if len(rows) < 3 * batch:
         return None
     fold = series_folds(np.stack([vectors[samples[i][3]] for i in rows]), np.asarray([folds[i] for i in rows]))
-    judge, memory = gold_blind(samples, rows, fold), np.zeros(len(rows))
-    for f in np.unique(fold):
-        train = [rows[n] for n in np.flatnonzero(fold != f)]
-        part, target = [samples[i] for i in train], [y[i] for i in train]
-        test = np.flatnonzero(fold == f)
-        hashes = [samples[rows[n]][3] for n in test]
-        memory[test] = Model({"nets": [], "hard": hard_fit(part, target, [blind[i] for i in train])}).top_extra(hashes)
+    judge = gold_blind(samples, rows, fold)
     base, truth = np.asarray([blind[i] for i in rows]), np.asarray([y[i] for i in rows])
     good, gold = truth >= TASTY_LINE, truth >= GOLD_LINE
     gain, slope = good + 2.0 * gold, 1 / np.log2(np.arange(2, 12))
@@ -2262,14 +2213,59 @@ def top_check(data, samples, y, blind, folds, batch=100, rounds=30):
             out.append((good[top[:5]].mean(), good[top].mean(), gold[top].mean(), gain[top] @ slope / max(ideal, 1e-9)))
         return dict(zip(("p5", "p10", "gold10", "ndcg"), np.mean(out, 0).round(3).tolist()))
 
-    helps = bool(memory.any()) and rate(base + judge + memory)["ndcg"] >= rate(base + judge)["ndcg"]
-    extra, strict = judge + memory if helps else judge, {}
+    strict = {}
     for line in (50, 60, 70, 80, 90):
-        shown = [good[[n for n in pick[np.argsort(-(base + extra)[pick], kind="stable")] if chance[n] * 100 >= line][:10]]
+        shown = [good[[n for n in pick[np.argsort(-(base + judge)[pick], kind="stable")] if chance[n] * 100 >= line][:10]]
                  for pick in picks]
         count = sum(len(x) for x in shown)
         strict[str(line)] = [round(count / (10 * rounds), 3), round(sum(x.sum() for x in shown) / count, 3) if count else None]
-    return {**rate(base + extra), "before": rate(base), "strict": strict, "hard": helps, "n": len(rows)}
+    return {**rate(base + judge), "before": rate(base), "strict": strict, "sure": sure_line(chance, good), "n": len(rows)}
+
+
+def sure_line(chance, good):
+    """Самая мягкая строгость, при которой нравятся SURE показанных фото; если такой нет, самая точная из возможных."""
+    best = None
+    for line in range(50, 100, 5):                # дальше 95 ползунок строгости не идёт
+        shown = good[chance * 100 >= line]
+        if len(shown) < 50:                       # на горстке фото доля случайна
+            break
+        found = {"line": line, "good": round(float(shown.mean()), 3), "share": round(len(shown) / len(good), 3)}
+        if best is None or found["good"] > best["good"]:
+            best = found
+        if found["good"] >= SURE:
+            break
+    return best
+
+
+def level_rates(scores, y):
+    """{ступень: доля пар, где фото с такой вашей оценкой модель поставила выше 👎}: видно, где теряется точность."""
+    out, bad = {}, [(p, 0.0) for p, t in zip(scores, y) if t <= STRONG_MINUS]
+    for mark, low, high in (("🔥", GOLD_LINE, 99), ("👍", STRONG_PLUS, GOLD_LINE), ("👌", LIKE_LINE, STRONG_PLUS)):
+        own = [(p, 10.0) for p, t in zip(scores, y) if low <= t < high]
+        if min(len(own), len(bad)) >= 30:
+            out[mark] = round(pair_rate(*zip(*own, *bad)), 3)
+    return out
+
+
+def growth_rate(samples, y, wt, folds, members):
+    """(точность на половине ваших оценок, на всех): сколько дало последнее удвоение. Проверка одна и та же, вслепую."""
+    import numpy as np
+    key = max(members, key=lambda k: len(members[k]["strict"]))
+    vectors, kern = {"emb": EMB_VECS, "emb2": PHONE_VECS}[key], members[key]["state"].get("kern")
+    rows = sorted(members[key]["strict"])
+    if not kern or len(rows) < 1000:
+        return None
+    X = np.stack([vectors[samples[i][3]] for i in rows]).astype(np.float32)
+    yy, ww = (np.asarray([column[i] for i in rows], dtype=np.float64) for column in (y, wt))
+    fold = series_folds(X, np.asarray([folds[i] for i in rows]))
+    half, out = np.asarray([zlib.crc32(b"half%d" % samples[i][3]) % 2 == 0 for i in rows]), []
+    for part, count in ((half, KERN_TRIAL // 2), (np.ones(len(rows), dtype=bool), KERN_TRIAL)):
+        own = np.flatnonzero(part)
+        marks = own[kernel_marks(yy[own], count)]
+        blind = kernel_blind(*head_rows(X, X.mean(0), marks, kern["gamma"]), marks, yy, np.where(part, ww, 0.0), fold,
+                             np.unique(fold), (kern["lam"],))[kern["lam"]]
+        out.append(round(pair_rate(blind.tolist(), yy.tolist()), 4))
+    return out
 
 
 def refresh_heads(store):
@@ -2424,6 +2420,36 @@ def lesson_line(lessons):
     return text + (f" Из {total} незнакомых понравились {good}." if total else "")
 
 
+def mirror_rate(rows):
+    """Насколько человек согласен сам с собой: (доля верных пар, погрешность) или None.
+
+    Пары те же, что у модели: прошлый лайк должен снова оказаться выше прошлого дизлайка."""
+    likes = sum(old >= LIKE_LINE for _hash, old, _new in rows)
+    bads = len(rows) - likes
+    if len(rows) < MIRROR_FROM or min(likes, bads) < MIRROR_FROM // 3:
+        return None
+    rate = pair_rate([new for _hash, _old, new in rows], [old for _hash, old, _new in rows])
+    one, two, square = rate / (2 - rate), 2 * rate * rate / (1 + rate), rate * rate        # Хэнли и Макнил
+    spread = (rate - square + (likes - 1) * (one - square) + (bads - 1) * (two - square)) / (likes * bads)
+    return rate, max(2 * math.sqrt(max(spread, 0.0)), 1 / min(likes, bads))
+
+
+def mirror_line(store):
+    """Где потолок: человек против самого себя и модель против человека."""
+    rows = store.get("mirror") or []
+    own, pairs = mirror_rate(rows), (((store.get("model") or {}).get("metrics")) or {}).get("pairs")
+    if own is None:
+        return ""
+    rate, error = own
+    text = (f"🪞 Вы сами угадываете свои прошлые оценки на {rate:.0%} ±{error:.0%} пар (повторно оценено {len(rows)} фото). "
+            "Примерно это и есть потолок: выше него мешает уже не модель, а то, что вкус день ото дня плавает.")
+    if pairs:
+        text += f" Модель сейчас угадывает {pairs:.0%}" + (
+            ": она уже у вашего потолка или совсем рядом." if rate - pairs <= max(error, 0.03) else
+            f", запас ещё около {rate - pairs:.0%}: его дают новые оценки.")
+    return text
+
+
 def check_lines(metrics):
     """То же самое словами (для блока «Что с моделью»)."""
     c, lines = metrics.get("check") or {}, []
@@ -2433,11 +2459,22 @@ def check_lines(metrics):
     if top:
         old = top["before"]
         lines.append(f"Верхушка пачки из 100 незнакомых фото: нравятся {top['p5'] * 5:.1f} из первых 5 и {top['p10'] * 10:.1f} из 10 "
-                     f"(P@5 {top['p5']:.0%}, P@10 {top['p10']:.0%}, NDCG@10 {top['ndcg']:.2f}). Без судьи и памяти о промахах: "
+                     f"(P@5 {top['p5']:.0%}, P@10 {top['p10']:.0%}, NDCG@10 {top['ndcg']:.2f}). Без судьи: "
                      f"P@10 {old['p10']:.0%}, NDCG@10 {old['ndcg']:.2f}.")
         lines.append("Строгость топа: " + "; ".join(
             f"{line}%: " + (f"заполнено {fill:.0%}, нравятся {good:.0%}" if good is not None else "пусто")
             for line, (fill, good) in top["strict"].items()) + ".")
+        sure = top.get("sure")
+        if sure:
+            lines.append(f"🎯 Самый точный отбор: при строгости {sure['line']}% нравятся {sure['good']:.0%} показанных, "
+                         f"проходит {sure['share']:.0%} фото. Кнопка есть в «🏆 Топ-48».")
+    levels = metrics.get("levels")
+    if levels:
+        lines.append("Насколько верно ставит выше ваших 👎: " + ", ".join(f"{mark} {rate:.0%}" for mark, rate in levels.items()) + ".")
+    growth = metrics.get("growth")
+    if growth and growth[1] > growth[0]:
+        lines.append(f"Рост от оценок: на половине ваших оценок {growth[0]:.1%}, на всех {growth[1]:.1%}. "
+                     f"Ещё столько же оценок обычно добавляют не больше {growth[1] - growth[0]:.1%}.")
     if c.get("best", 0) - metrics["pairs"] >= 0.02:
         lines.append(f"Ранжирование {metrics['pairs']:.0%}, лучшее было {c['best']:.0%} "
                      f"({time.strftime('%d.%m', time.localtime(c['best_ts']))}, оценок тогда {c['best_n']}).")
@@ -2705,18 +2742,17 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
             **({"emb": emb_state} if emb_state else {}),
             **({"emb2": phone_state} if phone_state else {}),
             "gold": gold_fit(samples) if members else {},
-            "hard": hard_fit(samples, y, strict) if members else {},
             "odds": odds_table(strict, y),
             "full": not quick, "stamp": time.time(), "rev": MODEL_REV, "view": view,
             "memory": [(weigh(z[i], rel, top), y[i], wt[i])
                        for i in range(min(len(y), KNN_MEMORY))]}
     if members and check:
         try:
-            top_metrics = top_check(data, samples, y, strict, folds)
+            metrics["levels"] = level_rates(final, y)
+            metrics["growth"] = growth_rate(samples, y, wt, folds, members)
+            top_metrics = top_check(samples, y, strict, folds)
             if top_metrics:
                 metrics["top"] = top_metrics
-                if not top_metrics["hard"]:       # на ваших оценках память о промахах не помогла
-                    data["hard"] = {}
         except Exception as exc:                  # это только отчёт: обучение из-за него не падает
             print(yellow(f"  проверка верхушки пропущена: {str(exc)[:80]}"))
     if not save:
@@ -3354,7 +3390,7 @@ def model_health(app, window=150):
         b = sum(p["pairs"] for p in full[-6:-3]) / 3
         lines.append(f"Ранжирование по полным обучениям: последние 3 в среднем {a:.0%}, три до них {b:.0%}.")
     lines += check_lines(((store.get("model") or {}).get("metrics")) or {"pairs": 1.0})
-    lines.append(view_line(store))
+    lines += [mirror_line(store), view_line(store)]
     gold = store.db.execute("SELECT COUNT(DISTINCT dhash) FROM ratings WHERE score>=?", (GOLD_LINE,)).fetchone()[0]
     lines.append(f"🔥 Эталонов: {gold}. " + ("Отдельный судья по ним выбирает порядок среди лучших."
                  if (store.get("model") or {}).get("gold") else
@@ -5688,6 +5724,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 #sgrid .g b{position:absolute;right:0;bottom:0;padding:8px 12px;font-size:24px;line-height:1;background:#0b0f19aa;border-radius:12px 0 0 0;cursor:pointer}
 #sgrid .g u{position:absolute;left:4px;top:4px;text-decoration:none;font-size:16px;background:#0b0f19aa;border-radius:8px;padding:2px 5px}
 .tabs:empty{display:none}.tabs button.sel{background:#175c3b}
+#wgrid.alone #w_refs{display:none}#wgrid.alone #w_now{height:60vh}#grid .g div.mid{border-color:#ffc857}#grid .g div.mid::after{content:"👌";position:absolute;right:6px;top:4px;font-size:22px}
 #wgrid.over img,#wgrid.over #w_refs,#wgrid.over [data-w]{display:none}#wgrid.over #w_info{font-size:18px;line-height:1.5;color:#e8eefc!important;margin:24px 8px!important}#w_now{width:100%;height:42vh;object-fit:contain}#w_refs{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:6px 0}
 #w_refs div{position:relative}#w_refs img{width:100%;height:22vh;object-fit:contain}#w_refs i{position:absolute;left:4px;top:4px;background:#0b0f19cc;border-radius:8px;padding:2px 6px;font-style:normal;font-size:13px}
 #k_cells div:not(.on){opacity:.45}#kgrid .g div.on::after{content:"🗑"!important}
@@ -5723,6 +5760,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <small>«Максимум» качает быстрее, но сайт может временно заблокировать ваш IP. Настройки сохраняются сами.</small></details>
 <button id="best_pick" class="yes" style="width:100%;margin-top:8px">⬇ Лучшие фото: нажал и скачал</button>
 <button id="l_open" class="yes" style="width:100%;margin-top:8px">🎓 Урок: 40 фото, на которых модель учится лучше всего</button>
+<button id="y_open" style="width:100%;margin-top:8px">🪞 Проверить себя: где мой потолок (40 фото)</button>
 <button id="w_open" style="width:100%;margin-top:8px">⚖ Сравнение: точный балл новым фото</button>
 <div class="row" style="margin-bottom:0"><button id="take_go" class="yes">🏆 Отобрать лучшие фото</button><label style="font-size:13px">сколько штук (и автопилоту на день)<input class="sin" id="s_take" type="number" min="1" max="500"></label></div>
 <button id="t_open" class="yes" style="width:100%;margin-top:8px">🏆 Топ-48: оценить и сохранить</button>
@@ -5763,7 +5801,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <select id="k_kind" class="sin"><option value="junk">Убрать мусор</option><option value="top">Оставить только топ</option></select></div>
 <div id="k_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="k_cells"></div>
 <div class="bar"><button id="k_go" class="yes" style="grid-column:1/3">🧹 Убрать отмеченные</button><button id="k_undo">↩ Вернуть последнее</button><button id="k_close">✖ Закрыть</button></div></div>
-<div id="fgrid" class="gridbox"><div id="f_tune" class="row" style="display:none;align-items:center;gap:8px;color:#93a0bb;margin:6px 2px"><span id="f_strict_t"></span><input id="f_strict" type="range" min="0" max="95" step="5" style="flex:1"><label><input id="f_variety" type="checkbox"> без похожих</label></div><div id="f_bands" class="tags" style="display:none;gap:6px;flex-wrap:wrap;margin:6px 2px"></div><div id="f_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="f_cells"></div>
+<div id="fgrid" class="gridbox"><div id="f_tune" class="row" style="display:none;align-items:center;gap:8px;color:#93a0bb;margin:6px 2px"><span id="f_strict_t"></span><input id="f_strict" type="range" min="0" max="95" step="5" style="flex:1"><label><input id="f_variety" type="checkbox"> без похожих</label></div><button id="f_sure" style="display:none;width:100%"></button><div id="f_bands" class="tags" style="display:none;gap:6px;flex-wrap:wrap;margin:6px 2px"></div><div id="f_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="f_cells"></div>
 <div class="bar"><button id="f_save" class="yes" style="grid-column:1/3;display:none">💾 Сохранить топ в папку (кроме 👎)</button><button id="f_rest" class="yes" style="grid-column:1/3;display:none">👍 Остальные на экране хорошие</button><select id="f_kind" class="sin"><option value="top">🏆 Топ-48</option><option value="doubt">🎯 Спорные: учат сильнее всего</option><option value="">🆕 Новые удачные</option><option value="low">🔍 Пропущенный топ: 1–5 баллов</option><option value="picked">🏆 Последний отбор</option><option value="auto">📁 Папка автопилота</option><option value="topdir">📁 Папка «Топ»</option><option value="swept">🗑 Отсев: что убрал сам</option><option value="mine">✏️ Мои оценки: исправить</option></select><button id="f_close">✖ Закрыть</button></div></div>
 <div id="dgrid" class="gridbox"><div id="d_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="d_cells"></div>
 <div class="bar"><button id="d_close" style="grid-column:1/3">✖ Закрыть</button></div></div>
@@ -5881,6 +5919,8 @@ const helpText=b=>{
  if(b.id==='liked_search')return 'Отдельный поиск: использует только выбранную папку лайков и твои дополнительные лайки. Старые дизлайки и оценки не участвуют. Обрабатывает галерею партиями до 300 новых фото за запуск.';
  if(mode==='liked'&&b.dataset.s!==undefined)return 'В режиме поиска по лайкам: оценка 6–10 добавит фото в положительный профиль. Оценка 0–5 лишь скроет фото из этой очереди и НЕ станет дизлайком для обучения.';
  if(b.id==='fix')return 'Проверить спорные: показывает кадры, в которых модель менее уверена. Твои оценки особенно полезны здесь.';
+ if(b.id==='y_open')return 'Проверить себя: показывает 40 ваших уже оценённых фото без прошлой оценки. Итог: на сколько процентов вы сами совпадаете с собой. Выше этого числа не поднимется ни одна модель. Где ответы разошлись, оценкой становится середина.';
+ if(b.id==='f_sure')return 'Ставит строгость, при которой на ваших прошлых оценках нравились 95% показанных фото. Фото станет меньше, зато почти без промахов. Автопилот и «Отобрать лучшие» берут ту же строгость.';
  if(b.id==='show_photos')return 'Показать фотографии: открывает настоящие фото выбранной папки (или всей галереи) по порядку.';
  if(b.id==='v_all')return 'Все фото: просмотр всех фото выбранного источника с кнопками «Назад» и «Дальше». Можно ставить и менять оценки.';
  if(b.id==='v_liked')return 'Понравившиеся: фото с вашей оценкой 7.5 и выше.';
@@ -6079,17 +6119,17 @@ let gridShown=[];
 function gridDraw(r){gridShown=r.items.map(x=>x.id);const box=$('grid_cells');box.textContent='';
  r.items.forEach(x=>{const d=document.createElement('div');d.dataset.id=x.id;
   const im=document.createElement('img');im.src='/img?t='+T+'&id='+x.id+'&s=360';im.loading='lazy';d.appendChild(im);
-  d.onclick=()=>{d.classList.toggle('on');gridCount()};box.appendChild(d)});
- $('grid_info').textContent=(r.msg||'Тапните фото, которые вам нравятся. Остальные считаются «не нравится» (вес ниже обычного).')+' Оценок за сессию: '+r.rated;
+  d.onclick=()=>{const on=d.classList.contains('on'),mid=d.classList.contains('mid');d.classList.toggle('on',!on&&!mid);d.classList.toggle('mid',on);gridCount()};box.appendChild(d)});
+ $('grid_info').textContent=(r.msg||'Тап: ❤ нравится. Ещё тап: 👌 нормально, но не то (с ней модель заметно точнее). Остальные считаются «не нравится» (вес ниже обычного).')+' Оценок за сессию: '+r.rated;
  gridCount()}
-function gridCount(){const n=document.querySelectorAll('#grid .g div.on').length;
- $('grid_ok').textContent='✔ Готово (нравится: '+n+') · следующая пачка'}
+const gridIds=mark=>[...document.querySelectorAll('#grid .g div.'+mark)].map(d=>+d.dataset.id);
+function gridCount(){const n=gridIds('on').length,m=gridIds('mid').length;
+ $('grid_ok').textContent='✔ Готово (❤ '+n+(m?', 👌 '+m:'')+') · следующая пачка'}
 async function gridGo(path,body){$('grid_info').textContent='Секунду…';
  try{gridDraw(await api(path,body))}catch(e){$('grid_info').textContent='Ошибка связи. Повторите.'}}
 $('grid_btn').onclick=()=>{$('grid').style.display='block';gridGo('/grid',{n:12})};
 $('grid_close').onclick=()=>{$('grid').style.display='none';call('/next',{mode:'teach'})};
-$('grid_ok').onclick=()=>{const liked=[...document.querySelectorAll('#grid .g div.on')].map(d=>+d.dataset.id);
- gridGo('/gridsave',{shown:gridShown,liked:liked,n:12})};
+$('grid_ok').onclick=()=>gridGo('/gridsave',{shown:gridShown,liked:gridIds('on'),middle:gridIds('mid'),n:12});
 $('grid_undo').onclick=()=>gridGo('/gridundo',{n:12});
 async function checkGo(done){$('c_info').textContent='Секунду…';try{const r=await api('/recheck',{done}),box=$('c_cells');box.textContent='';
   r.items.forEach(x=>{const d=document.createElement('div'),im=document.createElement('img'),i=document.createElement('i');
@@ -6143,13 +6183,13 @@ $('v_open').onclick=()=>{const links=$('s_links').value.split(/[\\s,;]+/).filter
 $('v_next').onclick=siteMore;
 $('v_back').onclick=()=>{if(!siteStack.length||siteBusy)return;const o=siteStack.pop();siteCur=o.cur;siteSrc=o.src;siteEnd=o.end;
  $('v_cells').replaceChildren(...o.cells);$('v_tags').replaceChildren(...o.tags);$('v_info').textContent=o.info;favDraw();siteFoot();$('sgrid').scrollTop=o.top};
-let versusId=0,versusBusy=false,lessonOn=false;
-async function versusGo(answer){if(versusBusy)return;versusBusy=true;try{const r=await api('/versus',{answer,id:versusId,lesson:lessonOn});versusId=r.now?r.now.id:0;
+let versusId=0,versusBusy=false,lessonOn=false,mirrorOn=false;
+async function versusGo(answer){if(versusBusy)return;versusBusy=true;try{const r=await api(mirrorOn?'/mirror':'/versus',{answer,id:versusId,lesson:lessonOn});versusId=r.now?r.now.id:0;
   for(const n of ['now','like','bad']){const im=$('w_'+n);if(r[n])im.src='/img?t='+T+'&id='+r[n].id+(n==='now'?'':'&s=360');else im.removeAttribute('src')}
   const pc=x=>x&&x.same!==null?' · похоже на '+x.same+'%':'';$('w_likes').textContent=r.now?'👍 ваш лайк'+pc(r.like):'';$('w_bads').textContent=r.now?'👎 ваш дизлайк'+pc(r.bad):'';
   $('wgrid').classList.toggle('over',!r.now);document.querySelectorAll('[data-w]').forEach(b=>{b.disabled=!r.now});$('w_info').textContent=r.msg||('На что больше похоже по вкусу фото сверху?'+(r.score===null?'':' Модель даёт ему '+r.score+' из 10.'));$('w_undo').disabled=!r.undo;$('wgrid').scrollTop=0}
  catch(e){$('w_info').textContent='Ошибка связи. Нажмите ещё раз.'}finally{versusBusy=false}}
-for(const [n,on] of [['w_open',false],['l_open',true]])$(n).onclick=()=>{lessonOn=on;versusId=0;$('wgrid').style.display='block';versusGo('')};$('w_close').onclick=()=>{$('wgrid').style.display='none';call('/next',{mode})};
+for(const [n,on,self] of [['w_open',false,false],['l_open',true,false],['y_open',false,true]])$(n).onclick=()=>{lessonOn=on;mirrorOn=self;versusId=0;$('wgrid').classList.toggle('alone',self);$('wgrid').style.display='block';versusGo('')};$('w_close').onclick=()=>{$('wgrid').style.display='none';call('/next',{mode})};
 document.querySelectorAll('[data-w]').forEach(b=>{b.onclick=()=>versusGo(b.dataset.w)});
 let sweepBusy=false;
 function sweepLabel(){const n=document.querySelectorAll('#k_cells div.on').length;$('k_go').textContent=n?'🧹 Убрать отмеченные: '+n:document.querySelector('#k_cells div')?'➡ Оставить эти, дальше':'🔄 Проверить ещё раз'}
@@ -6190,7 +6230,8 @@ async function freshGo(first,keep){if(freshBusy||freshNext===null)return;freshBu
   if(first&&freshKind==='top')$('f_info').textContent=r.items.length?'Лучшее из всей галереи, что вы ещё не оценили. Оцените и сохраните: оценённые исчезают, за ними придут следующие.':r.note||'Топа пока нет: нужен рейтинг. Нажмите «🧠 Обучить» или дождитесь умного режима.';
   if(first&&freshKind==='picked')$('f_info').textContent=r.items.length?'Последний отбор, лучшие сверху. Файлы лежат в папке NEIRO_Best/Авто. Ваши 🔥 👍 👎 учат модель, 👎 уберёт фото из папки.':'Здесь пусто: нажмите «🏆 Отобрать лучшие фото».';
   if(first&&freshKind==='doubt')$('f_info').textContent=r.items.length?'Модель сомневается: шанс около 50%. Одна оценка здесь учит больше, чем в топе.':r.note||'Нужен рейтинг: сначала обучите модель.';
-  if(r.strict!==undefined){$('f_strict').value=r.strict;$('f_variety').checked=!!r.variety;strictText()}
+  if(r.strict!==undefined){$('f_strict').value=r.strict;$('f_variety').checked=!!r.variety;strictText();
+   const u=$('f_sure'),g=r.sure;u.style.display=g&&freshKind==='top'?'block':'none';if(g){u.textContent='🎯 '+(g.good>=.95?'Точность 95%':'Самый точный отбор')+': строгость '+g.line+'% (из таких вам нравились '+Math.round(g.good*100)+'%)';u.disabled=r.strict===g.line;u.onclick=()=>{$('f_strict').value=g.line;$('f_strict').onchange()}}}
   if(first&&freshKind==='mine')$('f_info').textContent='Ваши оценки, последние сверху. Нажмите другую, чтобы исправить.';
   if(first&&freshKind==='swept'&&r.items.length)$('f_info').textContent='Это я убрал сам. Если фото хорошее, поставьте оценку: оно вернётся на место, а я запомню.';
   if(first&&!freshKind&&r.waiting)$('f_info').textContent+=' Ещё проверяю новых: '+r.waiting+'.';
@@ -6198,7 +6239,7 @@ async function freshGo(first,keep){if(freshBusy||freshNext===null)return;freshBu
   if(!r.items.length&&freshNext!==null)setTimeout(()=>freshGo(false),50)}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{freshBusy=false}}
 function strictText(){$('f_strict_t').textContent='Строгость '+$('f_strict').value+'%'}
 $('f_strict').oninput=strictText;$('f_strict').onchange=$('f_variety').onchange=async()=>{try{await api('/smart',{strict:$('f_strict').value,variety:$('f_variety').checked?1:0});freshOpen('top')}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}};
-function freshOpen(kind,band){if(!band)freshBand='';$('f_rest').style.display='none';$('f_bands').style.display='none';$('f_tune').style.display=kind==='top'?'flex':'none';freshKind=kind;$('f_kind').value=kind;$('f_save').style.display=kind==='top'?'block':'none';$('fgrid').style.display='block';$('fgrid').scrollTop=0;$('f_cells').textContent='';$('f_info').textContent='Секунду…';freshNext=0;freshBusy=false;freshGo(true)}
+function freshOpen(kind,band){if(!band)freshBand='';$('f_rest').style.display='none';$('f_bands').style.display='none';$('f_tune').style.display=kind==='top'?'flex':'none';$('f_sure').style.display='none';freshKind=kind;$('f_kind').value=kind;$('f_save').style.display=kind==='top'?'block':'none';$('fgrid').style.display='block';$('fgrid').scrollTop=0;$('f_cells').textContent='';$('f_info').textContent='Секунду…';freshNext=0;freshBusy=false;freshGo(true)}
 let takeSeen=null,takeLast=0;
 function takeGo(n){takeSeen=takeLast;call('/act',{mode,act:'take',count:Number(n)})}
 function takeShow(d){takeLast=d.taken||0;if(takeSeen===null)return;
@@ -6384,6 +6425,7 @@ class Panel:
         self.lesson_on, self.best_opened = False, time.time()
         self.versus, self.versus_queue, self.versus_refs = {}, [], None    # режим «Сравнение»
         self.check_items = {}                 # сетка «Перепроверить мои оценки»
+        self.mirror, self.mirror_queue = {}, []     # «Проверить себя»
         try:
             self.tag_info()                          # поправки за теги (если они проверены) — до первых прогнозов
         except Exception:
@@ -7782,6 +7824,73 @@ class Panel:
         waits = self.start("train-quick")
         return text + (" Обучение начнётся после текущей задачи." if waits else " Модель уже учится на ваших ответах.")
 
+    # ── «Проверить себя»: ваши же фото ещё раз, без прошлой оценки и без подсказок
+    def mirror_step(self, data):
+        """Показать оценённое фото снова. Если ответ другой, оценкой становится середина: правда где-то между."""
+        store, db, msg = self.app.store, self.app.store.db, ""
+        now, answer = self.mirror.get("now"), data.get("answer")
+        current = now is not None and data.get("id") == now["id"]
+        if current and answer in self.VERSUS:
+            new = self.VERSUS[answer]
+            now["before"] = db.execute("SELECT score,session,ts,origin,fkey FROM ratings WHERE dhash=?", (now["hash"],)).fetchall()
+            if self.recent_mark(now["score"]) != answer:
+                with db:
+                    db.execute("UPDATE ratings SET score=?,session=?,ts=?,origin='manual' WHERE dhash=?",
+                               ((now["score"] + new) / 2, self.session, time.time(), now["hash"]))
+                self.dirty = True
+            store.put("mirror", (store.get("mirror") or [])[-1999:] + [[now["hash"], now["score"], new]])
+            self.mirror = {"last": now}
+        elif current and answer == "skip":
+            self.mirror.pop("now")
+        elif answer == "undo" and self.mirror.get("last"):
+            last = self.mirror["last"]
+            with db:
+                db.executemany("UPDATE ratings SET score=?,session=?,ts=?,origin=? WHERE fkey=?", last["before"])
+            store.put("mirror", (store.get("mirror") or [])[:-1])
+            self.mirror_queue[:0] = [last] + ([now] if now else [])
+            self.mirror, msg = {}, "Отменено, оцените ещё раз. "
+        elif now:                                 # открыли заново: то же фото
+            self.mirror_queue.insert(0, now)
+            self.mirror.pop("now")
+        if not self.mirror_queue and not answer:
+            self.mirror_queue = self.mirror_fill()
+            if not self.mirror_queue:
+                return {"msg": "Пока нечего переспросить: нужны оценки старше 12 часов, и лайки, и дизлайки."}
+        if not self.mirror_queue:
+            self.autotrain()
+            return {"msg": mirror_line(store) or f"Повторных оценок пока мало, для вывода нужно {MIRROR_FROM}. Откройте ещё раз."}
+        now = self.mirror["now"] = self.mirror_queue.pop(0)
+        self.grid_serial += 1
+        now["id"] = self.grid_serial
+        self.mirror[now["id"]] = now
+        return {"score": None, "now": {"id": now["id"]}, "undo": "last" in self.mirror,
+                "msg": msg + f"Осталось {len(self.mirror_queue) + 1}. Вы это фото уже оценивали. Как оно вам сегодня?"}
+
+    def mirror_fill(self):
+        """Поровну случайных лайков и дизлайков, которые ещё не переспрашивали."""
+        done, sides = {row[0] for row in self.app.store.get("mirror") or []}, ([], [])
+        for hsh, score, _last in self.app.store.db.execute(
+                "SELECT dhash,score,MAX(ts) AS last FROM ratings WHERE dhash!='' GROUP BY dhash HAVING last<?",
+                (time.time() - MIRROR_REST,)):
+            if hsh not in done:
+                sides[score >= LIKE_LINE].append((hsh, score))
+        out = []
+        for side in sides:
+            random.shuffle(side)
+            found = ({"hash": hsh, "score": score, "path": self.photo_file(hsh)} for hsh, score in side)
+            out.append(list(itertools.islice((item for item in found if item["path"]), MIRROR_SIDE)))
+        if not all(out):
+            return []
+        queue = out[0] + out[1]
+        random.shuffle(queue)
+        return queue
+
+    def photo_file(self, hsh):
+        """Где сейчас лежит фото с таким отпечатком (или None)."""
+        rows = self.app.store.db.execute("SELECT path FROM ratings WHERE dhash=? UNION ALL SELECT path FROM photos WHERE dhash=?",
+                                         (hsh, hsh)).fetchall()
+        return next((path for path, in rows if path and Path(path).is_file()), None)
+
     def versus_near(self, item):
         """(похожий лайк, похожий дизлайк) по тому, что видит нейросеть; без векторов — просто ваши последние."""
         if self.versus_refs is None:
@@ -8101,7 +8210,8 @@ class Panel:
                         f"В этой пачке 9–10 не найдено: ни у одного фото шанс понравиться не дотягивает до {settings['strict']}%. "
                         "Найдите новые («🔎 Искать сейчас») или сдвиньте строгость влево.")
             return {"items": out, "next": None, "weak": 0, "waiting": 0, "floor": floor, "note": note,
-                    "strict": settings["strict"], "variety": settings["variety"]}
+                    "strict": settings["strict"], "variety": settings["variety"],
+                    "sure": (((self.model.d.get("metrics") if self.model else None) or {}).get("top") or {}).get("sure")}
         shown, out, weak, waiting, more = {i["dhash"] for i in self.recent_items.values()}, [], 0, 0, True
         # оценённое (и его копии) больше не показываем; исправить оценку можно в списке «Мои оценки»
         rated = HashIndex(rated_hashes(self.app.store)) if kind != "mine" else None
@@ -8192,14 +8302,13 @@ class Panel:
         sure = set(store.get("confirmed") or [])
         todo = [h for h in store.get("suspects") or [] if h not in sure][:SUSPECTS * 3]
         for hsh in todo:
-            rows = db.execute("SELECT path,score FROM ratings WHERE dhash=? ORDER BY ts DESC", (hsh,)).fetchall()
-            paths = [r[0] for r in rows] + [r[0] for r in db.execute("SELECT path FROM photos WHERE dhash=?", (hsh,))]
-            path = next((p for p in paths if p and Path(p).is_file()), None)
+            rows = db.execute("SELECT score FROM ratings WHERE dhash=? ORDER BY ts DESC", (hsh,)).fetchall()
+            path = self.photo_file(hsh)
             if not rows or path is None:
                 continue
             self.grid_serial += 1
             self.check_items[self.grid_serial] = {"path": path, "hash": hsh}
-            out.append({"id": self.grid_serial, "like": rows[0][1] >= LIKE_LINE})
+            out.append({"id": self.grid_serial, "like": rows[0][0] >= LIKE_LINE})
             if len(out) >= 12:
                 break
         return {"items": out, "msg": "" if out else
@@ -9501,9 +9610,9 @@ class Panel:
         return {"items": out, "msg": msg, "rated": self.rated, "undo": len(self.grid_done)}
 
     def grid_save(self, data):
-        """Тап = нравится (9). Остальные фото пачки = не нравится (1) с пониженным весом, без копирования файлов."""
-        shown = {int(i) for i in data.get("shown", []) if str(i).lstrip("-").isdigit()}
-        liked = {int(i) for i in data.get("liked", []) if str(i).lstrip("-").isdigit()}
+        """Тап = нравится (9), второй тап = 👌 (6). Остальные фото пачки = не нравится (1) с пониженным весом, без копирования файлов."""
+        shown, liked, middle = ({int(i) for i in data.get(key, []) if str(i).lstrip("-").isdigit()}
+                                for key in ("shown", "liked", "middle"))
         done = []
         for gid in sorted(shown):
             item = self.grid_items.get(gid)
@@ -9513,8 +9622,9 @@ class Panel:
                 record = apply_rating(self.app, item, self.GRID_LIKE, self.session, self.model)
             else:
                 item["_prior"] = prior_ratings(self.app.store.db, item)
-                add_rating(self.app.store, item, item["path"], self.GRID_DISLIKE, self.session,
-                           item["score"] if self.model else None, "grid")
+                score, origin = (self.VERSUS["mid"], "manual") if gid in middle else (self.GRID_DISLIKE, "grid")
+                add_rating(self.app.store, item, item["path"], score, self.session,
+                           item["score"] if self.model else None, origin)
                 record = (item, None, False)
             done.append(record)
             self.queue.remove(item)
@@ -9984,7 +10094,7 @@ def serve(app, args):
                     with lock:
                         wanted = int(q.get("id", 0))
                         item = (panel.items.get(wanted) or panel.grid_items.get(wanted)
-                                or panel.best_items.get(wanted) or panel.check_items.get(wanted) or panel.saved_items.get(wanted)
+                                or panel.best_items.get(wanted) or panel.check_items.get(wanted) or panel.mirror.get(wanted) or panel.saved_items.get(wanted)
                                 or panel.versus.get(wanted) or panel.recent_items.get(wanted) or panel.sweep_items.get(wanted))
                         path = item["path"] if item else None
                     side = 360 if q.get("s") == "360" else 1000          # миниатюры сетки меньше
@@ -10049,7 +10159,7 @@ def serve(app, args):
                        "/folder": panel.folder,
                        "/grid": panel.grid, "/gridsave": panel.grid_save, "/gridundo": panel.grid_undo,
                        "/best": panel.best_grid, "/bestsave": panel.best_download, "/grab": panel.grab,
-                       "/smart": panel.smart_config, "/ready": panel.ready_check, "/versus": panel.versus_step, "/recent": panel.recent_photos, "/sweep": panel.sweep_list, "/sweepgo": panel.sweep_go, "/recentrate": panel.recent_rate, "/topsave": panel.top_save, "/kept": panel.kept_edit, "/saved": panel.saved_photos, "/recheck": panel.recheck, "/flip": panel.flip,
+                       "/smart": panel.smart_config, "/ready": panel.ready_check, "/versus": panel.versus_step, "/mirror": panel.mirror_step, "/recent": panel.recent_photos, "/sweep": panel.sweep_list, "/sweepgo": panel.sweep_go, "/recentrate": panel.recent_rate, "/topsave": panel.top_save, "/kept": panel.kept_edit, "/saved": panel.saved_photos, "/recheck": panel.recheck, "/flip": panel.flip,
                        "/favtags": panel.fav_tags, "/tagfav": panel.tag_fav}
             outside = {"/site": site.show, "/sitemore": site.more, "/sitelike": site.like, "/sitestate": site.states, "/lowgrab": site.low}   # сеть: без общего замка
             actions.update(outside)

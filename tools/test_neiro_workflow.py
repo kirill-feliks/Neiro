@@ -438,6 +438,13 @@ class PanelLogicTests(unittest.TestCase):
             self.panel.grid_undo({"n": 6})
         self.assertEqual(self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], before)
 
+    def test_second_tap_in_the_grid_is_the_middle_grade(self):
+        ids = [x["id"] for x in self.panel.grid({"n": 6})["items"]]
+        with silence():
+            self.panel.grid_save({"shown": ids, "liked": ids[:1], "middle": ids[1:3], "n": 6})
+        rows = self.app.store.db.execute("SELECT score,origin FROM ratings ORDER BY ts DESC LIMIT 6").fetchall()
+        self.assertEqual(sorted(rows), [(1.0, "grid")] * 3 + [(6.0, "manual")] * 2 + [(9.0, "manual")])
+
     def test_grid_dislike_has_lower_training_weight_and_files_are_untouched(self):
         batch = self.panel.grid({"n": 6})
         ids = [x["id"] for x in batch["items"]]
@@ -2516,19 +2523,57 @@ class GoldJudgeTests(unittest.TestCase):
         gold = {s[3] for s in self.samples if s[1] == 10}
         self.assertGreater(sum(i["dhash"] in gold for i in items[:20]), 14)
 
-    def test_photos_like_past_mistakes_go_down(self):
-        half, y = self.samples[:400], [s[1] for s in self.samples[:400]]
-        trap = lambda i: self.vecs[i, 2] > 0.6                       # модель вслепую переоценила именно такие
-        blind = [9.0 if trap(i) else 5.0 for i in range(400)]
-        state = APP.hard_fit(half, y, blind)
-        marks = {int(h, 16) for h in state["emb"]["marks"]}
-        self.assertTrue(all(y[h - 1] < APP.TASTY_LINE for h in marks))
-        self.assertGreater(sum(trap(h - 1) for h in marks), 0.9 * len(marks))
-        model = APP.Model({"nets": [], "hard": state})
-        order = [i["dhash"] for i in APP.top_order(model, [{"score": 9.0, "dhash": s[3]} for s in self.samples[400:]])]
-        self.assertGreater(sum(trap(h - 1) for h in order[-60:]), 2 * sum(trap(h - 1) for h in order[:60]))
-        self.assertEqual(model.top_extra([999999]), [0.0])           # без вектора не трогаем
-        self.assertEqual(APP.hard_fit(half[:50], y[:50], blind[:50]), {})
+    def test_ceiling_is_how_often_a_person_repeats_their_own_answers(self):
+        r = random.Random(2)
+        rows = [["", old, old if r.random() < 0.8 else 10.0 - old] for old in (9.0, 1.0) * 100]
+        rate, error = APP.mirror_rate(rows)
+        self.assertAlmostEqual(rate, 0.8, delta=0.06)
+        self.assertLess(error, 0.1)
+        self.assertGreater(APP.mirror_rate(rows[:40])[1], error)        # мало ответов: погрешность больше
+        self.assertEqual(APP.mirror_rate([["", old, old] for old in (9.0, 1.0) * 20]), (1.0, 0.05))
+        self.assertIsNone(APP.mirror_rate(rows[:10]))
+        self.assertIsNone(APP.mirror_rate([["", 9.0, 9.0]] * 50))
+
+    def test_accuracy_is_shown_for_each_grade(self):
+        r = random.Random(3)
+        y = [10.0, 8.5, 6.0, 1.0] * 300
+        rates = APP.level_rates([t + r.gauss(0, 4) for t in y], y)
+        self.assertEqual(list(rates), ["🔥", "👍", "👌"])
+        self.assertEqual(sorted(rates.values(), reverse=True), list(rates.values()))
+        self.assertEqual(APP.level_rates([1.0] * 10, [10.0] * 5 + [1.0] * 5), {})
+        self.assertIn("🔥 94%", " ".join(APP.check_lines({"pairs": 0.9, "levels": {"🔥": 0.94}})))
+
+    def test_sure_line_finds_the_softest_strictness_with_wanted_accuracy(self):
+        import numpy as np
+        r = np.random.default_rng(5)
+        chance = r.random(8000)
+        good = r.random(8000) < chance                                  # шанс честный
+        found = APP.sure_line(chance, good)
+        right = lambda line: good[chance * 100 >= line].mean()
+        self.assertGreaterEqual(right(found["line"]), APP.SURE)
+        self.assertLess(right(found["line"] - 5), APP.SURE)             # мягче уже нельзя
+        self.assertAlmostEqual(found["share"], 1 - found["line"] / 100, delta=0.02)
+        weak = APP.sure_line(chance * 0.85, r.random(8000) < chance * 0.85)
+        self.assertLess(weak["good"], APP.SURE)                         # такой точности нет: честно отдаём лучшее
+        self.assertGreater(weak["good"], 0.75)
+        self.assertIsNone(APP.sure_line(chance[:20], good[:20]))
+
+    def test_growth_compares_half_of_ratings_with_all_of_them(self):
+        import numpy as np
+        r = np.random.default_rng(7)
+        X = r.normal(size=(1600, 8)).astype(np.float16)
+        y = np.where(X[:, 0] * X[:, 1] + X[:, 2] * X[:, 3] > 0, 9.0, 1.0).tolist()      # такой вкус без сотен примеров не понять
+        samples = [([0.0], y[i], 1.0, i + 1) for i in range(1600)]
+        members = {"emb": {"strict": dict.fromkeys(range(1600), 0.0), "state": {"kern": {"gamma": 1.0, "lam": 0.5}}}}
+        with mock.patch.dict(APP.EMB_VECS, {i + 1: v for i, v in enumerate(X)}, clear=True):
+            half, whole = APP.growth_rate(samples, y, [1.0] * 1600, [i % 5 for i in range(1600)], members)
+            self.assertGreater(whole, half)
+            self.assertGreater(half, 0.6)
+            members["emb"]["strict"] = dict.fromkeys(range(500), 0.0)
+            self.assertIsNone(APP.growth_rate(samples, y, [1.0] * 1600, [i % 5 for i in range(1600)], members))
+        text = " ".join(APP.check_lines({"pairs": 0.9, "growth": [0.81, 0.825]}))
+        self.assertIn("1.5%", text)
+        self.assertNotIn("Рост", " ".join(APP.check_lines({"pairs": 0.9, "growth": [0.83, 0.825]})))
 
     def test_chance_is_honest_and_never_grows_when_the_score_falls(self):
         r = random.Random(4)
@@ -2546,13 +2591,15 @@ class GoldJudgeTests(unittest.TestCase):
         y = [s[1] for s in self.samples]
         blind = [max(0, min(10, v + r.gauss(0, 2.5))) for v in y]
         with mock.patch.object(APP, "GOLD_MIN", 40):
-            top = APP.top_check({}, self.samples, y, blind, APP.make_folds(self.samples, 5))
+            top = APP.top_check(self.samples, y, blind, APP.make_folds(self.samples, 5))
         self.assertGreater(top["p10"], 0.8)
         self.assertGreaterEqual(top["ndcg"], top["before"]["ndcg"] - 0.03)
         fill = [top["strict"][k][0] for k in ("50", "70", "90")]
         self.assertEqual(fill, sorted(fill, reverse=True))
-        self.assertIn("P@10", " ".join(APP.check_lines({"pairs": 0.9, "top": top})))
-        self.assertIsNone(APP.top_check({}, self.samples[:100], y[:100], blind[:100], [0] * 100))
+        text = " ".join(APP.check_lines({"pairs": 0.9, "top": top}))
+        self.assertIn("P@10", text)
+        self.assertIn(f"при строгости {top['sure']['line']}%", text)
+        self.assertIsNone(APP.top_check(self.samples[:100], y[:100], blind[:100], [0] * 100))
 
     def test_being_a_reference_photo_gives_no_hint_about_the_answer(self):
         """Лайков среди образцов больше, чем среди всех фото: образцы из проверяемого фолда молчат."""
@@ -3234,6 +3281,35 @@ class SmartModeTests(unittest.TestCase):
         self.panel.versus_step({"answer": "skip", "id": again["now"]["id"]})
         self.assertEqual(count(), before)
         self.assertNotEqual(self.panel.versus["now"]["path"], path)
+
+    def test_self_check_asks_again_without_hints_and_meets_in_the_middle(self):
+        store, db = self.app.store, self.app.store.db
+        rated = lambda: dict(db.execute("SELECT dhash,score FROM ratings"))
+        with mock.patch.object(APP, "MIRROR_REST", -60):
+            with db:                                            # только что оценённое не переспрашиваем
+                late = db.execute("SELECT dhash FROM ratings LIMIT 1").fetchone()[0]
+                db.execute("UPDATE ratings SET ts=? WHERE dhash=?", (time.time() + 9999, late))
+            before, page = rated(), self.panel.mirror_step({})
+            queue = [self.panel.mirror["now"], *self.panel.mirror_queue]
+            self.assertNotIn(late, [q["hash"] for q in queue])
+            self.assertEqual({q["score"] >= APP.LIKE_LINE for q in queue}, {True, False})
+            self.assertEqual((set(page["now"]), page["score"]), ({"id"}, None))      # прошлая оценка не выдаётся
+            first = self.panel.mirror["now"]
+            other = "bad" if first["score"] >= APP.LIKE_LINE else "wow"
+            self.panel.mirror_step({"answer": other, "id": page["now"]["id"]})
+            self.assertEqual(rated()[first["hash"]], (first["score"] + APP.Panel.VERSUS[other]) / 2)
+            page = self.panel.mirror_step({"answer": "undo"})
+            self.assertEqual((rated(), store.get("mirror")), (before, []))
+            self.assertEqual(self.panel.mirror["now"]["hash"], first["hash"])
+            while page.get("now"):                              # на остальное отвечаем как в прошлый раз
+                same = self.panel.recent_mark(self.panel.mirror["now"]["score"])
+                page = self.panel.mirror_step({"answer": same, "id": page["now"]["id"]})
+            self.assertEqual(rated(), before)
+            asked = {row[0] for row in store.get("mirror")}
+            self.assertEqual(asked, {q["hash"] for q in queue})
+            again = self.panel.mirror_step({})                  # второй заход: только новые фото
+            left = [self.panel.mirror["now"], *self.panel.mirror_queue] if again.get("now") else []
+            self.assertFalse(asked & {q["hash"] for q in left})
 
     def test_lesson_records_guesses_trains_and_reports(self):
         store = self.app.store
