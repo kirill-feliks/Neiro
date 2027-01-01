@@ -98,7 +98,7 @@ MIN_BEST_QUALITY = 4.0         # ниже — технический брак, �
 BROWSE_MODES = ("v_all", "v_liked", "v_disliked")   # режимы просмотра с кнопками «Назад/Дальше»
 IMPORT_BATCH = 300             # сколько фото из выбранной папки добавлять за один раз
 PHONE_VEC_SECONDS = 600        # векторы на телефоне: одна порция, потом очередь отдаётся обучению
-MODEL_REV = 6                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
+MODEL_REV = 7                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
 SMART_TICK = 15                # «Умный режим»: как часто решать, что делать дальше, сек
 SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0, "bulk": 1}   # настройки поиска
 SMART_TAG_REST = 3 * 86400     # недавно собранный тег отдыхает, пока есть другие
@@ -117,7 +117,7 @@ CONFLICTS, CONFLICT_SIMILAR = 30, 0.97   # сколько спорных пар 
 SUSPECTS = 60                  # сколько подозрительных оценок предлагать перепроверить
 TAG_HELP = 0.35                # фото видела нейросеть: теги только подсказывают (поправка втрое меньше)
 SMART_FREE_GB = 5              # меньше свободного места: сбор не запускается
-SMART_FULL_NEW = 60            # новых оценок для полного обучения
+SMART_FULL_NEW = 60            # новых оценок для полного обучения (при большой базе больше: full_gap)
 SMART_FULL_HOURS = 2           # и не чаще этого
 VEC_DAY = 200                  # днём ради меньшего числа оценённых фото просмотр не запускается
 AUTO_PICK_HOURS = 20           # автопилот: раз в сколько часов отбирать лучшие новые фото
@@ -310,6 +310,8 @@ CREATE TABLE IF NOT EXISTS photo_tags(
 CREATE INDEX IF NOT EXISTS photo_tags_tag ON photo_tags(tag);
 CREATE TABLE IF NOT EXISTS photo_from(
     dhash TEXT PRIMARY KEY, site TEXT);
+CREATE TABLE IF NOT EXISTS photo_shoot(
+    dhash TEXT PRIMARY KEY, shoot TEXT);
 CREATE TABLE IF NOT EXISTS best_copies(
     src_path TEXT, size INTEGER, mtime INTEGER, dest TEXT, score REAL, ts REAL,
     PRIMARY KEY(src_path, size, mtime));
@@ -1915,8 +1917,8 @@ def near_top(sims):
     return np.partition(sims, -NEAR_K, axis=1)[:, -NEAR_K:].mean(1)
 
 
-def series_folds(X, fold):
-    """Кадры одной серии — в один фолд: иначе проверка узнаёт соседний кадр, а не вкус."""
+def series_first(X):
+    """Для каждого фото номер первого кадра той же серии (или свой)."""
     import numpy as np
     raw = X.astype(np.float32)
     raw /= np.maximum(np.linalg.norm(raw, axis=1, keepdims=True), 1e-6)
@@ -1926,7 +1928,54 @@ def series_folds(X, fold):
     first = np.minimum(first, np.arange(len(X)))
     for i in range(len(X)):
         first[i] = first[first[i]]
-    strict = fold[first]
+    return first
+
+
+SHOOT_MAX = 80                      # больше фото с одной страницы: это список тега, а не съёмка
+
+
+def shoot_folds(store, samples, folds):
+    """Съёмка целиком в одном фолде, для всех участников модели: (фолды, получилось ли).
+
+    Раньше так проверялись только нейросети, а основа (признаки, деревья, соседи) узнавала соседние кадры той же съёмки.
+    Её ошибка выходила нарисованной, и нейросети получали меньшую долю, чем заслужили: на съёмках целиком модель
+    угадывала новые фото заметно хуже."""
+    import numpy as np
+    emb_vectors(store)
+    phone_vectors(store)
+    vectors = max((EMB_VECS, PHONE_VECS), key=lambda known: sum(smp[3] in known for smp in samples))
+    have = [i for i, smp in enumerate(samples) if smp[3] in vectors]
+    if len(have) < 300:
+        return folds, False
+    first = list(range(len(samples)))
+
+    def root(i):
+        while first[i] != i:
+            first[i] = i = first[first[i]]
+        return i
+
+    def join(i, j):
+        a, b = root(i), root(j)
+        first[max(a, b)] = min(a, b)
+    for n, lead in enumerate(series_first(np.stack([vectors[samples[i][3]] for i in have]))):
+        join(have[n], have[lead])
+    place, shoots = {smp[3]: i for i, smp in enumerate(samples)}, {}
+    for hsh, shoot in store.db.execute("SELECT dhash,shoot FROM photo_shoot WHERE dhash IN (SELECT dhash FROM ratings)"):
+        if int(hsh, 16) in place:
+            shoots.setdefault(shoot, []).append(place[int(hsh, 16)])
+    for group in shoots.values():
+        for i in group[1:] if len(group) <= SHOOT_MAX else ():
+            join(group[0], i)
+    strict = [folds[root(i)] for i in range(len(samples))]
+    if max(strict.count(f) for f in set(strict)) >= 0.5 * len(strict):      # почти всё «похоже»: такое деление бесполезно
+        return folds, False
+    return strict, True
+
+
+def series_folds(X, fold):
+    """Кадры одной серии — в один фолд: иначе проверка узнаёт соседний кадр, а не вкус."""
+    import numpy as np
+    strict = fold[series_first(X)]
     # почти всё «похоже» (однообразная база): такое деление бесполезно
     return strict if np.bincount(strict).max() < 0.5 * len(X) else fold
 
@@ -2049,12 +2098,13 @@ def vectors_needed(total):
     return max(300, min(total // 3, VEC_FROM))
 
 
-def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=None, ignored=(), days=None):
+def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=None, ignored=(), days=None, shoots=False, spare=False):
     """Участник «нейросеть видит фото»: линейная часть + «островки вкуса» (ядро RBF).
 
     Настройки и доля выбираются на строгой проверке (серия целиком в одном фолде), поэтому узнавание
     соседнего кадра не засчитывается. Возвращает {state, blind, strict, plain} или None:
-    strict/plain — собственные прогнозы вслепую на строгих и на обычных фолдах {номер: прогноз}."""
+    strict/plain — собственные прогнозы вслепую на строгих и на обычных фолдах {номер: прогноз}.
+    shoots: фолды уже делят по съёмкам. spare: если в модели участник не нужен, всё равно вернуть его с пометкой weak."""
     import numpy as np
     vectors = EMB_VECS if vectors is None else vectors
     if not vectors:
@@ -2071,7 +2121,7 @@ def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=No
     yy = np.asarray([y[i] for i in have], dtype=np.float64)
     ww = np.asarray([wt[i] for i in have], dtype=np.float64)
     fold = np.asarray([folds[i] for i in have])
-    strict = series_folds(X, fold)
+    strict = fold if shoots else series_folds(X, fold)
     error = lambda pred: float((ww * (pred - yy) ** 2).sum())
 
     tried = linear_blind(Z, yy, ww, strict, used, (800.0,) if quick else (200.0, 800.0, 3000.0, 10000.0))
@@ -2108,8 +2158,10 @@ def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=No
         return None
     own = {i: float(p) for i, p in zip(have, oof)}
     share, err, base_err = best_share(final, own, y, wt, have)
-    if share <= 0 or err > 0.98 * base_err:                 # выигрыш меньше 2%: не усложняем
+    weak = share <= 0 or err > 0.98 * base_err              # выигрыш меньше 2%: не усложняем
+    if weak and not spare:
         return None
+    share = max(share, 0.6) if weak else share
     plain = own
     if (strict != fold).any():                              # то же на обычных фолдах: число сравнимо с прошлыми обучениями
         pred = linear_blind(Z, yy, ww, fold, used, (lam,))[lam]
@@ -2122,7 +2174,7 @@ def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=No
     calm = yy - np.asarray([moods.get(d, 0.0) for d in when])
     state = {**head_state(X, calm, ww, [samples[i][3] for i in have], lam, kern, vectors, ignored),
              "share": share, "mood": moods}
-    return {"state": state, "strict": own, "plain": plain}
+    return {"state": state, "strict": own, "plain": plain, "weak": weak}
 
 
 def both_fit(big, phone, y, wt, final):
@@ -2362,9 +2414,10 @@ def refresh_heads(store):
         return None
     emb_vectors(store)
     phone_vectors(store)
+    until = time.time()
     samples, days = load_samples(store), rating_days(store)
     done = False
-    for key, vectors in (("emb", EMB_VECS), ("emb2", PHONE_VECS)):
+    for key, vectors in (("emb", EMB_VECS), ("emb2", PHONE_VECS), ("scout", PHONE_VECS)):
         old = data.get(key)
         rows = [smp for smp in samples if smp[3] in vectors] if old else []
         if not old or len(rows) < 300 or len(rows) < 0.9 * old["n"]:
@@ -2378,9 +2431,99 @@ def refresh_heads(store):
         done = True
     if not done:
         return None
-    data.update(stamp=time.time(), count=len(samples), gold=gold_fit(samples))
+    data.update(stamp=time.time(), until=until, count=len(samples), gold=gold_fit(samples))
     save_model(store, data)
     return Model(data)
+
+
+def full_gap(total):
+    """Сколько новых оценок ждать до полного обучения. Быстрое каждый раз учится на всех оценках, а полное на большой
+    базе занимает телефон на минуты и почти ничего не меняет: 3% от базы, от 60 до 300."""
+    return int(max(SMART_FULL_NEW, min(300, 0.03 * total)))
+
+
+def full_runs(store):
+    """Полные обучения, точность которых можно сравнивать: проверенные тем же способом, что и последнее."""
+    full = [p for p in (store.get("train_history", []) or []) if not p.get("quick")]
+    return [p for p in full if p.get("check", 1) == full[-1].get("check", 1)]
+
+
+def strict_note(store):
+    """Почему процент вдруг стал ниже: проверка теперь не засчитывает кадры из знакомых съёмок."""
+    full = [p for p in (store.get("train_history", []) or []) if not p.get("quick")]
+    same = full_runs(store)
+    if not full or len(same) == len(full) or len(same) > 6 or same[-1].get("check", 1) < 2:
+        return ""
+    return (f"ℹ Процент до {day_time(same[0]['ts'])} и после сравнивать нельзя: проверка стала строже. Раньше засчитывались "
+            "и кадры из съёмок, которые модель уже видела, теперь только незнакомые съёмки. Меньшее число не значит, что она поглупела.")
+
+
+def taught(model):
+    """До какого времени оценки вошли в обучение. Поставленные, пока оно шло, в нём ещё не участвовали."""
+    stamp = model.d.get("stamp") or 0
+    return min(model.d.get("until") or stamp, stamp)
+
+
+class Fresh:
+    """Мгновенная поправка: насколько модель ошиблась на новых оценках, настолько поправляем похожие фото. Обучения ждать не нужно.
+
+    Проверка на настоящих оценках (EVA): сразу после 40 новых оценок кадры из тех же съёмок угадываются 0,87–0,89
+    вместо 0,71, остальные фото не хуже прежнего."""
+    WIDTH, LAM, MOST = 3.0, 0.5, 300
+
+    def __init__(self, model, store, nets=("emb", "emb2")):
+        import numpy as np
+        self.sides, self.count, self.last = {}, 0, taught(model)
+        rows = store.db.execute(
+            "SELECT dhash,score,feats,origin,ts FROM ratings WHERE ts>? AND ver=? AND dhash!='' AND feats IS NOT NULL "
+            "AND origin!='import' ORDER BY ts DESC LIMIT ?", (self.last, FEATURE_VERSION, self.MOST)).fetchall()
+        if not rows:
+            return
+        self.last = rows[0][4]
+        for key, known, table in (("emb", EMB_VECS, "photo_vectors"), ("emb2", PHONE_VECS, PHONE_TABLES[model.d.get("view") or "center"])):
+            state = model.d.get(key)
+            if key not in nets or not (state or {}).get("share"):
+                continue
+            size, here, vecs = len(state["w"]), [], []
+            for row in rows:
+                code = int(row[0], 16)
+                if code not in known:             # фото посмотрели уже после того, как панель прочла векторы
+                    found = store.db.execute(f"SELECT vec FROM {table} WHERE dhash=?", (row[0],)).fetchone()
+                    if found and len(found[0]) == 2 * size:
+                        known[code] = np.frombuffer(found[0], dtype=np.float16)
+                if code in known and len(known[code]) == size:
+                    here.append(row)
+                    vecs.append(known[code])
+            if not here:
+                continue
+            guess = model.predict_many([unpack(row[2]) for row in here], [int(row[0], 16) for row in here])
+            missed = np.asarray([row[1] - score for row, (score, _doubt) in zip(here, guess)])
+            mean = np.asarray(state["mean"], dtype=np.float32)
+            marks = near_unit(np.stack(vecs), mean)
+            near = np.exp(self.WIDTH * ((marks @ marks.T).astype(np.float64) - 1))
+            near[np.diag_indices(len(here))] += [self.LAM / (0.6 if row[3] == "grid" else 1.0) for row in here]
+            self.sides[key] = (mean, marks, np.linalg.solve(near, missed))
+            self.count = max(self.count, len(here))
+
+    def shift(self, key, vecs):
+        """Поправки к баллам фото с такими векторами."""
+        import numpy as np
+        mean, marks, pull = self.sides[key]
+        return np.exp(self.WIDTH * ((near_unit(vecs, mean) @ marks.T).astype(np.float64) - 1)) @ pull
+
+    def shifts(self, hashes):
+        """{отпечаток: поправка} для фото, которые видела нейросеть."""
+        import numpy as np
+        out = {}
+        for key, known in (("emb", EMB_VECS), ("emb2", PHONE_VECS)):
+            if key not in self.sides:
+                continue
+            size = len(self.sides[key][0])
+            todo = [h for h in hashes if h not in out and h in known and len(known[h]) == size]
+            for at in range(0, len(todo), 1000):
+                part = todo[at:at + 1000]
+                out.update(zip(part, self.shift(key, np.stack([known[h] for h in part])).tolist()))
+        return out
 
 
 def find_conflicts(samples, y):
@@ -2467,7 +2610,7 @@ def pair_rate(scores, y):
     return wins / (good * bad) if good and bad else None
 
 
-def train_check(store, samples, final, y, pairs):
+def train_check(store, samples, final, y, pairs, kind=1):
     """Почему число изменилось: сравнение с лучшим прошлым обучением на тех же фото, что были тогда."""
     when = {int(h, 16): ts for h, ts in store.db.execute(
         "SELECT dhash,MAX(ts) FROM ratings WHERE dhash!='' GROUP BY dhash")}
@@ -2482,7 +2625,7 @@ def train_check(store, samples, final, y, pairs):
     seen = lambda h: h in EMB_VECS or h in PHONE_VECS
     out = {"seen": rate(seen), "unseen": rate(lambda h: not seen(h)),
            "no_vec": sum(not seen(smp[3]) for smp in samples), "n": len(samples)}
-    past = [p for p in (store.get("train_history", []) or []) if not p.get("quick")]
+    past = [p for p in (store.get("train_history", []) or []) if not p.get("quick") and p.get("check", 1) == kind]
     best = max(past, key=lambda p: p["pairs"], default=None)
     if best and best["pairs"] > pairs:
         out.update(best=best["pairs"], best_ts=best["ts"], best_n=best["n"],
@@ -2649,6 +2792,7 @@ def ridge_plain(z, y, wt, folds, used, lams):
 
 def train(store, quick=False, verbose=True, samples=None, save=True):
     """Кросс-валидация → выбор регуляризации и долей ансамбля → финал."""
+    until = time.time()
     if samples is None:
         samples = load_samples(store, quick)
     scores = [s[1] for s in samples]
@@ -2684,7 +2828,12 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
         z = [[clamp((v - m) / s, -4.0, 4.0) for v, m, s in zip(f, mean, std)]
              for f in feats]
 
-    folds = make_folds(samples, 5)
+    folds, shoots = make_folds(samples, 5), False
+    if store is not None and np is not None:
+        try:
+            folds, shoots = shoot_folds(store, samples, folds)
+        except Exception as exc:                  # без деления по съёмкам обучение всё равно пройдёт
+            print(yellow(f"  съёмки не разделены: {str(exc)[:80]}"))
     used = sorted(set(folds))
     k = len(used)
     center = dot(wt, y) / sum(wt)
@@ -2754,21 +2903,27 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
             view = choose_view(store, samples, y, wt, folds, used, final, verbose)
         except Exception as exc:                  # проверка нового взгляда обучению не мешает
             print(yellow(f"  взгляд на фото целиком пропущен: {str(exc)[:80]}"))
-    before_emb, strict, members = final, list(final), {}   # оба вида векторов сравниваем с одной основой
+    before_emb, strict, members, scout, trouble = final, list(final), {}, None, {}   # оба вида векторов сравниваем с одной основой
     for key, name, loader, vectors in (("emb", "ViT-L-14", emb_vectors, EMB_VECS),
                                        ("emb2", "телефона", phone_vectors, PHONE_VECS)):
         try:
             if store is not None:
                 loader(store, view) if key == "emb2" else loader(store)
             found = emb_fit(samples, y, wt, folds, used, quick, before_emb, vectors=vectors,
-                            ignored=ignored_photos(store), days=rating_days(store)) if k >= 2 else None
-            if found:
+                            ignored=ignored_photos(store), days=rating_days(store), shoots=shoots,
+                            spare=key == "emb2" and "emb" in members) if k >= 2 else None
+            if found and found["weak"]:           # рядом с сильной не нужна, но при сборе судит в разы быстрее
+                scout = found["state"]
+            elif found:
                 members[key] = found
                 if verbose:
                     print(f"  векторы {name}: доля в прогнозе {found['state']['share']:.0%} "
                           f"(на {found['state']['n']} фото)", flush=True)
         except Exception as exc:                  # векторы — бонус: обучение из-за них не падает
             print(yellow(f"  векторы {name} пропущены: {str(exc)[:80]}"))
+            trouble[key] = str(exc)[:150] or type(exc).__name__
+    if store is not None and save:
+        store.put("vectors_trouble", trouble)
     both = both_fit(members["emb"], members["emb2"], y, wt, before_emb) if len(members) == 2 else None
     if both:
         members["emb"]["state"]["both"] = both
@@ -2795,7 +2950,7 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
     pairs = pair_rate(final, y)
     if pairs is None:
         pairs = 0.5
-    check = train_check(store, samples, final, y, pairs) if store is not None and not quick else None
+    check = train_check(store, samples, final, y, pairs, 2 if shoots else 1) if store is not None and not quick else None
  
     stage(4, "финальное обучение")
     rel = relevance(z, y, wt)
@@ -2824,9 +2979,10 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
             **({"gb": gb_state, "gb_cal": gb_cal} if gb_state else {}),
             **({"emb": emb_state} if emb_state else {}),
             **({"emb2": phone_state} if phone_state else {}),
+            **({"scout": scout} if scout else {}),
             "gold": gold_fit(samples) if members else {},
             "odds": odds_table(strict, y),
-            "full": not quick, "stamp": time.time(), "rev": MODEL_REV, "view": view,
+            "full": not quick, "stamp": time.time(), "until": until, "rev": MODEL_REV, "view": view,
             "memory": [(weigh(z[i], rel, top), y[i], wt[i])
                        for i in range(min(len(y), KNN_MEMORY))]}
     if members and check:
@@ -2853,7 +3009,7 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
     store.put("train_history",
               (store.get("train_history", []) +
                [{"ts": int(time.time()), "n": len(y), "acc": round(accuracy, 3),
-                 "pairs": round(pairs, 3), "quick": bool(quick)}])[-60:])
+                 "pairs": round(pairs, 3), "quick": bool(quick), "check": 2 if shoots else 1}])[-60:])
     if not quick:
         doubts = find_suspects(samples, y, strict) if pairs > 0.7 else []
         store.put("suspects", list(dict.fromkeys(find_conflicts(samples, y) + doubts)) if members else [])
@@ -3264,7 +3420,7 @@ def import_tags(app, quiet=False):
     except Exception:
         return 0
     source, db = Path(app.source), app.store.db
-    added, done = 0, app.store.get("tags_done") or {}
+    added, done = 0, app.store.get("tags_done2") or {}
     try:
         for root, dirs, files in os.walk(str(source)):
             if root[len(str(source)):].count(os.sep) >= 4:
@@ -3287,6 +3443,10 @@ def import_tags(app, quiet=False):
             except OSError:
                 continue
             tags_by_file = harvest_module.final_tags(rows)
+            for row in rows:                      # страница, с которой взято фото: кадры одной съёмки
+                hsh = known.get(os.path.join(root, str(row.get("file"))))
+                if hsh and row.get("page"):
+                    db.execute("INSERT OR REPLACE INTO photo_shoot VALUES(?,?)", (hsh, f"{zlib.crc32(str(row['page']).encode()):08x}"))
             sites = {row["file"]: site_host(row.get("start") or row.get("page")) for row in rows if row.get("file")}
             for name, site in sites.items():
                 hsh = known.get(os.path.join(root, name))
@@ -3305,7 +3465,7 @@ def import_tags(app, quiet=False):
             if name:
                 db.execute("INSERT OR IGNORE INTO photo_from VALUES(?,?)", (hsh, name[1].lower().removeprefix("www.")))
         db.commit()
-        app.store.put("tags_done", done)
+        app.store.put("tags_done2", done)
     except (OSError, sqlite3.Error):
         return added
     if added and not quiet:
@@ -3499,7 +3659,9 @@ def model_health(app, window=150):
             text += f", раньше {sum(older) / len(older):.0%}"
         lines.append(text + f"; случайно было бы около {base:.0%}.")
     # обучения
-    full = [p for p in (store.get("train_history", []) or []) if not p.get("quick")]
+    full = full_runs(store)
+    if strict_note(store):
+        lines.append(strict_note(store))
     if len(full) >= 6:
         a = sum(p["pairs"] for p in full[-3:]) / 3
         b = sum(p["pairs"] for p in full[-6:-3]) / 3
@@ -3550,6 +3712,13 @@ def get_vision(app):
     return app.vision
 
 
+def judge_model(data, net):
+    """Модель для сбора. Быстрая нейросеть судит и тогда, когда в самой модели она рядом с сильной не понадобилась."""
+    if net == "emb2" and not (data.get("emb2") or {}).get("share") and data.get("scout"):
+        return {**data, "emb2": data["scout"]}
+    return data
+
+
 class Judge:
     """Модель вкуса для сборщика: балл фото прямо из памяти, до сохранения. Базу только читает.
 
@@ -3562,11 +3731,13 @@ class Judge:
             if not data or data.get("ver") != FEATURE_VERSION:
                 raise RuntimeError("модель ещё не обучена")
             self.net, self.db = conf.get("net") or "", Path(conf["db"])
+            data = judge_model(data, self.net)
             self.view = view = data.get("view") or "center"
             self._vectors(store)
         finally:
             store.db.close()
         self.model, self.stamp, self.tried = Model(data), data.get("stamp") or 0, None
+        self.fresh, self.taught = None, taught(self.model)
         self.look, self.renewing = time.monotonic() + JUDGE_LOOK, threading.Lock()
         self.engine = (eye(VisionEngine(Path(conf["vision"])), view) if self.net == "emb2" else
                        _big_module().BigVision() if self.net == "emb" else None)
@@ -3587,7 +3758,7 @@ class Judge:
             stamp = store.get("model_stamp")
             if not stamp or stamp in (self.stamp, self.tried):
                 return False
-            self.tried, data = stamp, store.get("model") or {}
+            self.tried, data = stamp, judge_model(store.get("model") or {}, self.net)
             if (data.get("ver") != FEATURE_VERSION or (data.get("view") or "center") != self.view
                     or self.net and not (data.get(self.net) or {}).get("share")):
                 return False                      # судить теперь должна другая нейросеть: сбор перезапустит панель
@@ -3598,8 +3769,24 @@ class Judge:
         finally:
             store.db.close()
 
+    def learn(self):
+        """Ваши оценки после обучения: поправка к баллам похожих фото. Сколько их учтено."""
+        if not self.net:
+            return 0
+        store = Store(self.db)
+        try:
+            last = store.db.execute("SELECT MAX(ts) FROM ratings WHERE origin!='import'").fetchone()[0] or 0
+            if last <= self.taught and not (self.fresh and taught(self.model) >= self.taught):
+                return 0
+            with self.guard:
+                self.fresh = Fresh(self.model, store, (self.net,))
+                self.taught = max(taught(self.model), self.fresh.last)
+            return self.fresh.count
+        finally:
+            store.db.close()
+
     def check(self):
-        """Раз в минуту, в стороне от просмотра фото: нет ли модели новее."""
+        """Раз в минуту, в стороне от просмотра фото: нет ли модели новее и новых оценок."""
         if time.monotonic() < self.look or not self.renewing.acquire(blocking=False):
             return
 
@@ -3607,6 +3794,7 @@ class Judge:
             try:
                 if self.renew():
                     print("Модель обновилась: дальше выбираю с учётом ваших новых оценок.", flush=True)
+                self.learn()
             except Exception as exc:
                 print(f"Новую модель взять не вышло, сужу прежней: {exc}", flush=True)
             finally:
@@ -3646,6 +3834,8 @@ class Judge:
             known[dhash] = vec
             try:
                 score = self.model.predict(feats, dhash)[0]
+                if self.fresh and self.net in self.fresh.sides:
+                    score = clamp(score + float(self.fresh.shift(self.net, vec[None, :])[0]))
             finally:
                 if before is None:
                     del known[dhash]
@@ -4433,7 +4623,21 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
                        for i in items})
         app.store.put("scores", {"stamp": model.d.get("stamp"), "sv": SCORE_VERSION,
                                  "vision_stamp": vision_stamp, "eyes": eyes, "s": merged})
+    if model and eyes:                            # в кэше баллы без поправки: она своя после каждой оценки
+        for item, moved in zip(items, fresh_moves(model, app.store, [i.get("dhash") for i in items])):
+            item["score"] = clamp(item["score"] + moved)
     return items
+
+
+def fresh_moves(model, store, hashes):
+    """Мгновенные поправки для фото по порядку. Нет новых оценок или numpy: нули."""
+    try:
+        found = Fresh(model, store)
+        moves = found.shifts(dict.fromkeys(hashes)) if found.sides else {}
+    except Exception as exc:                      # без поправки баллы остаются прежними
+        print(yellow(f"Поправка по новым оценкам пропущена: {str(exc)[:100]}"))
+        moves = {}
+    return [moves.get(h, 0.0) for h in hashes]
 
 
 def build_queue(app, model, limit=60, items=None):
@@ -6622,6 +6826,7 @@ class Panel:
         self.top_total, self.top_flow = 0, iter(())        # сколько фото прошло в «Топ» при последнем показе и ещё не показанные
         self._twins = (set(), set(), set())       # (учтённые оценки, копии оценённых, проверенные отпечатки)
         self._site_cache, self._sieve_cache, self._good_cache = (0.0, {}, None), (None, 0.0, None), (None, 0.0, 0)
+        self._files_cache = (None, 0.0, 0)
         score_data = app.store.get("scores") or {}
         self.scores = (score_data.get("s", {}) if self.model and
                        score_data.get("stamp") == self.model.d.get("stamp")
@@ -6634,6 +6839,7 @@ class Panel:
         self.job_act, self.scores_attempt, self.scores_incomplete = "", None, False
         self.worker, self.pending, self.waiting = None, False, []
         self.autotrain_on = bool(app.store.get("autotrain_on", True))   # кнопка «Автообучение» в панели
+        self.plain, self.learned, self.learn_timer = (None, None), {}, None      # мгновенная поправка баллов
         self.tag_list, self.tags_rev = [], 0
         self.after_harvest = False
         self.thumbs_proc, self.thumbs_out = None, None
@@ -6745,6 +6951,48 @@ class Panel:
             else:
                 self.autotrain()              # пока шло обучение, накопились новые оценки
 
+    def learn_soon(self):
+        """Поставлена оценка: через две секунды похожие фото получат поправку. Серия оценок считается один раз."""
+        if self.model and self.scores and not self.learn_timer:
+            self.learn_timer = threading.Timer(2.0, self.learn_now)
+            self.learn_timer.daemon = True
+            self.learn_timer.start()
+
+    def learn_now(self):
+        """Пересчитать баллы похожих фото по оценкам, которых в обучении ещё не было."""
+        self.learn_timer = None
+        model, began = self.model, time.time()
+        if not model or not self.app.db_path.is_file():
+            return 0
+        try:
+            store = Store(self.app.db_path)       # своё соединение: панель в это время отвечает дальше
+            try:
+                fresh = Fresh(model, store)
+                codes = {path: int(code, 16) for path, code in store.db.execute("SELECT path,dhash FROM photos WHERE dhash!=''")} if fresh.sides else {}
+            finally:
+                store.db.close()
+            shown = self.scores
+            plain = self.plain[1] if self.plain[0] is shown else shown       # поправка считается от балла модели, а не от прошлой поправки
+            moves = fresh.shifts(dict.fromkeys(codes[path] for path in plain if path in codes)) if fresh.sides else {}
+            moved = {path: (clamp(row[0] + moves[codes[path]]), row[1]) for path, row in plain.items()
+                     if abs(moves.get(codes.get(path), 0.0)) >= 0.05}
+            if self.scores is not shown or self.model is not model:
+                return 0                          # пока считали, закончилось обучение: в нём оценки уже есть
+            if moved or plain is not shown:
+                self.scores = {**plain, **moved}
+                self.plain = (self.scores, plain)
+            self.learned = {"n": fresh.count, "moved": len(moved), "ts": time.time(), "took": round(time.time() - began, 1)} if fresh.count else {}
+            return len(moved)
+        except Exception as exc:
+            print(yellow(f"Мгновенная поправка не вышла: {str(exc)[:120]}"))
+            return 0
+
+    def learned_line(self):
+        """Что модель уже поняла из последних оценок, не дожидаясь обучения."""
+        if not self.learned.get("moved") or self.plain[0] is not self.scores:
+            return ""
+        return f"⚡ Ваши новые оценки ({self.learned['n']}) уже учтены: поправила балл у {self.learned['moved']} похожих фото."
+
     def autotrain_info(self):
         """Состояние кнопки «Автообучение»: включено ли и когда следующее дообучение."""
         if not self.autotrain_on:
@@ -6758,7 +7006,7 @@ class Panel:
         store = self.app.store
         total = store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
         since_stamp = store.db.execute("SELECT COUNT(*) FROM ratings WHERE ts>?",
-                                       (self.model.d.get("stamp", 0),)).fetchone()[0]
+                                       (taught(self.model),)).fetchone()[0]
         gap = retrain_gap(total)
         left = max(gap - since_stamp, gap - (total - int(store.get("autotrain_n", 0) or 0)), 0)
         return {"on": True, "text": f"🤖 Автообучение: ВКЛ · следующее через {left} оценок" if left else
@@ -6770,6 +7018,7 @@ class Panel:
         Раньше обучение шло только при «оценок кратно 40» и пропадало, если в этот момент
         что-то работало. Теперь считаем новые оценки с прошлого обучения, а после каждого
         задания проверяем накопленное. Задания идут строго по одному."""
+        self.learn_soon()
         if not self.autotrain_on:
             return False                      # выключено кнопкой «Автообучение»
         busy = self.busy() or self.pending
@@ -6782,7 +7031,7 @@ class Panel:
         store = self.app.store
         total = store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
         since_stamp = store.db.execute("SELECT COUNT(*) FROM ratings WHERE ts>?",
-                                       (self.model.d.get("stamp", 0),)).fetchone()[0]
+                                       (taught(self.model),)).fetchone()[0]
         gap = retrain_gap(total)
         # второе условие защищает от бесконечных перезапусков, если обучение не удалось
         if since_stamp < gap or total - int(store.get("autotrain_n", 0) or 0) < gap:
@@ -6799,7 +7048,7 @@ class Panel:
         data = self.model.d if self.model else {}
         if not settings["gate"] or (data.get("metrics") or {}).get("pairs", 0) < FLOOR_PAIRS:
             return None
-        has = lambda key: bool((data.get(key) or {}).get("share"))
+        has = lambda key: bool((judge_model(data, key).get(key) or {}).get("share"))
         net = ("emb2" if has("emb2") and Path(self.app.vision_model).is_file() else
                "emb" if has("emb") and self.big_installed() else "")
         if not net and (has("emb") or has("emb2")):
@@ -6812,7 +7061,7 @@ class Panel:
     def fast_missing(self):
         """Быстрая нейросеть могла бы судить при сборе, но в модель ещё не вошла: (посмотрено оценённых, сколько нужно) или None."""
         data, store = self.model.d if self.model else {}, self.app.store
-        if (not (data.get("emb") or {}).get("share") or (data.get("emb2") or {}).get("share")
+        if (not (data.get("emb") or {}).get("share") or (judge_model(data, "emb2").get("emb2") or {}).get("share")
                 or not Path(self.app.vision_model).is_file()):
             return None
         seen, total = store.db.execute(
@@ -6844,6 +7093,9 @@ class Panel:
         if not self.fast_left:
             return ""
         have, need = self.fast_left
+        trouble = (self.app.store.get("vectors_trouble") or {}).get("emb2")
+        if have >= need and trouble:
+            return f"⚠ Быстрая посмотрела {have} оценённых фото, но обучить её не вышло: {trouble}"
         if have >= need:
             return f"Быстрая уже посмотрела {have} оценённых фото, осталось обучение: потом начнёт судить она."
         if now < state.get("vision_next", 0) and state.get("vision_error"):
@@ -7566,7 +7818,8 @@ class Panel:
             compare = bool(store.get("view_ready"))       # посмотрел выборку целиком: пора сравнить на ваших оценках
             if compare:
                 store.put("view_ready", None)
-            if sighted or ready or big_ready or outdated or compare or (rested and since >= SMART_FULL_NEW):
+            if sighted or ready or big_ready or outdated or compare or (
+                    rested and since >= (SMART_FULL_NEW if now - self._last_full_ts() >= 20 * 3600 else full_gap(self.ratings_count()))):
                 self.smart_set(full_ts=now, sighted=state.get("sighted") or sighted,
                                sighted_big=state.get("sighted_big") or big_ready)
                 self.start_full()
@@ -7698,6 +7951,9 @@ class Panel:
         if not idle:
             return True
         old, new = night.get("quality") or [None, None], self.night_quality()
+        stricter = bool(store.get("night_model")) and store.get("night_model").get("rev", 0) != self.model.d.get("rev", 0)
+        if stricter:                              # вечером модель проверяли иначе: её число с новым не сравнить
+            old, night = [None, None], {k: v for k, v in night.items() if k != "base"}
         kind = 0 if old[0] is not None and new[0] is not None else 1
         old, new = old[kind], new[kind]
         line = night["base"][kind] if night.get("base") else old
@@ -7725,7 +7981,9 @@ class Panel:
             lines.append(f"Угадывает ваш вкус вслепую: {old:.1%} → {new:.1%}."
                          + (" Это одно и то же: разница до 1% случайна, растёт число от ваших новых оценок."
                             if abs(new - old) < 0.01 else ""))
-        lines.append("Теперь нажмите «⬇ Лучшие фото: нажал и скачал», а потом пройдите «🎓 Урок».")
+        elif stricter and new is not None:
+            lines.append(f"Угадывает ваш вкус вслепую: {new:.1%}. С вечерним числом не сравниваю: проверка стала строже.")
+        lines.append("Теперь откройте «Оценивать»: урок и лучшие новые фото уже готовы.")
         self.night_end(night, "\n".join(x.strip() for x in lines))
         return False
 
@@ -8410,8 +8668,9 @@ class Panel:
                 db.execute("DELETE FROM photos WHERE path=?", (str(target),))
                 db.execute("UPDATE photos SET path=? WHERE path=?", (str(target), old))
                 db.execute("UPDATE ratings SET path=? WHERE path=?", (str(target), old))
-            if old in self.scores:
-                self.scores[str(target)] = self.scores.pop(old)
+            for known in (self.scores, self.plain[1] or {}):
+                if old in known:
+                    known[str(target)] = known.pop(old)
         return done, size
 
     def auto_sweep(self):
@@ -9166,7 +9425,8 @@ class Panel:
         runs, now = self.harvest_runs(), time.time()
         midnight = time.mktime((*time.localtime(now)[:3], 0, 0, 0, 0, 0, -1))
         today = [r for r in runs if r["end"] >= midnight]
-        done = sum(r["saved"] for r in today) + (numbers.get("saved", 0) if running else 0)
+        # сбор, который оборвал Android, в журнал попадает не всегда, а скачанные им файлы на месте
+        done = max(sum(r["saved"] for r in today) + (numbers.get("saved", 0) if running else 0), self.fresh_files(midnight))
         seen, good = self.fresh_good(midnight) if done else (0, 0)
         day = f"Сегодня скачано: {done}." + (f" Ещё не оценённых вами проверено моделью: {seen}, из них 8/10 и выше: {good}." if seen else "")
         if running and numbers:
@@ -9180,7 +9440,7 @@ class Panel:
                     + (f" · {numbers['rate']:.0f} фото в минуту" if numbers["rate"] >= 0.5 else "") + (f" · осталось {how_long(left * 60)}" if left is not None and left < 48 * 60 else "")
                     + (f"\nМодель посмотрела {numbers['looked']}, не понравилось {numbers['refused']}." if numbers["looked"] else "")
                     + (f" Без просмотра, съёмками целиком, взято {trusted}." if trusted else "")
-                    + (f"\nВаши оценки сборщик учёл до: {day_time(numbers['live']['model'])}." if numbers["live"].get("model") else "")
+                    + (f"\nВаши оценки сборщик учёл до: {day_time(numbers['live'].get('taught') or numbers['live']['model'])}." if numbers["live"].get("model") else "")
                     + f"\nНачал {day_time(numbers['live'].get('started', now))}. {day}" + self.harvest_brake(numbers))
         elif running:
             text = "⏳ Сбор запускается: готовлю модель и открываю сайты…" + (f"\n{day}" if done else "")
@@ -9308,6 +9568,9 @@ class Panel:
             return [f"фото мелкие: {get('small')}"]
         if get("refused") >= 5 and get("refused") > get("saved"):
             return [f"не в вашем вкусе: {get('refused')}"]
+        rest = [(get("errors"), "ошибок"), (get("refused"), "не в вашем вкусе"), (get("small"), "мелких"), (known, "уже есть")]
+        if not get("saved") and get("pages") >= 3 and any(n for n, _name in rest):
+            return [f"открыл страниц {get('pages')}: " + ", ".join(f"{name} {n}" for n, name in rest if n)]
         return [] if get("saved") else [f"открыл страниц {get('pages')}, фото не нашёл"] if get("pages") >= 3 else ["ещё не дошла очередь"]
 
     def late_site(self, net):
@@ -9370,6 +9633,14 @@ class Panel:
             points = [self.scores[r[0]][0] for r in found if r[0] in self.scores]
             self._good_cache = ((since, self.scores_mark()), time.time(), (len(points), sum(p >= 7.5 for p in points)))
         return self._good_cache[2]
+
+    def fresh_files(self, since):
+        """Сколько фото из папки сбора появилось с этого времени, считая и оценённые."""
+        if self._files_cache[0] != since or time.time() - self._files_cache[1] > 60:
+            low, high = path_bounds(str(Path(self.app.source) / "Harvest") + "/")
+            self._files_cache = (since, time.time(), self.app.store.db.execute(
+                "SELECT COUNT(*) FROM photos WHERE path>=? AND path<? AND mtime>=?", (low, high, since)).fetchone()[0])
+        return self._files_cache[2]
 
     def scores_mark(self):
         return id(self.scores), len(self.scores)
@@ -10179,7 +10450,7 @@ class Panel:
     def auto_info(self, stage):
         store = self.app.store
         hits = (store.get("best_hits", []) or [])[-30:]
-        full = [p for p in (store.get("train_history", []) or []) if not p.get("quick")]
+        full = full_runs(store)
         smart = (sum(p["pairs"] for p in full[-3:]) / len(full[-3:])) if full else None
         level = ("ещё не обучена" if smart is None else "новичок" if smart < 0.65 else
                  "учится" if smart < 0.70 else "хорошо" if smart < 0.75 else "сильная")
@@ -10212,7 +10483,7 @@ class Panel:
         """Пошаговый план: что делать дальше. Правила простые и проверяемые."""
         total, pos, neg = info.get("total", 0), info.get("pos", 0), info.get("neg", 0)
         counts = self.coach_counts()
-        full = [p for p in (self.app.store.get("train_history", []) or []) if not p.get("quick")]
+        full = full_runs(self.app.store)
         if total < 30 or pos < 5 or neg < 5:
             return {"step": 1, "title": "Шаг 1 · Первые оценки",
                     "text": f"Оцените ещё фото в «🎓 Оценивать» (сейчас {total}, нужно хотя бы 30, "
@@ -11208,11 +11479,11 @@ def run(app, command, args):
 
 def run_unlocked(app, command, args):
     if command == "job":
-        if args.act in VEC_JOBS and hasattr(os, "nice"):
-            # просмотр галереи берёт только то, что не нужно сборщику и панели: рядом с ним отбор
+        if hasattr(os, "nice"):
+            # фоновая задача берёт только то, что не нужно сборщику и панели: рядом с ним отбор
             # при скачивании шёл вчетверо медленнее, а теперь почти с полной скоростью
             with contextlib.suppress(OSError):
-                os.nice(19)
+                os.nice(19 if args.act in VEC_JOBS else 10)
         run_job(app, args)
     elif command == "vision-index":
         vision_index(app)

@@ -3092,6 +3092,94 @@ class NearLikesTests(unittest.TestCase):
         self.assertEqual(got, [5.0 + APP.TAG_HELP, 6.0])
 
 
+class QuickLearningTests(unittest.TestCase):
+    """Честная проверка по съёмкам и поправка баллов сразу после вашей оценки."""
+
+    def setUp(self):
+        import numpy as np
+        PhoneVectorTests.reset()
+        self.addCleanup(PhoneVectorTests.reset)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = APP.Store(Path(self.tmp.name) / "c.db")
+        self.addCleanup(self.store.db.close)
+        rng = np.random.default_rng(1)
+        self.shoots = rng.normal(size=(100, 32))
+        self.vecs = {n + 1: (self.shoots[n // 5] + rng.normal(size=32) * 0.1).astype(np.float16) for n in range(500)}
+        for vec in self.vecs.values():
+            vec /= np.linalg.norm(vec)
+
+    def rate(self, codes, score, ts, origin="manual"):
+        with self.store.db as db:
+            db.executemany("INSERT OR REPLACE INTO ratings(fkey,dhash,path,score,feats,session,ts,pred,origin,ver) VALUES(?,?,?,?,?,1,?,5,?,?)",
+                           [(f"k{c}", f"{c:016x}", f"/p/{c}.jpg", score, APP.pack([0.0] * len(APP.NAMES)), ts, origin, APP.FEATURE_VERSION)
+                            for c in codes])
+
+    def model(self, stamp=100.0, **extra):
+        return SimpleNamespace(d={"stamp": stamp, "emb": {"share": 0.9, "w": [0] * 32, "mean": [0.0] * 32}, **extra},
+                               predict_many=lambda feats, hashes: [(7.0, 0.0)] * len(hashes))
+
+    def test_one_shoot_is_checked_as_a_whole_for_every_part_of_the_model(self):
+        with self.store.db as db:
+            db.executemany("INSERT INTO photo_vectors VALUES(?,?,?)", [(f"{n:016x}", v.tobytes(), APP._big_module().MODEL_ID) for n, v in self.vecs.items()])
+        samples = [([0.0], 8.5 if n % 2 else 1.0, 1.0, n + 1) for n in range(500)]
+        folds = [(n * 7 + n // 5) % 5 for n in range(500)]   # кадры одной съёмки разложены по разным частям
+        strict, done = APP.shoot_folds(self.store, samples, folds)
+        self.assertTrue(done)
+        self.assertTrue(all(len(set(strict[at:at + 5])) == 1 for at in range(0, 500, 5)))
+        self.assertEqual(set(strict), set(range(5)))
+        with self.store.db as db:                            # непохожие кадры, но с одной страницы сайта
+            db.executemany("INSERT INTO photo_shoot VALUES(?,?)", [(f"{n + 1:016x}", f"page{n // 10}") for n in range(500)])
+        self.rate(range(1, 501), 9.0, 50)
+        strict, done = APP.shoot_folds(self.store, samples, folds)
+        self.assertTrue(done and all(len(set(strict[at:at + 10])) == 1 for at in range(0, 500, 10)))
+        self.assertEqual(APP.shoot_folds(self.store, samples[:200], folds[:200]), (folds[:200], False))       # мало фото: как раньше
+
+    def test_neighbours_of_a_rated_photo_move_at_once(self):
+        APP.EMB_VECS.update(self.vecs)
+        model = self.model()
+        self.assertEqual(APP.Fresh(model, self.store).sides, {})               # новых оценок нет
+        self.rate([1, 2], 1.0, 200)                                            # 👎 двум кадрам первой съёмки
+        self.rate([11], 10.0, 210)
+        self.rate([21], 1.0, 90)                                               # эта оценка уже была в обучении
+        self.rate([31], 1.0, 220, "import")                                    # папки целиком сюда не берём
+        fresh = APP.Fresh(model, self.store)
+        self.assertEqual((fresh.count, fresh.last), (3, 210))
+        moves = fresh.shifts(range(1, 501))
+        self.assertLess(moves[3], -3)
+        self.assertGreater(moves[13], 1.2)
+        self.assertLess(max(abs(moves[n]) for n in range(41, 501)), 0.9)       # чужие съёмки почти не тронуты
+        self.assertLess(abs(moves[33]), 0.9)
+        model.d.update(stamp=300.0, until=205)                                  # обучение началось до последней оценки, а кончилось после
+        self.assertEqual(APP.Fresh(model, self.store).count, 1)
+
+    def test_rating_from_a_photo_seen_after_the_panel_started(self):
+        self.rate([1], 1.0, 200)
+        with self.store.db as db:
+            db.execute("INSERT INTO photo_vectors VALUES(?,?,?)", (f"{1:016x}", self.vecs[1].tobytes(), "m"))
+        fresh = APP.Fresh(self.model(), self.store)
+        self.assertEqual(fresh.count, 1)
+        APP.EMB_VECS[2] = self.vecs[2]
+        self.assertLess(fresh.shifts([2, 999])[2], -2)
+
+    def test_fast_network_judges_the_harvest_even_if_the_model_does_without_it(self):
+        scout = {"share": 0.7, "w": [0.0]}
+        data = {"emb": {"share": 0.9}, "scout": scout}
+        self.assertIs(APP.judge_model(data, "emb2")["emb2"], scout)
+        self.assertIs(APP.judge_model(data, "emb"), data)
+        own = {**data, "emb2": {"share": 0.4}}
+        self.assertIs(APP.judge_model(own, "emb2"), own)
+
+    def test_accuracy_of_different_checks_is_not_compared(self):
+        row = lambda ts, pairs, **kw: {"ts": ts, "n": 9, "acc": .8, "pairs": pairs, "quick": False, **kw}
+        self.store.put("train_history", [row(1, .92), row(2, .91), {**row(3, .5), "quick": True}])
+        self.assertEqual((len(APP.full_runs(self.store)), APP.strict_note(self.store)), (2, ""))
+        self.store.put("train_history", [row(1, .92), row(2, .91), row(4, .8, check=2)])
+        self.assertEqual([p["ts"] for p in APP.full_runs(self.store)], [4])
+        self.assertIn("не значит, что она поглупела", APP.strict_note(self.store))
+        self.assertEqual([APP.full_gap(n) for n in (100, 2000, 5000, 20000)], [60, 60, 150, 300])
+
+
 class SmartModeTests(unittest.TestCase):
     """«Умный режим»: сам решает, что делать дальше; человек только лайкает и скачивает."""
 
@@ -3460,6 +3548,16 @@ class SmartModeTests(unittest.TestCase):
             self.spin(2)
         self.assertEqual((store.get("model")["stamp"], kept["stamp"]), (evening["stamp"],) * 2)
         self.assertIn("оставил вечернюю", self.panel.night_info()["text"])
+
+    def test_night_does_not_go_back_to_a_model_checked_the_old_way(self):
+        store = self.app.store
+        store.put("model", {**store.get("model"), "rev": 1})
+        with mock.patch.object(self.panel, "night_quality", side_effect=[(None, 0.92), (None, 0.8), (None, 0.8)]):
+            self.panel.night_toggle({"hour": 7})
+            store.put("night", {**store.get("night"), "stage": "look", "until": time.time() + 60, "finish": 3600})
+            self.spin(3)
+        self.assertEqual(store.get("model")["rev"], APP.MODEL_REV)
+        self.assertIn("80.0%. С вечерним числом не сравниваю", self.panel.night_info()["text"])
 
     def test_night_compares_with_the_model_that_knows_your_night_ratings(self):
         store, panel = self.app.store, self.panel
@@ -4229,10 +4327,10 @@ class SmartModeTests(unittest.TestCase):
                          ["Среди новых по мнению модели 8/10 и выше: 1, 6–7/10: 3."])
 
     def test_gallery_viewing_gives_way_to_the_harvester(self):
-        for act, wanted in (("phone-vec", 1), ("train", 0)):
+        for act, wanted in (("phone-vec", 19), ("train", 10)):       # просмотр уступает и обучению, обучение уступает сборщику
             with mock.patch.object(APP, "run_job"), mock.patch.object(APP.os, "nice") as nice, silence():
                 APP.run_unlocked(self.app, "job", SimpleNamespace(act=act))
-            self.assertEqual(nice.call_count, wanted)
+            nice.assert_called_once_with(wanted)
 
     def refuse(self, *rows):
         folder = Path(self.app.db_path).parent / "refused"
@@ -4562,6 +4660,66 @@ class SmartModeTests(unittest.TestCase):
             for model, restart in ((0, True), (now - 60, False)):
                 with mock.patch.object(panel, "harvest_read", lambda: {**live, "model": model}):
                     self.assertEqual(bool(panel.judge_stale(now)), restart)
+
+    def test_scores_follow_your_rating_without_training(self):
+        import numpy as np
+        panel, store = self.panel, self.app.store
+        panel.start("scores")
+        rows = store.db.execute("SELECT path,dhash FROM photos WHERE dhash!='' AND dhash NOT IN (SELECT dhash FROM ratings) ORDER BY path").fetchall()
+        (mine, code), (near, near_code), (far, far_code) = rows[0], rows[1], rows[2]
+        for hsh, side in ((code, 0), (near_code, 0), (far_code, 5)):
+            APP.EMB_VECS[int(hsh, 16)] = np.eye(8, dtype=np.float16)[side]
+        panel.model.d["emb"] = {"share": 0.9, "w": [0.0] * 8, "mean": [0.1] * 8}
+        before = dict(panel.scores)
+        with mock.patch.object(APP.Model, "predict_many", lambda self, feats, hashes: [(7.0, 0.0)] * len(hashes)):
+            self.assertEqual((panel.learn_now(), panel.learned_line()), (0, ""))           # новых оценок нет
+            rate = lambda score, ts: store.db.execute("INSERT OR REPLACE INTO ratings(fkey,dhash,path,score,feats,session,ts,pred,origin,ver) "
+                                                      "SELECT 'q',dhash,path,?,feats,1,?,5,'manual',ver FROM photos WHERE path=?", (score, ts, mine))
+            with store.db:
+                rate(1.0, time.time() + 1)
+            self.assertGreaterEqual(panel.learn_now(), 1)
+            dropped = panel.scores[near][0]
+            self.assertLess(dropped, max(0.5, before[near][0] - 2))
+            self.assertLess(abs(panel.scores[far][0] - before[far][0]), 1)
+            self.assertIn("уже учтены", panel.learned_line())
+            panel.learn_now()
+            self.assertEqual(panel.scores[near][0], dropped)                              # поправка не копится
+            with store.db:
+                rate(10.0, time.time() + 2)                                               # передумали
+            panel.learn_now()
+            self.assertGreater(panel.scores[near][0], before[near][0])
+            # сборщик узнаёт об оценке сам, без перезапуска
+            with mock.patch.object(APP, "FLOOR_PAIRS", 0), mock.patch.dict(panel.model.d, {"emb": {}}):
+                judge = APP.Judge({**panel.judge_conf(Path(self.app.db_path).parent)})
+            self.assertEqual(judge.learn(), 0)                                            # судит без нейросети: сравнивать нечем
+            judge.net, judge.model.d["emb"] = "emb", panel.model.d["emb"]
+            self.assertEqual(judge.learn(), 1)
+            self.assertGreater(judge.fresh.shift("emb", np.eye(8, dtype=np.float32)[:1])[0], 1)
+            self.assertGreater(judge.taught, judge.stamp)
+            self.assertEqual(judge.learn(), 0)                                            # то же самое второй раз не считает
+        before_saved = APP.load_scores(store)
+        self.assertEqual(before_saved[near][0], before[near][0])                          # в базе остаются баллы модели
+
+    def test_rating_schedules_the_correction_once(self):
+        panel = self.panel
+        panel.start("scores")
+        panel.learn_timer = None
+        with mock.patch.object(APP.threading, "Timer") as timer:
+            panel.autotrain()
+            panel.autotrain()
+        timer.assert_called_once_with(2.0, panel.learn_now)
+
+    def test_downloads_of_the_day_are_never_fewer_than_files(self):
+        panel = self.panel
+        panel.start("scores")
+        for n in range(3):
+            make_photo(self.root / "Harvest" / "new" / f"{n}.jpg", 0.9, 8100 + n)
+        scan_quietly(self.app)
+        panel.scores.update({str(self.root / "Harvest" / "new" / f"{n}.jpg"): (9.0, 0) for n in range(3)})
+        now = time.time()
+        self.app.store.put("harvest_log", [{"start": now - 60, "end": now, "saved": 1, "looked": 1, "refused": 0, "known": 0, "asked": 1, "busy": 0}])
+        self.assertIn("Сегодня скачано: 3. Ещё не оценённых вами проверено моделью: 3", panel.harvest_card({}, False)["text"])
+        self.assertEqual(panel.why_nothing({"pages": 9, "small": 2, "refused": 3}), ["открыл страниц 9: не в вашем вкусе 3, мелких 2"])
 
     def test_harvester_gets_the_model_and_scores_like_the_panel(self):
         import numpy as np
