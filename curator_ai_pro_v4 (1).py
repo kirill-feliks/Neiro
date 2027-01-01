@@ -104,6 +104,7 @@ SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "link
 SMART_TAG_REST = 3 * 86400     # недавно собранный тег отдыхает, пока есть другие
 TASTY_LINE = 8.0               # «вкусное»: 👍 и 🔥, но не 👌
 SURE = 0.95                    # «🎯 Режим 95%»: сколько из показанных должно понравиться
+LIVE_LAST, LIVE_MIN = 600, 20   # по скольким последним оценкам видно, как сбываются прогнозы; со скольких судим о баллах
 SURE_FROM, SURE_LAST = 30, 60  # самая узкая верхушка при проверке вслепую; по скольким вашим последним ответам режим себя проверяет
 MIRROR_SIDE, MIRROR_FROM = 20, 30   # «Проверить себя»: столько лайков и столько дизлайков за раз; с какого числа ответов показывать итог
 MIRROR_REST = 12 * 3600        # только что оценённое не переспрашиваем: вы его ещё помните
@@ -2251,19 +2252,42 @@ def sure_line(scores, good):
     return {"score": score, "good": rate, "share": share, "steps": steps}
 
 
+def live_rows(store):
+    """Последние ваши оценки: [(балл, который модель дала до оценки, понравилось ли)]. Это проверка жизнью, а не на старом."""
+    return [(pred, score >= STRONG_PLUS) for score, pred in store.db.execute(
+        "SELECT score,pred FROM ratings WHERE origin='manual' AND pred IS NOT NULL ORDER BY ts DESC LIMIT ?", (LIVE_LAST,))]
+
+
+def live_rates(store):
+    """{кнопка баллов: (доля понравившихся, сколько оценено)}: правда ли из «9–10» нравится больше, чем из «7–8»."""
+    out, rows = {}, live_rows(store)
+    for key, _name in SCORE_BANDS:
+        low, high = map(float, key.split("-"))
+        own = [good for pred, good in rows if low <= round(pred, 1) < high]
+        if len(own) >= LIVE_MIN:
+            out[key] = (sum(own) / len(own), len(own))
+    return out
+
+
 def sure_rule(store, model):
     """Черта «режима 95%» с поправкой на жизнь: {score, good, share, liked, seen} или None (нужно полное обучение).
 
-    liked из seen: сколько отобранных этим режимом фото вам правда понравилось. Если меньше SURE, верхушка сужается."""
+    У каждой верхушки проверка вслепую соединяется с тем, сколько фото с такими баллами вам понравилось на деле.
+    Берём самую широкую, где выходит SURE, а если такой нет, самую верную. good: эта общая доля.
+    liked из seen: сколько отобранных самим режимом фото вам понравилось."""
     found = (((model.d.get("metrics") if model else None) or {}).get("top") or {}).get("sure")
     if not found or not found.get("steps"):
         return None
     marks = dict(store.db.execute("SELECT dhash,score FROM ratings ORDER BY ts"))
     answers = [marks[code] >= TASTY_LINE for code in store.get("sure_picked") or [] if code in marks][-SURE_LAST:]
-    live = (sum(answers) + SURE * 40) / (len(answers) + 40)            # один промах ещё ничего не значит
-    want = found["share"] * min(1.0, (1 - SURE) / (1 - live) + 1e-6)
-    score, rate, share = next((step for step in reversed(found["steps"]) if step[2] <= want), found["steps"][0])
-    return {"score": score, "good": rate, "share": share, "liked": sum(answers), "seen": len(answers)}
+    rows, best = live_rows(store), []
+    for score, blind, share in found["steps"]:
+        own = [good for pred, good in rows if pred >= score][:SURE_LAST * 2]
+        best.append(((sum(own) + blind * 40) / (len(own) + 40), share, score))      # один промах ещё ничего не значит
+    top = found["share"]                          # шире, чем позволила проверка вслепую, не берём
+    fit = [row for row in best if row[0] >= SURE - 0.005 and row[1] <= top] or [max((r for r in best if r[1] <= top), default=best[0])]
+    rate, share, score = max(fit, key=lambda row: row[1])
+    return {"score": score, "good": round(rate, 3), "share": share, "liked": sum(answers), "seen": len(answers)}
 
 
 def sure_keep(model, items, rule):
@@ -3398,6 +3422,13 @@ def tag_text(stats):
     return "\n".join(lines)
 
 
+def live_line(store):
+    """«Как сбываются прогнозы»: сколько понравилось из фото, которым модель до вашей оценки дала столько баллов."""
+    rates, names = live_rates(store), dict(SCORE_BANDS)
+    return ("🎯 Как сбываются прогнозы, последние оценки: " + ", ".join(
+        f"{names[key]}: понравилось {rate:.0%} (из {n})" for key, (rate, n) in rates.items()) + ".") if rates else ""
+
+
 def model_health(app, window=150):
     """Честная картина: учится ли модель на самом деле, как ошибается и чего ей не хватает.
 
@@ -3457,7 +3488,7 @@ def model_health(app, window=150):
         b = sum(p["pairs"] for p in full[-6:-3]) / 3
         lines.append(f"Ранжирование по полным обучениям: последние 3 в среднем {a:.0%}, три до них {b:.0%}.")
     lines += check_lines(((store.get("model") or {}).get("metrics")) or {"pairs": 1.0})
-    lines += [mirror_line(store), view_line(store)]
+    lines += [live_line(store), mirror_line(store), view_line(store)]
     gold = store.db.execute("SELECT COUNT(DISTINCT dhash) FROM ratings WHERE score>=?", (GOLD_LINE,)).fetchone()[0]
     lines.append(f"🔥 Эталонов: {gold}. " + ("Отдельный судья по ним выбирает порядок среди лучших."
                  if (store.get("model") or {}).get("gold") else
@@ -4475,9 +4506,12 @@ def prior_ratings(db, item):
 
 
 def add_rating(store, item, path, score, session, pred, origin):
+    prior = item.get("_prior") or ()
+    if prior:                                     # модель это фото уже знает: честный прогноз только тот, что был до первой оценки
+        pred = next((old[7] for old in prior if old[7] is not None), None)
     with store.db:
         # Повторная оценка заменяет прежнюю, а не добавляет конфликтующую вторую.
-        for old in item.get("_prior", ()):
+        for old in prior:
             store.db.execute("DELETE FROM ratings WHERE fkey=?", (old[0],))
         store.db.execute(
             "INSERT OR REPLACE INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -6309,10 +6343,10 @@ let freshIds=[],freshBand='';
 const freshStays=()=>freshKind==='mine';
 const orderNames={new:'🕘 Сначала свежие',best:'⬇ Сначала лучшие',low:'⬆ Сначала слабые'};let orderOf={};try{orderOf=JSON.parse(localStorage.getItem('neiro_order')||'{}')||{}}catch(e){}
 function freshBands(r){const box=$('f_bands'),x=box.scrollLeft;box.style.display=r.bands&&r.bands.length?'flex':'none';if(!r.bands)return;box.textContent='';const kind=freshKind;
- if(kind==='top')$('f_tune').style.display=freshBand?'none':'flex';
+ $('f_strict').style.display=$('f_strict_t').style.display=freshBand?'none':'';
  if(r.orders){const e=document.createElement('select');e.style.cssText='width:auto;flex:0 0 auto;padding:8px;font-size:14px';r.orders.forEach(k=>e.add(new Option(orderNames[k],k)));e.value=orderOf[kind]||r.orders[0];
   e.onchange=()=>{orderOf[kind]=e.value;try{localStorage.setItem('neiro_order',JSON.stringify(orderOf))}catch(x){}freshOpen(kind,true)};box.appendChild(e)}
- [{key:'',text:r.first||'Все · '+r.bands.reduce((a,b)=>a+b.n,0)},...r.bands.filter(b=>b.n||b.key===freshBand)].forEach(b=>{const e=document.createElement('button');e.textContent=b.text||b.name+' · '+b.n;e.style.cssText='flex:0 0 auto;width:auto;padding:8px 12px;font-size:14px;white-space:nowrap';
+ [{key:'',text:r.first||'Все · '+r.bands.reduce((a,b)=>a+b.n,0)},...r.bands.filter(b=>b.n||b.key===freshBand)].forEach(b=>{const e=document.createElement('button');e.textContent=b.text||b.name+(b.rate!=null?' ❤'+b.rate+'%':'')+' · '+b.n;e.style.cssText='flex:0 0 auto;width:auto;padding:8px 12px;font-size:14px;white-space:nowrap';
   e.className=b.key===freshBand?'yes':'';e.onclick=()=>{freshBand=b.key;freshOpen(kind,true)};box.appendChild(e)});box.scrollLeft=x}
 async function lowGrab(x,k,d,mark){const info=t=>{$('f_info').textContent=t};
  const r=await api('/lowgrab',{id:x.id,answer:k});info(r.msg);if(r.state==='wait')mark(k);else{mark('');return}
@@ -6332,17 +6366,17 @@ async function freshGo(first,keep){if(freshBusy||freshNext===null)return;freshBu
   if(first&&freshKind==='mine')$('f_info').textContent=r.items.length?'Ваши оценки, последние сверху. Нажмите другую, чтобы исправить; ещё раз по ней: вернуть как было. 👎 убирает копию из папок отобранного.':r.note;
   if(first&&freshKind==='low'&&r.items.length)$('f_info').textContent='Модель дала им мало, но ошибается и она. Лучшие сверху. 🔥 или 👍: «не скачано» скачается само, модель запомнит ошибку. 👎: согласны с ней.';
   if(first&&(freshKind==='auto'||freshKind==='topdir')){$('f_rest').style.display=r.items.length?'block':'none';if(r.items.length)$('f_info').textContent='Папка '+r.folder+', фото: '+r.total+(r.rated?', из них оценено '+r.rated+' (они в «✏️ Мои оценки»)':'')+'. «Убрать»: только из папки, на вкус не влияет. 👎: убрать и запомнить, что не нравится. 🔥 👍: оставить и научить модель.'}
-  if(first&&freshKind==='top')$('f_info').textContent=r.items.length?(freshBand?'Все неоценённые фото с такими баллами, строгость здесь не действует. Нажмите «🏆 Топ», чтобы вернуться.':'Лучшее из всей галереи, что вы ещё не оценили. Оценённые уходят в «✏️ Мои оценки», за ними придут следующие.'):r.note||'Топа пока нет: нужен рейтинг. Нажмите «🧠 Обучить» или дождитесь умного режима.';
+  if(first&&freshKind==='top')$('f_info').textContent=r.items.length?(r.note||(freshBand?'Все неоценённые фото с такими баллами, строгость здесь не действует. ❤ на кнопке: сколько таких вам понравилось на деле. Нажмите «🏆 Топ-48», чтобы вернуться.':'Лучшее из всей галереи, что вы ещё не оценили. Оценённые уходят в «✏️ Мои оценки», за ними придут следующие.')):r.note||'Топа пока нет: нужен рейтинг. Нажмите «🧠 Обучить» или дождитесь умного режима.';
   if(first&&freshKind==='picked')$('f_info').textContent=r.items.length?'Последний отбор, лучшие сверху. Файлы лежат в папке NEIRO_Best/Авто. Ваши 🔥 👍 👎 учат модель, 👎 уберёт фото из папки.':'Здесь пусто: нажмите «🏆 Отобрать лучшие фото».';
   if(first&&freshKind==='doubt')$('f_info').textContent=r.items.length?'Модель сомневается: шанс около 50%. Одна оценка здесь учит больше, чем в топе.':r.note||'Нужен рейтинг: сначала обучите модель.';
   if(r.strict!==undefined){$('f_strict').value=r.strict;$('f_variety').checked=!!r.variety;strictText();
-   const u=$('f_sure'),g=r.sure;u.style.display=g&&freshKind==='top'?'block':'none';$('f_strict').disabled=!!(g&&g.on);if(g){$('s_sure').checked=g.on;if(g.on)$('f_strict_t').textContent='Строгость: режим 95%';u.textContent=(g.on?'🎯 Режим 95% включён: прошло '+g.now+' фото, нажмите, чтобы выключить':'🎯 Включить режим 95%: только самые верные')+'. Из таких вам нравились '+Math.round(g.good*100)+'%'+(g.seen?', в самом режиме '+g.liked+' из '+g.seen:'')+'.';u.onclick=async()=>{u.disabled=true;try{await api('/smart',{sure:g.on?0:1});freshOpen('top')}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{u.disabled=false}}}}
+   const u=$('f_sure'),g=r.sure;u.style.display=g&&freshKind==='top'?'block':'none';$('f_strict').disabled=!!(g&&g.on);if(g){$('s_sure').checked=g.on;if(g.on)$('f_strict_t').textContent='Строгость: режим 95%';u.textContent=(g.on?'🎯 Режим 95% включён: прошло '+g.now+' фото, нажмите, чтобы выключить':'🎯 Включить режим 95%: только самые верные')+'. Сейчас жду, что понравится '+Math.round(g.good*100)+'%'+(g.seen?'. На деле понравилось '+g.liked+' из '+g.seen+' последних':'')+'.';u.onclick=async()=>{u.disabled=true;try{await api('/smart',{sure:g.on?0:1});freshOpen('top')}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{u.disabled=false}}}}
   if(first&&freshKind==='swept'&&r.items.length)$('f_info').textContent='Это я убрал сам. Если фото хорошее, поставьте оценку: оно вернётся на место, а я запомню.';
   if(first&&!freshKind&&r.waiting)$('f_info').textContent+=' Ещё проверяю новых: '+r.waiting+'.';
   if(!freshKind&&freshWeak){let w=$('f_weak');if(!w){w=document.createElement('div');w.id='f_weak';$('f_info').after(w)}w.style.cssText='color:#8fb4ff;margin:6px 2px;text-decoration:underline';w.textContent='Ещё '+freshWeak+' с баллом ниже '+r.floor+' ➜ искать среди них топ';w.onclick=()=>freshOpen('low')}else if($('f_weak'))$('f_weak').textContent='';
   if(!r.items.length&&freshNext!==null)setTimeout(()=>freshGo(false),50)}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{freshBusy=false}}
 function strictText(){$('f_strict_t').textContent='Строгость '+$('f_strict').value+'%'}
-$('f_strict').oninput=strictText;$('f_strict').onchange=$('f_variety').onchange=async()=>{try{await api('/smart',{strict:$('f_strict').value,variety:$('f_variety').checked?1:0});freshOpen('top')}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}};
+$('f_strict').oninput=strictText;$('f_strict').onchange=$('f_variety').onchange=async()=>{try{await api('/smart',{strict:$('f_strict').value,variety:$('f_variety').checked?1:0});freshOpen('top',true)}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}};
 function freshOpen(kind,band){if(!band)freshBand='';$('f_rest').style.display='none';$('f_bands').style.display='none';$('f_tune').style.display=kind==='top'?'flex':'none';$('f_sure').style.display='none';freshKind=kind;$('f_kind').value=kind;$('f_save').style.display=kind==='top'?'block':'none';$('fgrid').style.display='block';$('fgrid').scrollTop=0;$('f_cells').textContent='';$('f_info').textContent='Секунду…';freshNext=0;freshBusy=false;return freshGo(true)}
 let takeSeen=null,takeLast=0;
 function takeGo(n){takeSeen=takeLast;call('/act',{mode,act:'take',count:Number(n)})}
@@ -6500,6 +6534,7 @@ class Panel:
         self.seen_best = set()
         self.min_score = max(0.0, min(10.0, float(app.store.get("panel_min_score", 8.0))))
         self.top_total, self.top_flow = 0, iter(())        # сколько фото прошло в «Топ» при последнем показе и ещё не показанные
+        self._twins = (set(), set(), set())       # (учтённые оценки, копии оценённых, проверенные отпечатки)
         self._site_cache, self._sieve_cache, self._good_cache = (0.0, {}, None), (None, 0.0, None), (None, 0.0, 0)
         score_data = app.store.get("scores") or {}
         self.scores = (score_data.get("s", {}) if self.model and
@@ -6939,14 +6974,38 @@ class Panel:
         chances = ((item, odds(self.model, item["score"])) for item in items)
         return [item for item, chance in chances if chance is None or chance * 100 >= strict]
 
-    def band_cut(self, rows, band, score):
-        """Кнопки «9–10», «8–9»… с числом фото и сами фото выбранной кнопки (не выбрана: None)."""
+    def unseen(self, rows, code):
+        """Без копий уже оценённых фото: списки их не показывают, значит, и в числах на кнопках их быть не должно."""
+        rated = set(rated_hashes(self.app.store))
+        known, twins, checked = self._twins
+        if not known <= rated:                    # оценку отменили: считаем заново
+            known, twins, checked = set(), set(), set()
+        asked = {code(row) for row in rows}
+        for group, base in ((asked - checked, rated), ((asked & checked) - twins, rated - known)):
+            if group and base:
+                group = list(group)
+                twins = twins | {h for h, near in zip(group, HashIndex(base).near_many(group)) if near}
+        self._twins = (rated, twins, asked)
+        return [row for row in rows if code(row) not in twins]
+
+    def band_cut(self, rows, band, score, code=None, ok=None):
+        """Кнопки «9–10», «8–9»… с числом фото и сами фото выбранной кнопки (не выбрана: None).
+
+        code: отпечаток строки, ok: годится ли фото (файл на месте, не брак). Ими чистятся кнопки, где фото немного."""
         value = lambda row: round(score(row) or 0.0, 1)       # как написано на фото
         edges = {key: [float(x) for x in key.split("-")] for key, _name in SCORE_BANDS}
-        found = {key: [] for key in edges}
+        found, rates = {key: [] for key in edges}, live_rates(self.app.store)
         for row in rows:
             found[next(key for key, (low, _high) in edges.items() if value(row) >= low)].append(row)
-        return [{"key": key, "name": name, "n": len(found[key])} for key, name in SCORE_BANDS], found.get(band)
+        for key, group in found.items():
+            if code and len(group) <= 2000:
+                near, found[key] = HashIndex(), []
+                for row in sorted(group, key=lambda r: -(score(r) or 0.0)):
+                    if not near.near(code(row)) and (len(group) > 300 or ok(row)):
+                        near.add(code(row))
+                        found[key].append(row)
+        return [{"key": key, "name": name, "n": len(found[key]), "rate": round(rates[key][0] * 100) if key in rates else None}
+                for key, name in SCORE_BANDS], found.get(band)
 
     def top_items(self, doubt=False, data=None):
         """Лучшие неоценённые фото всей галереи, прошедшие порог строгости. doubt: наоборот, самые спорные.
@@ -6958,6 +7017,7 @@ class Panel:
             return []
         with focus_scope(self.app, ""):
             pool = [{**i, "score": self.scores[i["path"]][0]} for i in candidates(self.app) if i["path"] in self.scores]
+        pool = self.unseen(pool, lambda i: i["dhash"])
         keep, self.top_sieve = self.sieve(data, {f"{i['dhash']:016x}" for i in pool})
         if keep is not None:
             pool = [i for i in pool if f"{i['dhash']:016x}" in keep]
@@ -6968,7 +7028,8 @@ class Panel:
             return list(itertools.islice(distinct(ranked, HashIndex(rated)), 30))
         every, best = bool(data.get("all")), self.worthy(pool)
         self.top_total = len(best)
-        self.top_bands, chosen = self.band_cut(pool, data.get("band"), lambda i: i["score"])
+        fine = lambda i: technical_quality(unpack(i["blob"]), i["w"], i["h"])[0] >= MIN_BEST_QUALITY and Path(i["path"]).is_file()
+        self.top_bands, chosen = self.band_cut(pool, data.get("band"), lambda i: i["score"], lambda i: i["dhash"], fine)
         pool = chosen if chosen is not None else pool if every else best        # баллы выбраны вами: строгость не мешает
         pool = sorted(pool, key=lambda i: i["score"]) if data.get("order") == "low" else top_order(self.model, pool)
         ranked = (item for item, _repeat in series_last(pool, rated)) if variety and not every else pool
@@ -8236,6 +8297,7 @@ class Panel:
             rows = [row for row in store.db.execute(
                 "SELECT path,dhash,mtime FROM photos WHERE feats IS NOT NULL AND ver=?", (FEATURE_VERSION,))
                 if row[1] not in known and not row[0].startswith(service)]
+            rows = self.unseen(rows, lambda row: int(row[1], 16))
             keep, self.fresh_sieve = self.sieve(data, {row[1] for row in rows})
             for path, hsh, mtime in rows:
                 if keep is not None and hsh not in keep:
@@ -8244,8 +8306,9 @@ class Panel:
                 if guess is None:                 # только что скачано: сначала пусть посмотрит нейросеть
                     self.fresh_waiting += 1
                 else:
-                    scored.append((-int(mtime // 86400), -guess[0], path))
-            self.fresh_bands, chosen = self.band_cut(scored, data.get("band"), lambda row: -row[1])
+                    scored.append((-int(mtime // 86400), -guess[0], path, int(hsh, 16)))
+            self.fresh_bands, chosen = self.band_cut(scored, data.get("band"), lambda row: -row[1], lambda row: row[3],
+                                                     lambda row: Path(row[2]).is_file())
             good = [row for row in scored if -row[1] >= line or data.get("all")]
             self.fresh_weak, self.fresh_first = len(scored) - len(good), f"Удачные · {len(good)}"
             order = {"best": lambda row: row[1:], "low": lambda row: (-row[1], row[2])}.get(data.get("order"))      # иначе свежие сверху
@@ -8383,7 +8446,12 @@ class Panel:
                 self.recent_items[self.grid_serial] = item
                 out.append({"id": self.grid_serial, "score": round(item["score"], 1), "mine": "",
                             "saved": f"{item['dhash']:016x}" in saved})
-            if not out and picked and self.scores:
+            hidden = next((b["n"] for b in self.top_bands if b["key"] == data.get("band")), 0) - len(out)
+            if settings["variety"] and not at and hidden > 0 and 0 < len(out) < TOP_SHOW:
+                note = f"Показано {len(out)}, скрыто похожих кадров тех же съёмок: {hidden}. Чтобы увидеть и их, снимите «без похожих»."
+            elif not out and data.get("band") and self.scores:
+                note = "Неоценённых фото с такими баллами здесь нет. Выберите другие баллы или «🏆 Топ-48»."
+            elif not out and picked and self.scores:
                 note = "С этим фильтром ничего не осталось." + (
                     " Поставьте «Показать все» или выберите другое." if kind == "top" and not every else "")
             elif not out and mode and self.scores:
@@ -8395,7 +8463,7 @@ class Panel:
                         "Найдите новые («🔎 Искать сейчас») или сдвиньте строгость влево.")
             return {"items": out, "next": at + TOP_SHOW if (picked or every) and len(out) == TOP_SHOW and kind == "top" else None,
                     "weak": 0, "waiting": 0, "floor": floor, "note": note, "sieve": self.top_sieve, "strict": settings["strict"], "variety": settings["variety"],
-                    **({"bands": self.top_bands, "first": f"🏆 Топ · {self.top_total}", "orders": ["best", "low"]}
+                    **({"bands": self.top_bands, "first": "🏆 Топ-48", "orders": ["best", "low"]}
                        if kind == "top" and self.top_bands else {}),
                     "sure": {**rule, "on": bool(mode), "now": self.top_total} if kind == "top" and (
                         rule := mode or sure_rule(self.app.store, self.model)) else None}

@@ -2593,14 +2593,14 @@ class GoldJudgeTests(unittest.TestCase):
     def test_sure_mode_narrows_itself_when_picked_photos_disappoint(self):
         import numpy as np
         db = sqlite3.connect(":memory:")
-        db.execute("CREATE TABLE ratings(dhash TEXT, score REAL, ts REAL)")
+        db.execute("CREATE TABLE ratings(dhash TEXT, score REAL, ts REAL, pred REAL, origin TEXT)")
         kept = {}
         store = SimpleNamespace(db=db, get=kept.get, put=kept.__setitem__)
         steps = [[9.0, 0.97, 0.01], [8.5, 0.96, 0.02], [8.0, 0.95, 0.04], [7.0, 0.8, 0.09]]
         sure = {"score": 8.0, "good": 0.95, "share": 0.04, "steps": steps}
         model = SimpleNamespace(d={"metrics": {"top": {"sure": sure}}})
         self.assertEqual(APP.sure_rule(store, model), {"score": 8.0, "good": 0.95, "share": 0.04, "liked": 0, "seen": 0})
-        rate = lambda code, score: db.execute("INSERT INTO ratings VALUES(?,?,?)", (code, score, time.time()))
+        rate = lambda code, score, pred=8.2: db.execute("INSERT INTO ratings VALUES(?,?,?,?,'manual')", (code, score, time.time(), pred))
         for n in range(20):
             rate(f"good{n}", 9.0)
         APP.sure_note(store, [f"good{n}" for n in range(20)] + ["good1", "unrated"])
@@ -2609,12 +2609,20 @@ class GoldJudgeTests(unittest.TestCase):
         for n in range(3):
             rate(f"bad{n}", 1.0)
         APP.sure_note(store, [f"bad{n}" for n in range(3)])
-        rule = APP.sure_rule(store, model)
+        rule = APP.sure_rule(store, model)                              # промахи у 8.2: выше 8.5 их не было
         self.assertEqual((rule["score"], rule["liked"], rule["seen"]), (8.5, 20, 23))
         for n in range(30):
-            rate(f"worse{n}", 6.0)                                      # 👌 это ещё не «вкусно»
+            rate(f"worse{n}", 6.0, 8.7)                                 # 👌 это ещё не «вкусно»
         APP.sure_note(store, [f"worse{n}" for n in range(30)])
-        self.assertEqual(APP.sure_rule(store, model)["score"], 9.0)     # уже некуда: самая узкая
+        self.assertEqual(APP.sure_rule(store, model)["score"], 9.0)
+        db.execute("DELETE FROM ratings")
+        for n in range(60):
+            rate(f"good{n}", 9.0)
+        for n in range(15):
+            rate(f"top{n}", 1.0, 9.5)                                   # промахи на самом верху
+        rule = APP.sure_rule(store, model)
+        self.assertEqual(rule["score"], 8.0)                            # 95% нет нигде: берём верхушку, где на деле нравится чаще
+        self.assertAlmostEqual(rule["good"], (60 + 0.95 * 40) / (75 + 40), places=3)      # и честно пишем, сколько выходит
         self.assertIsNone(APP.sure_rule(store, SimpleNamespace(d={"metrics": {"top": {"sure": {"line": 70, "good": 0.9}}}})))
         self.assertIsNone(APP.sure_rule(store, None))
 
@@ -4132,7 +4140,7 @@ class SmartModeTests(unittest.TestCase):
             got = panel.recent_photos({"kind": "top", "band": "9-11"})
             self.assertEqual([x["score"] for x in got["items"]], best[:3])          # 8.96 на фото написано «9»: там и ищут
             self.assertEqual({b["name"]: b["n"] for b in got["bands"]}, {"9–10": 3, "8–9": 1, "7–8": 1, "5–7": 1, "ниже 5": 2})
-            self.assertEqual(got["first"], "🏆 Топ · 4")
+            self.assertEqual(got["first"], "🏆 Топ-48")
             self.assertFalse(any(i.get("sure") for i in panel.recent_items.values()))
             self.assertEqual(seen("", order="best"), [9.6, 9.0, 9.0, 8.2, 7.4])     # «Новые»: от 6 баллов
             self.assertEqual(seen("", order="low"), [7.4, 8.2, 9.0, 9.0, 9.6])
@@ -4142,8 +4150,56 @@ class SmartModeTests(unittest.TestCase):
             self.assertEqual(seen("auto", order="best", band="9-11"), [9.6, 9.0, 9.0])
             self.assertEqual(seen("top", band="мусор"), best)
             panel.scores = {p: (9.5, 0.0) for p in paths[:3]}
-            self.assertIn("ничего не осталось", panel.recent_photos({"kind": "top", "band": "5-7"})["note"])
+            self.assertIn("с такими баллами здесь нет", panel.recent_photos({"kind": "top", "band": "5-7"})["note"])
             self.assertIn("С такими баллами", panel.recent_photos({"kind": "auto", "band": "5-7"})["note"])
+
+    def test_score_buttons_count_only_photos_that_will_be_shown(self):
+        panel, store = self.panel, self.app.store
+        panel.start("scores")
+        rated = [r[0] for r in store.db.execute("SELECT dhash FROM ratings ORDER BY dhash")]
+        paths = [p for p, h in store.db.execute("SELECT path,dhash FROM photos ORDER BY path") if h not in rated]
+        twin, gone, fine = paths[:3]
+        with store.db:                            # почти копия оценённого: отпечаток отличается на один бит
+            store.db.execute("UPDATE photos SET dhash=? WHERE path=?", (f"{int(rated[0], 16) ^ 1:016x}", twin))
+        Path(gone).unlink()
+        panel.scores = {p: (9.5, 0.0) for p in (twin, gone, fine)}
+        panel.smart_settings({"strict": 0, "variety": 0})
+        number = lambda got: next(b["n"] for b in got["bands"] if b["key"] == "9-11")
+        with mock.patch.multiple(APP, MIN_BEST_QUALITY=-1):
+            for kind in ("top", ""):
+                got = panel.recent_photos({"kind": kind, "band": "9-11"})
+                self.assertEqual((number(got), len(got["items"])), (1, 1), kind)
+            panel.recent_rate({"id": panel.recent_photos({"kind": "top"})["items"][0]["id"], "answer": "like"})
+            got = panel.recent_photos({"kind": "top", "band": "9-11"})
+            self.assertEqual((number(got), got["items"]), (0, []))
+            with store.db:                        # оценку сняли: её копия снова неоценённая
+                store.db.execute("DELETE FROM ratings WHERE dhash=?", (rated[0],))
+            self.assertEqual(number(panel.recent_photos({"kind": "top", "band": "9-11"})), 1)
+
+    def test_score_buttons_show_how_forecasts_came_true(self):
+        panel, db = self.panel, self.app.store.db
+        panel.start("scores")
+        with db:
+            db.execute("UPDATE ratings SET pred=NULL")
+            for n in range(30):
+                db.execute("INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)", (
+                    f"live{n}", f"{n:016x}", None, 8.5 if n < 24 else 1.0, None, 1, time.time(), 9.3, "manual", APP.FEATURE_VERSION))
+        self.assertEqual(APP.live_rates(self.app.store), {"9-11": (0.8, 30)})
+        self.assertIn("9–10: понравилось 80% (из 30)", APP.live_line(self.app.store))
+        self.assertEqual([b["rate"] for b in panel.recent_photos({"kind": "top"})["bands"]], [80, None, None, None, None])
+
+    def test_changed_rating_keeps_the_forecast_made_before_the_first_one(self):
+        panel, db = self.panel, self.app.store.db
+        panel.start("scores")
+        item = panel.recent_photos({})["items"][0]
+        row = panel.recent_items[item["id"]]
+        row["score"] = 7.7
+        panel.recent_rate({"id": item["id"], "answer": "like"})
+        code = f"{row['dhash']:016x}"
+        panel.scores[row["path"]] = (9.9, 0.0)      # модель это фото уже выучила
+        again = panel.recent_photos({"kind": "mine"})["items"][0]
+        panel.recent_rate({"id": again["id"], "answer": "bad"})
+        self.assertEqual(db.execute("SELECT score,pred FROM ratings WHERE dhash=?", (code,)).fetchall(), [(1.0, 7.7)])
 
     def test_my_ratings_can_be_filtered_by_mark(self):
         panel, db = self.panel, self.app.store.db
