@@ -728,6 +728,39 @@ class ExhaustedTagTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_page_that_failed_for_a_while_is_opened_later(self):
+        server, _hits = build_preview_site(previews=8)
+        base, real, failed = f"http://127.0.0.1:{server.server_address[1]}", H.Fetcher.page, []
+        for code, photos in ((503, 16), (404, 14)):            # временный сбой: вернёмся; страницы нет: не настаиваем
+            failed.clear()
+
+            def page(fetcher, url):
+                if url.endswith("/set/s1") and len(failed) < 2:
+                    failed.append(url)
+                    raise H.urllib.error.HTTPError(url, code, "x", {}, None)
+                return real(fetcher, url)
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(H.Fetcher, "page", page):
+                stats = H.harvest(base + "/models/anna", Path(tmp), fetcher=H.Fetcher(0.0, True), log=lambda *_: None,
+                                  max_photos=100, min_side=300, min_bytes=1000)
+            self.assertEqual((stats["saved"], stats["errors"]), (photos, int(code == 404)))
+        server.shutdown()
+        server.server_close()
+
+    def test_tag_is_not_called_exhausted_when_the_site_did_not_give_photos(self):
+        server, _hits, _files = build_exhausted_tag_site()
+        base, broken = f"http://127.0.0.1:{server.server_address[1]}", H.urllib.error.URLError("нет связи")
+        try:
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(H.Fetcher, "image", side_effect=broken), \
+                    mock.patch.object(H, "TAG_DRY_GALLERIES", 2):
+                stats = H.harvest(base + "/tag/", Path(tmp) / "site", log=lambda *_: None, max_photos=200, delay=0,
+                                  min_side=300, min_bytes=1000, allow_local=True, tags=True, per_tag=0, max_tags=0,
+                                  max_pages=200, stall_pages=0)
+                self.assertEqual((stats["saved"], stats["errors"] > 2), (0, True))
+                self.assertEqual(list(Path(tmp).rglob("dry_tags.json")), [])
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 
 def build_preview_site(previews=8, latency=0.0):
@@ -812,7 +845,55 @@ class SpeedModeTests(unittest.TestCase):
         rules.parse(["User-agent: *", "Crawl-delay: 3", "Allow: /"])
         fetcher._robots["http://x.test"] = rules
         self.assertTrue(fetcher.allowed("http://x.test/a"))
-        self.assertGreaterEqual(fetcher.delay, 3)
+        self.assertEqual(fetcher.pace.ask("x.test")[2], 3)
+        neighbour = H.Fetcher(0.25, True, pace=fetcher.pace)        # другой поток того же сайта ждёт в той же очереди
+        slept = []
+        with mock.patch.object(H.time, "sleep", side_effect=slept.append):
+            for one in (fetcher, neighbour, fetcher):
+                one._turn("x.test", True)
+            neighbour._turn("images.test", False)
+        self.assertEqual([round(s) for s in slept], [3, 6])
+
+    def test_pace_slows_for_all_lanes_and_comes_back(self):
+        pace, now = H.Pace(), [1000.0]
+        with mock.patch.object(H.time, "monotonic", side_effect=lambda: now[0]):
+            self.assertFalse(pace.slow("a", 0.25, 30))
+            pace.slow("a", 0.25, 30)                                # соседний поток получил тот же ответ
+            self.assertEqual((pace.ask("a")[:2], pace.asked), ((0.5, 1030.0), 1))
+            pace.fine("a", 0.25)                                    # старый ответ пришёл во время паузы: не повод ускоряться
+            self.assertEqual(pace.sites["a"]["calm"], 0)
+            now[0] += 31
+            for _ in range(H.Pace.CALM * 5):
+                pace.fine("a", 0.25)
+            self.assertAlmostEqual(pace.ask("a")[0], 0.3125)        # чуть медленнее, чем когда сайт возмутился
+            now[0] += H.Pace.HOLD
+            pace.slow("a", 0.25, 1)
+            self.assertEqual(pace.sites["a"]["wait"], H.Pace.HOLD * 2)   # опять рано: следующая проба позже
+            now[0] += 2 * H.Pace.HOLD + 1
+            for _ in range(H.Pace.CALM * 3):
+                pace.fine("a", 0.25)
+            self.assertEqual((pace.ask("a")[0], pace.slowed()), (0.0, {}))      # прежняя скорость вернулась
+            tired = []
+            for _ in range(H.Pace.TIRED):
+                tired.append(pace.slow("a", 0.25, None))
+                now[0] = pace.ask("a")[1]
+            self.assertEqual(tired, [False] * (H.Pace.TIRED - 1) + [True])
+
+    def test_site_that_keeps_refusing_is_left_alone(self):
+        calls = []
+
+        def refuse(_self, url, _headers, _limit):
+            calls.append(url)
+            if url.endswith("robots.txt"):
+                raise H.urllib.error.HTTPError(url, 404, "no", {}, None)
+            raise H.urllib.error.HTTPError(url, 429, "slow down", {}, None)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(H.Fetcher, "_open", refuse):
+            fetcher = H.Fetcher(0.0, True)
+            fetcher.retry_scale = 0.001
+            stats = H.harvest("http://127.0.0.1:9/a", Path(tmp), fetcher=fetcher, log=lambda *_: None)
+        self.assertEqual(stats["saved"], 0)
+        self.assertTrue(fetcher.slowed)
+        self.assertLessEqual(len(calls), 12)
 
 
 class RedJudge:
@@ -1308,7 +1389,7 @@ class InstantDuplicateTests(unittest.TestCase):
         self.assertGreaterEqual(spent([(big, False), (big, False)]), 0.4)
         time.sleep(0.4)
         self.assertLess(spent([(small, True)] * 3), 0.38)
-        fetcher._crawl_delay = True                      # сайт сам назвал паузу: соблюдаем полностью
+        fetcher.pace.crawl[self.base.split("//")[1]] = 0.4     # сайт сам назвал паузу: соблюдаем полностью
         time.sleep(0.4)
         self.assertGreaterEqual(spent([(small, True)] * 2), 0.4)
         fetcher.close()

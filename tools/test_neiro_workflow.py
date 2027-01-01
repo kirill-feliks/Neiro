@@ -3675,6 +3675,75 @@ class SmartModeTests(unittest.TestCase):
                 panel.smart_tick()
                 self.assertEqual(self.ran, ran)
 
+    def running(self, live, **more):
+        """Идущий сбор с таким табло."""
+        path = Path(self.app.db_path).parent / "live.json"
+        path.write_text(json.dumps(live), encoding="utf-8")
+        proc = SimpleNamespace(poll=lambda: None, returncode=0, terminate=lambda: None)
+        self.panel.harvest = {"proc": proc, "live": str(path), "log": str(path), **more}
+        return mock.patch.object(self.panel, "harvest_running", return_value=True)
+
+    def test_photos_reach_the_gallery_while_the_harvest_is_still_running(self):
+        panel, now = self.panel, time.time()
+        with self.running({"sites": {"a": {"saved": 60}, "b": {"saved": 30}}}):
+            self.assertFalse(panel.harvest_waiting(now))                       # только начали
+            self.assertFalse(panel.harvest_waiting(now + APP.SCAN_EVERY - 5))
+            self.assertTrue(panel.harvest_waiting(now + APP.SCAN_EVERY))
+            self.assertFalse(panel.harvest_waiting(now + 2 * APP.SCAN_EVERY))    # нового с тех пор нет
+            self.assertFalse(panel.harvest_waiting(now + 9 * APP.SCAN_EVERY))
+        with self.running({"sites": {"a": {"saved": 3}}}, scanned=(now - APP.SCAN_EVERY, 0)):
+            self.assertFalse(panel.harvest_waiting(now))                       # ради трёх фото подождём час
+            self.assertTrue(panel.harvest_waiting(now + APP.SCAN_EVERY))
+        with self.running({"sites": {"a": {"saved": 99}}}, scanned=(now - APP.SCAN_EVERY - 1, 0)):
+            panel.smart_on = True
+            panel.smart_tick()
+            self.assertEqual(self.ran[0], "scan")
+
+    def test_night_harvest_goes_on_until_the_sites_run_dry(self):
+        panel, store = self.panel, self.app.store
+        panel.tag_list = [{"name": "a", "url": "https://a.example/tag/a"}]
+        panel.night_toggle({"hour": 7})
+
+        def finish(saved, errors=0, rest=APP.NIGHT_REST, **more):
+            panel.smart_set(harvest_next=time.time() + 9 * 3600)
+            live = {"started": time.time() - 3600, "target": 500, "asked": 2, "judge": [1000, 90, 3600, 2],
+                    "sites": {"a": {"saved": saved, "looked": 900, "refused": 700, "skipped": 50, "duplicates": 5,
+                                    "errors": errors}}}
+            with self.running(live, **more):
+                pass                                                   # вышли: сбор закончился
+            panel.harvest_state()
+            return rest - 60 < panel.smart_get()["harvest_next"] - time.time() <= rest
+        store.put("night", {**store.get("night"), "began": time.time() - 9000})
+        self.assertEqual([finish(300), finish(10), finish(200), finish(10), finish(10)], [True, True, True, True, False])
+        self.assertFalse(finish(300, stopped=True))                    # остановили сами: не начинаем заново
+        store.put("night", {**store.get("night"), "dry": 1})
+        self.assertTrue(finish(0, errors=40, rest=6 * APP.NIGHT_REST))     # пропала связь: попробуем через полчаса
+        self.assertEqual(store.get("night")["dry"], 1)
+        text = "\n".join(panel.night_harvest(store.get("night")))
+        self.assertIn("скачано 830 за ≈7 ч", text)
+        self.assertIn("модель посмотрела 6300 и отсеяла 4900", text)
+        self.assertIn("сайты 14 раз просили помедленнее", text)
+        panel.night_toggle({})
+        self.assertFalse(finish(300))                                  # днём по расписанию
+
+    def test_morning_report_counts_good_new_photos(self):
+        panel, store = self.panel, self.app.store
+        last = store.db.execute("SELECT MAX(rowid) FROM photos").fetchone()[0]
+        self.assertEqual(panel.night_counts()["last"], last)
+        for i in range(4):
+            make_photo(self.root / "Harvest" / "a" / f"n{i}.jpg", 0.9, 7000 + i)
+        self.fake_start("scan")
+        paths = [r[0] for r in store.db.execute("SELECT path FROM photos WHERE rowid>?", (last,))]
+        panel.scores = {**dict.fromkeys(paths, (6.0, 0.1)), paths[0]: (9.1, 0.1)}
+        self.assertEqual(panel.night_harvest({"last": last, "began": 0}),
+                         ["Среди новых по мнению модели 8/10 и выше: 1, 6–7/10: 3."])
+
+    def test_gallery_viewing_gives_way_to_the_harvester(self):
+        for act, wanted in (("phone-vec", 1), ("train", 0)):
+            with mock.patch.object(APP, "run_job"), mock.patch.object(APP.os, "nice") as nice, silence():
+                APP.run_unlocked(self.app, "job", SimpleNamespace(act=act))
+            self.assertEqual(nice.call_count, wanted)
+
     def refuse(self, *rows):
         folder = Path(self.app.db_path).parent / "refused"
         folder.mkdir(exist_ok=True)

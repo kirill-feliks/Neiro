@@ -374,16 +374,69 @@ def full_photos(fetcher, url: str, limit: int = 40, max_pages: int = 5):
 
 
 # ───────────────────────────── сетевое ─────────────────────────────
+class Pace:
+    """Темп каждого сайта, общий для всех потоков запуска.
+
+    Сайт ответил «слишком часто» (429/503): ждут все потоки, пауза растёт. Дальше всё спокойно: темп понемногу
+    возвращается, но к скорости, на которой сайт возмутился, минуту не подходит. Возмутился снова: вдвое дольше, до 10 минут."""
+    CALM, TIRED, HOLD, SLOWEST = 8, 6, 60.0, 5.0     # удачных ответов до ускорения; отказов подряд, чтобы уйти
+
+    def __init__(self):
+        self.lock, self.sites, self.asked = threading.Lock(), {}, 0
+        self.crawl: dict[str, float] = {}    # сайт → пауза из его robots.txt: одна на все потоки
+        self.next: dict[str, float] = {}
+
+    def slow(self, host: str, usual: float, pause: float | None, scale: float = 1.0) -> bool:
+        """Сайт просит помедленнее. True: просит снова и снова, пора оставить его в покое."""
+        now = time.monotonic()
+        with self.lock:
+            row = self.sites.setdefault(host, {"delay": usual, "calm": 0, "until": 0.0, "refused": 0,
+                                              "edge": 0.0, "hold": 0.0, "wait": self.HOLD})
+            if now >= row["until"]:          # ответы соседних потоков на ту же волну запросов второй раз не считаем
+                if 0 < row["hold"] <= now:   # попробовали быстрее, и опять рано
+                    row["wait"] = min(row["wait"] * 2, 600.0)
+                row["edge"], row["hold"] = row["delay"] * 1.25, now + row["wait"]
+                row["delay"] = min(max(row["delay"] * 2, 0.5), self.SLOWEST)
+                row["refused"] += 1
+                self.asked += 1
+            if pause is None:                # сайт не сказал, сколько ждать: с каждым разом дольше
+                pause = min(60.0, 2.0 * 2 ** row["refused"])
+            row["calm"], row["until"] = 0, max(row["until"], now + pause * scale)
+            return row["refused"] >= self.TIRED
+
+    def fine(self, host: str, usual: float):
+        now = time.monotonic()
+        with self.lock:
+            row = self.sites.get(host)
+            if row is None or now < row["until"]:
+                return
+            row["refused"], row["calm"] = 0, row["calm"] + 1
+            if row["calm"] >= self.CALM:
+                row["calm"], row["delay"] = 0, max(row["delay"] * 0.5, row["edge"] if now < row["hold"] else 0.0)
+                if row["delay"] <= usual:
+                    del self.sites[host]
+
+    def ask(self, host: str) -> tuple[float, float, float]:
+        """(пауза по просьбе сайта, до какого времени молчать, пауза из robots.txt); 0 = не просил."""
+        with self.lock:
+            row = self.sites.get(host) or {}
+            return row.get("delay", 0.0), row.get("until", 0.0), self.crawl.get(host, 0.0)
+
+    def slowed(self) -> dict[str, float]:
+        with self.lock:
+            return {host: round(row["delay"], 1) for host, row in self.sites.items()}
+
+
 class Fetcher:
-    def __init__(self, delay: float, allow_local: bool, timeout: float = 20.0, workers: int = 1):
+    def __init__(self, delay: float, allow_local: bool, timeout: float = 20.0, workers: int = 1, pace: Pace | None = None):
         self.delay, self.allow_local, self.timeout = delay, allow_local, timeout
+        self.pace = pace or Pace()
         self._next: dict[str, float] = {}    # сайт → когда к нему можно обратиться снова
         self._used: set = set()              # уже отдано основному потоку: наперёд второй раз не качаем
         self._since: dict = {}               # когда заказана загрузка наперёд
         self._closed = False
         self._idle: dict = {}                # открытые соединения: не здороваться с сайтом ради каждого фото
         self._checked: dict[str, float] = {}
-        self._crawl_delay = False
         self._tls = None
         self.retry_scale = 1.0
         self._lock = threading.Lock()
@@ -391,7 +444,7 @@ class Fetcher:
         self._pool = None
         self._pending: dict = {}             # заранее запущенные загрузки (страницы и фото)
         self._plock = threading.Lock()
-        self.slowed = False
+        self.slowed = self.tired = False     # сайт просил притормозить; просил столько раз подряд, что пора уйти
         self._robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
 
     def _check_host(self, url: str):
@@ -433,8 +486,7 @@ class Fetcher:
             except Exception:
                 wanted = None
             if wanted:
-                self._crawl_delay = True
-                self.delay = max(self.delay, min(float(wanted), 30.0))   # сайт просит паузу — соблюдаем
+                self.pace.crawl[parts.netloc.lower()] = min(float(wanted), 30.0)   # сайт просит паузу — соблюдаем
         if rules is False:
             return False
         return True if rules is None else rules.can_fetch(USER_AGENT, url)
@@ -486,16 +538,25 @@ class Fetcher:
             return data, response.headers.get("Content-Type", "")
         raise urllib.error.URLError("слишком много перенаправлений")
 
+    def _turn(self, host, light):
+        """Дождаться своей очереди к сайту: пауза у каждого сайта своя и общая для загрузок этого потока."""
+        while True:
+            asked, until, crawl = self.pace.ask(host)
+            delay = max(self.delay * (0.25 if light and not asked and not crawl else 1.0), asked, crawl)
+            lock, slots = (self.pace.lock, self.pace.next) if crawl else (self._lock, self._next)
+            with lock:
+                now = time.monotonic()
+                at = max(now, slots.get(host, 0.0), until)
+                slots[host] = at + delay
+            if at > now:
+                time.sleep(at - now)
+            if self._closed or self.pace.ask(host)[1] <= time.monotonic():
+                return                       # пока ждали, сайт не попросил помолчать
+
     def _get(self, url, limit, referer=None, check_robots=True, want_image=False, light=False):
         """light: маленькое превью. Пауза перед следующим запросом вчетверо короче, если сайт не просил большей."""
         self._check_host(url)
         host = urllib.parse.urlsplit(url).netloc.lower()
-        with self._lock:                       # пауза своя у каждого сайта и общая для всех параллельных загрузок
-            now = time.monotonic()
-            at = max(now, self._next.get(host, 0.0))
-            self._next[host] = at + self.delay * (0.25 if light and not self.slowed and not self._crawl_delay else 1.0)
-        if at > now:
-            time.sleep(at - now)
         headers = {"User-Agent": USER_AGENT,
                    "Accept": "image/*,*/*;q=0.5" if want_image else "text/html,*/*;q=0.5"}
         if referer:
@@ -503,20 +564,23 @@ class Fetcher:
         # Повторы при временных сбоях (429/5xx/таймаут) с нарастающей паузой.
         # Это честные повторы, а не обход защиты: 403/401 и запреты robots не обходятся.
         for attempt in range(3):
+            self._turn(host, light)
             try:
                 data, kind = self._open(url, headers, limit)
+                self.pace.fine(host, self.delay)
                 break
             except urllib.error.HTTPError as exc:
-                if exc.code in (429, 503):
-                    self.delay = min(max(self.delay * 2, 0.5), 5.0)   # сайт просит притормозить
+                if exc.code in (429, 503):                # сайт просит притормозить: ждут все потоки
                     self.slowed = True
-                if exc.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                    try:
+                        pause = max(1.0, min(600.0, float(exc.headers.get("Retry-After", ""))))
+                    except ValueError:
+                        pause = None
+                    self.tired = self.pace.slow(host, self.delay, pause, self.retry_scale) or self.tired
+                if exc.code not in (429, 500, 502, 503, 504) or attempt == 2 or self.tired:
                     raise
-                try:
-                    pause = min(60.0, float(exc.headers.get("Retry-After", "")))
-                except ValueError:
-                    pause = 2.0 * (attempt + 1)
-                time.sleep(pause * self.retry_scale)
+                if exc.code not in (429, 503):
+                    time.sleep(2.0 * (attempt + 1) * self.retry_scale)
             except (urllib.error.URLError, TimeoutError, socket.timeout):
                 if attempt == 2:
                     raise
@@ -1005,6 +1069,7 @@ class RunShared:
     (дубли, лишний трафик, низкая скорость новых фото)."""
 
     def __init__(self):
+        self.pace = Pace()
         self.lock = threading.Lock()
         self.galleries: set[tuple[str, str]] = set()
         self.urls: set[str] = set()
@@ -1144,6 +1209,7 @@ TAG_LINKS = "tag_links.json"
 BORING, BORING_LATER = 6, 8   # столько кадров подряд не понравилось: бросаем галерею (позже — если что-то уже взяли)
 FIRST_COVERS, COVERS_PER_PICK = 16, 5    # сколько обложек сравнить, прежде чем открывать галереи
 KNOWN_GALLERY_DUPS = 3       # столько дублей подряд без новых фото: галерея уже есть у вас
+PAGE_RETRIES = 2             # столько раз вернуться к странице, которая не открылась из-за сбоя
 DRY_GALLERY_PAGES = 2        # столько страниц/кадров галереи без единого нового фото — и она считается скачанной
 MAX_PAGE_TAGS = 40
 MAX_LANES_TOTAL = 14         # всего потоков одновременно (разные сайты); на один сайт — не больше «lanes» режима
@@ -1154,6 +1220,7 @@ SPEEDS = {"polite": {"delay": 1.0, "workers": 2, "lanes": 3},     # второй
           "max": {"delay": 0.25, "workers": 8, "lanes": 6}}
 TAG_DRY_GALLERIES = 5        # столько галерей тега подряд без новых фото — тег считается исчерпанным, идём к следующему
 DRY_TAG_DAYS = 14            # исчерпанный тег в следующих запусках пропускается столько дней
+DRY_TAG_TRUST = 1798779710   # более ранним пометкам не верим: тег считался исчерпанным и тогда, когда сайт просто не отдавал фото
 
 
 def clean_tag(text: str) -> str:
@@ -1279,7 +1346,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     (2, 3…), но не уходим по «похожим» галереям. Порядок на странице тега — это порядок
     самого сайта (обычно популярное выше); «топ» определяет он и фильтр качества, не вкус.
     """
-    fetcher = fetcher or Fetcher(delay, allow_local, workers=workers)
+    fetcher = fetcher or Fetcher(delay, allow_local, workers=workers, pace=shared.pace if shared is not None else None)
     run_started = time.time()
     start = clean_url(start_url, start_url)
     if not start:
@@ -1327,7 +1394,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     dry_tags: dict[str, float] = {}           # тег → когда признан исчерпанным (память между запусками)
     try:
         dry_tags = {k: float(v) for k, v in json.loads(dry_tags_file.read_text(encoding="utf-8")).items()
-                    if time.time() - float(v) < DRY_TAG_DAYS * 86400}
+                    if float(v) > max(DRY_TAG_TRUST, time.time() - DRY_TAG_DAYS * 86400)}
     except (OSError, ValueError, TypeError, AttributeError):
         dry_tags = {}
     if exact_tag and slug_tag(start) in dry_tags:
@@ -1494,6 +1561,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                 pass
 
     counted_dry: set[str] = set()
+    retried: dict[str, int] = {}              # страница → сколько раз отложена из-за сбоя
     idle_pages = 0                            # подряд страниц без новых фото (сайт «исчерпан» → переходим дальше)
     try:
         while queue and stats["saved"] < target and stats["pages"] < max_pages:
@@ -1502,6 +1570,9 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                 break
             if taste and stats["looked"] >= look_limit:
                 log(f"  Просмотрено {stats['looked']}, по вкусу подошло {stats['saved']}. Дальше тут искать нет смысла.")
+                break
+            if fetcher.tired:
+                log("  Сайт снова и снова просит подождать. Оставляю его в покое, вернусь в другой раз.")
                 break
             page_url, level = queue.popleft()
             queue_before = len(queue)
@@ -1553,6 +1624,13 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                             break
                         except (urllib.error.URLError, OSError, ValueError):
                             continue
+                if html is None and retried.get(page_url, 0) < PAGE_RETRIES and not fetcher.tired and (
+                        exc.code in (429, 500, 502, 503, 504) if isinstance(exc, urllib.error.HTTPError) else isinstance(exc, OSError)):
+                    # сбой временный, а на странице списка могла быть единственная ссылка на следующие
+                    retried[page_url] = retried.get(page_url, 0) + 1
+                    queue.append((page_url, level))
+                    log(f"  страница пока не открылась ({exc}), вернусь к ней: {page_url}")
+                    continue
                 if html is None:
                     stats["errors"] += 1
                     log(f"  страница не открылась ({exc}): {page_url}")
@@ -1567,7 +1645,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                 pass
             base = clean_url(page_url, parser.base) if parser.base else page_url
             log(f"Страница {stats['pages']}: {page_url}  (скачано {stats['saved']}/{target})")
-            saved_before = stats["saved"]
+            saved_before, errors_before = stats["saved"], stats["errors"]
             for raw_url in {clean_url(base or page_url, r) for _p, r in parser.images}:
                 if raw_url:
                     page_hits[raw_url] = page_hits.get(raw_url, 0) + 1
@@ -1684,13 +1762,14 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                     saved_in[root_here] = saved_in.get(root_here, 0) + 1
                     bad_run[root_here] = 0
                     log(f"    ✓ {result}")
-            idle_pages = 0 if stats["saved"] > saved_before else idle_pages + 1
+            failed = stats["errors"] > errors_before      # сайт не отдал фото: это не значит, что нового здесь нет
+            idle_pages = 0 if stats["saved"] > saved_before else idle_pages + (not failed)
             if progress:
                 progress(stats)
             root_of = gallery_root.get(page_url)
             if tags and root_of and (page_url in post_urls or page_url in viewer_urls):
                 done = gallery_progress.setdefault(root_of, [0, 0])
-                done[0] += 1
+                done[0] += not failed
                 done[1] += stats["saved"] - saved_before
                 if done[0] >= DRY_GALLERY_PAGES and done[1] == 0 and root_of not in dry_galleries:
                     dry_galleries.add(root_of)         # первые страницы/кадры галереи ничего нового не дали
@@ -1818,7 +1897,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             if (tags and page_url in post_urls and gallery_root.get(page_url)
                     and stats["saved"] == saved_before and len(queue) <= queue_before):
                 root_now = gallery_root[page_url]
-                if gallery_progress.get(root_now, [0, 0])[1] == 0:
+                if gallery_progress.get(root_now, [0, 0])[1] == 0 and not failed:
                     note_dry_gallery(root_now)
     except KeyboardInterrupt:
         log("\nОстановлено вручную — то, что скачано, сохранено.")
@@ -1830,7 +1909,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     if stats.get("known_galleries"):
         log(f"  Пропущено галерей, скачанных раньше: {stats['known_galleries']} (не открывались).")
     if fetcher.slowed:
-        log(f"  Сайт просил притормозить (ответ 429/503): пауза увеличена до {fetcher.delay:.1f} с.")
+        log("  Сайт просил притормозить (ответ 429/503): делал паузы, потом понемногу ускорялся.")
     if smart:
         _move_site_chrome(out_dir, manifest, page_hits, stats, log)
     if best:
@@ -2259,6 +2338,7 @@ def main(argv=None) -> int:
         if not args.stats:
             return
         with lock:
+            live["asked"], live["slow"] = shared.pace.asked, shared.pace.slowed()
             if taste:                              # что тормозит: нейросеть или сайт
                 live["judge"] = [round(taste.spent, 1), taste.count, round(time.time() - live["started"], 1), taste.crowd]
             data = json.dumps(live, ensure_ascii=False)

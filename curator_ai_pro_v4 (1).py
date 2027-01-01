@@ -131,6 +131,8 @@ JUDGE_FIRST = 3600             # пока сборщик отбирает фот
 TOP_SHOW = 48                  # сколько фото в разделе «Топ»
 JUDGED_FILE = "harvest_vectors.jsonl"
 AUTO_PICK_FROM = 200           # пока оценённых моделью фото меньше, автопилоту выбирать не из чего
+SCAN_EVERY, SCAN_FROM = 1800, 50  # пока идёт сбор: раз в полчаса скачанное попадает в панель, если его набралось столько (раз в час любое)
+NIGHT_REST, NIGHT_DRY = 300, 2    # ночью сбор идёт подряд с такой передышкой, пока столько раз подряд не окажется почти пустым
 NIGHT_FINISH = 3600            # за сколько секунд до утра ночь переходит к полному обучению
 SMART_QUIET = 180              # сек без действий: можно менять рейтинг, пока открыты «Лучшие»
 BIG_TOP = 1000                 # сильная нейросеть смотрит оценённые фото и столько лучших новых
@@ -5402,6 +5404,7 @@ def _run_job_locked(app, args, act, store, count, before, message):
     if act == "scan":
         set_status("Сканирую новые фото во всех вложенных папках…")
         ok = scan(app)
+        take_judged(store, Path(app.db_path).parent)      # что сборщик уже рассмотрел, второй раз смотреть не надо
         message = ("Сканирование завершено; новые фото добавлены в индекс."
                    if ok else "Сканирование не выполнено; проверьте путь и доступ.")
     elif act == "liked-search":
@@ -7088,6 +7091,9 @@ class Panel:
             self.smart_harvest(now)
         if self.busy() or self.pending or self.waiting:
             return
+        if self.harvest_waiting(now):
+            self.start("scan")
+            return
         if not self.model:                        # первую модель обучаем сами, как в авто-цикле
             info = self.train_info()
             if (info["total"] >= 30 and info["pos"] >= 5 and info["neg"] >= 5
@@ -7124,7 +7130,7 @@ class Panel:
         if calm and self.take_due(now):
             self.take()
             return
-        if self.judge_busy(now):
+        if self.judge_busy(now) and not self.night().get("stage"):
             return                                # две нейросети сразу мешают друг другу: сначала отбор при скачивании
         left = vectors.get("rated", 1) + vectors.get("rest", 1)
         if self.night().get("stage") and self.job_act == "phone-vec" and self.big_wanted(state, now):
@@ -7150,7 +7156,7 @@ class Panel:
         return {"seen": one("SELECT COUNT(*) FROM phone_vectors WHERE length(vec)>0")
                 + one("SELECT COUNT(*) FROM whole_vectors WHERE length(vec)>0")
                 + one("SELECT COUNT(*) FROM photo_vectors WHERE length(vec)>0"),
-                "photos": one("SELECT COUNT(*) FROM photos")}
+                "photos": one("SELECT COUNT(*) FROM photos"), "last": one("SELECT COALESCE(MAX(rowid),0) FROM photos")}
 
     def night_quality(self):
         """Точность вслепую: на незнакомых сериях, если она посчитана, иначе обычная."""
@@ -7178,7 +7184,7 @@ class Panel:
             until = time.mktime(time.struct_time(morning))
         if trial:
             until = now + 1200
-        store.put("night", {"stage": "look", "until": until, "finish": 600 if trial else self.night_finish(),
+        store.put("night", {"stage": "look", "began": now, "until": until, "finish": 600 if trial else self.night_finish(),
                             "smart": self.smart_on, "auto": self.autotrain_on,
                             "quality": self.night_quality(), "ratings": self.ratings_count(), **self.night_counts()})
         store.put("night_model", store.get("model"))    # сравнивать будем с тем, что было вечером
@@ -7221,11 +7227,13 @@ class Panel:
             state = self.smart_get()
             looked = (idle and phone and phone.get("rated", 0) + phone.get("rest", 0) == 0 and state.get("sighted")
                       and not self.harvest_running() and now < state.get("harvest_next", 0)
-                      and not state.get("need_scores") and not self.big_wanted(state, now))
+                      and not state.get("need_scores") and not self.big_wanted(state, now)
+                      and night.get("dry", NIGHT_DRY) >= NIGHT_DRY)       # иначе скоро начнётся следующий сбор
             if now < night["until"] - night.get("finish", NIGHT_FINISH) and not looked:
                 return False
             if self.harvest_running():
-                self.harvest_stop()               # скачанное сохраняется; новые фото подхватит сканирование
+                self.harvest_stop()               # скачанное сохраняется
+                return True                       # и до обучения попадёт в панель: сначала сканирование
             if not idle:
                 return True                       # порция закончится, и начнём обучение
             base = {}
@@ -7256,16 +7264,43 @@ class Panel:
         now_counts = self.night_counts()
         lines = [f"🌅 Ночь закончена. Нейросети посмотрели фото: {max(0, now_counts['seen'] - night['seen'])}, "
                  f"новых найдено: {max(0, now_counts['photos'] - night['photos'])}."]
+        lines += self.night_harvest(night)
         if now_counts["photos"] <= night["photos"]:
             lines.append("Почему нет новых: " + (self.harvest_last or self.smart_note or "сбор не запускался."))
         if stage == "back":
             lines.append("Новое обучение не получилось лучше, оставил " + (
                 "модель, которая уже знает ваши последние оценки. " if night.get("base") else "вечернюю модель. ") + night.get("why", ""))
         elif old is not None and new is not None:
-            lines.append(f"Угадывает ваш вкус вслепую: {old:.1%} → {new:.1%}.")
+            lines.append(f"Угадывает ваш вкус вслепую: {old:.1%} → {new:.1%}."
+                         + (" Это одно и то же: разница до 1% случайна, растёт число от ваших новых оценок."
+                            if abs(new - old) < 0.01 else ""))
         lines.append("Теперь нажмите «⬇ Лучшие фото: нажал и скачал», а потом пройдите «🎓 Урок».")
         self.night_end(night, "\n".join(x.strip() for x in lines))
         return False
+
+    def night_harvest(self, night):
+        """Строки утреннего отчёта о сборе: сколько скачано, что тормозило, сколько среди нового хороших."""
+        runs = [r for r in self.app.store.get("harvest_log") or [] if r["end"] > night.get("began", time.time())]
+        lines, total = [], lambda key: sum(r[key] for r in runs)
+        if runs:
+            hours = sum(r["end"] - max(r["start"], night["began"]) for r in runs) / 3600
+            saved, looked, known = total("saved"), total("looked"), total("known")
+            lines.append(f"Сбор: скачано {saved} за {how_long(hours * 3600)}, в среднем {saved / max(hours, 1 / 60) / 60:.0f} фото в минуту"
+                         + (f"; модель посмотрела {looked} и отсеяла {total('refused')}" if looked else "") + ".")
+            busy = total("busy") / max(1.0, sum(r["end"] - r["start"] for r in runs))
+            why = [text for true, text in (
+                (total("asked") >= 3, f"сайты {total('asked')} раз просили помедленнее"),
+                (known > 3 * max(looked, saved), "на ваших ссылках почти всё уже знакомо, добавьте новые ссылки или теги"),
+                (busy > 0.8, "телефон: нейросеть сборщика была занята почти всё время"),
+                (looked > 200 and saved < 0.15 * looked, "вкус: подходит меньше одного фото из семи")) if true]
+            if why:
+                lines.append("Что сдерживало: " + "; ".join(why) + ".")
+        fresh = [self.scores[r[0]][0] for r in self.app.store.db.execute(
+            "SELECT path FROM photos WHERE rowid>?", (night["last"],)) if r[0] in self.scores] if "last" in night else []
+        if fresh:
+            high, good = sum(v >= 7.5 for v in fresh), sum(5.5 <= v < 7.5 for v in fresh)
+            lines.append(f"Среди новых по мнению модели 8/10 и выше: {high}, 6–7/10: {good}.")
+        return lines
 
     def night_info(self):
         night = self.night()
@@ -7437,8 +7472,8 @@ class Panel:
             if self.smart_note.startswith("Собираю") and not self.smart_on:
                 lines.append("Готовлю найденные фото: скан, нейросеть, рейтинг…")
             elif self.smart_note.startswith("Собираю"):
-                hours = max(0.0, state.get("harvest_next", 0) - time.time()) / 3600
-                lines.append(f"Следующий сбор фото примерно через {hours:.0f} ч.")
+                wait = state.get("harvest_next", 0) - time.time()
+                lines.append("Следующий сбор фото начнётся " + (f"примерно через {how_long(wait)[1:]}." if wait >= 60 else "сейчас."))
             else:
                 lines.append(self.smart_note)
         if self.harvest_running():
@@ -8230,6 +8265,7 @@ class Panel:
 
     def harvest_stop(self):
         if self.harvest_running():
+            self.harvest["stopped"] = True        # ночью сам заново не начнётся
             self.harvest["proc"].terminate()
             self._kill_stray_harvesters()
             return "Сбор остановлен. Уже скачанное сохранено."
@@ -8315,6 +8351,7 @@ class Panel:
                     if self.tag_list else "Теги не найдены: " + (tail or "страница не отдала ссылки на теги."))
             return {"running": False, "text": text}
         after = self.harvest.get("after", False)
+        self.harvest_note(self.harvest_read(), time.time())
         self.harvest = None
         self.done = ("✅ Сбор фото завершён. " if code == 0 else "⚠ Сбор фото завершился с ошибкой. ") + \
                     (summary or tail) + " Ищу новые фото в галерее…"
@@ -8344,10 +8381,50 @@ class Panel:
                     ". Загрузите его в Google Диск (с заменой) и запустите блокнот NEIRO_vectors.")
         return "⚠ Архив для Colab не собран: " + last
 
+    def harvest_read(self):
+        try:
+            return json.loads(Path(self.harvest["live"]).read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError, KeyError):
+            return {}
+
+    def harvest_waiting(self, now):
+        """Сбор ещё идёт, а скачанного уже набралось: пора показать его панели и нейросети, не дожидаясь конца."""
+        if not self.harvest or self.harvest.get("kind") == "tags" or not self.harvest_running():
+            return False
+        then, had = self.harvest.setdefault("scanned", (now, 0))
+        if now - then < SCAN_EVERY:
+            return False
+        saved = sum(row.get("saved", 0) for row in self.harvest_read().get("sites", {}).values())
+        if saved - had < (SCAN_FROM if now - then < 2 * SCAN_EVERY else 1):
+            return False
+        self.harvest["scanned"] = (now, saved)
+        return True
+
+    def harvest_note(self, live, now):
+        """Сбор закончился: записать итог для отчёта; ночью сразу назначить следующий, пока есть что собирать."""
+        rows = list(live.get("sites", {}).values())
+        total = lambda *keys: sum(row.get(key, 0) for row in rows for key in keys)
+        if live.get("started"):
+            log = self.app.store.get("harvest_log") or []
+            log.append({"start": live["started"], "end": now, "saved": total("saved"), "looked": total("looked"),
+                        "refused": total("refused"), "known": total("skipped", "duplicates"), "asked": live.get("asked", 0),
+                        "busy": (live.get("judge") or [0])[0] / ((live.get("judge") or [1])[3:] or [1])[0]})
+            self.app.store.put("harvest_log", log[-60:])
+        night = self.night()
+        if night.get("stage") == "look" and self.smart_on and not self.harvest.get("stopped"):
+            enough = total("saved") >= max(20, 0.1 * (live.get("target") or 0))
+            # сайт просил подождать или пропала связь: это не «новое кончилось», попробуем позже
+            trouble = not enough and (live.get("asked", 0) >= 5 or total("errors") > max(10, total("saved")))
+            dry = 0 if enough else night.get("dry", 0) + (not trouble)
+            self.app.store.put("night", {**night, "dry": dry})
+            if dry < NIGHT_DRY:
+                self.smart_set(harvest_next=min(self.smart_get().get("harvest_next", 0),
+                                                now + (6 if trouble else 1) * NIGHT_REST))
+
     def judge_load(self, live=None):
         """Нейросеть сборщика: (секунд на фото, доля времени в работе, фото сразу) или None, если данных мало."""
         try:
-            live = live or json.loads(Path(self.harvest["live"]).read_text(encoding="utf-8"))
+            live = live or self.harvest_read()
             spent, count, wall, crowd = (list(live.get("judge") or (0, 0, 0)) + [1])[:4]
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return None
@@ -8362,9 +8439,8 @@ class Panel:
 
     def harvest_live(self):
         """Живая статистика сбора: всего, скорость, сколько осталось, по сайтам."""
-        try:
-            live = json.loads(Path(self.harvest["live"]).read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError, KeyError):
+        live = self.harvest_read()
+        if not live:
             return ""
         sites = live.get("sites", {})
         saved = sum(v.get("saved", 0) for v in sites.values())
@@ -8393,6 +8469,9 @@ class Panel:
             minutes = (target - saved) / rate
             text += f" · до цели ≈{minutes:.0f} мин" if minutes < 120 else f" · до цели ≈{minutes / 60:.1f} ч"
         text += f" · дублей {dups} · ошибок {errors}"
+        if live.get("slow"):
+            text += " · сайт просит помедленнее: " + ", ".join(
+                f"{name.split(':')[0]} пауза {delay:g} с" for name, delay in list(live["slow"].items())[:3])
         if live.get("taste_error"):
             text += f" · ⚠ отбор по вкусу не запустился: {live['taste_error'][:120]}"
         skipped = sum(v.get("skipped", 0) for v in sites.values())
@@ -10107,6 +10186,11 @@ def run(app, command, args):
 
 def run_unlocked(app, command, args):
     if command == "job":
+        if args.act in VEC_JOBS and hasattr(os, "nice"):
+            # просмотр галереи берёт только то, что не нужно сборщику и панели: рядом с ним отбор
+            # при скачивании шёл вчетверо медленнее, а теперь почти с полной скоростью
+            with contextlib.suppress(OSError):
+                os.nice(19)
         run_job(app, args)
     elif command == "vision-index":
         vision_index(app)
