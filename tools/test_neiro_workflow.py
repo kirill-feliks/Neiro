@@ -3911,8 +3911,7 @@ class SmartModeTests(unittest.TestCase):
         self.panel.smart_on = True
         self.panel.smart_set(harvest_next=time.time() + 9999, sighted=True, sighted_big=True, full_ts=time.time())
         for seen, queue, want in ((200, None, "phone-vec"), (1000, {"rated": 0, "rest": 0}, "full"),
-                                  (1000, {"rated": 900, "rest": 0}, "phone-vec"), (2000, {"rated": 900, "rest": 0}, "full"),
-                                  (200, {"rated": 0, "rest": 5}, None)):
+                                  (999, {"rated": 900, "rest": 0}, "phone-vec"), (1000, {"rated": 900, "rest": 0}, "full")):
             short, eye = self.strong_only(seen, 1000)
             self.panel.smart_set(fast_ts=0)
             self.panel.fast_asked = queue is not None
@@ -3923,7 +3922,63 @@ class SmartModeTests(unittest.TestCase):
                 self.panel.smart_tick()
             self.assertEqual(started, [want] if want else [], (seen, queue))
             started.clear()
+        self.panel.fast_left = (200, 1000)
         self.assertIn("посмотрела 200 оценённых фото из 1000", self.panel.smart_info()["text"])
+
+    def test_nothing_interrupts_the_fast_network_until_it_has_seen_enough(self):
+        panel, now, started = self.panel, time.time(), []
+        panel.smart_on = panel.autotrain_on = True
+        panel.smart_set(harvest_next=now + 9999, sighted=True, sighted_big=True, full_ts=now)
+        quiet = dict(judge_busy=lambda now: True, judge_stale=lambda now: "", harvest_running=lambda: True, harvest_waiting=lambda now: True,
+                     busy=lambda: False, start=lambda act, *a: started.append(act), start_full=lambda: started.append("full"))
+
+        def tick(seen, **state):
+            started.clear()
+            panel.smart_set(**{"rush_ts": 0, "vision_next": 0, "fast_ts": 0, **state})
+            short, eye = self.strong_only(seen, 1000)
+            with short, eye, mock.patch.multiple(panel, **quiet):
+                panel.smart_tick()
+                trains = bool(panel.autotrain())
+            return started[:1], trains
+        with self.app.store.db:                                       # оценок уже хватает на дообучение
+            self.app.store.db.execute("UPDATE ratings SET ts=?", (now,))
+        self.app.store.put("autotrain_n", -999)
+        with mock.patch.object(APP, "retrain_gap", lambda total: 5):
+            self.assertEqual(tick(300), (["phone-vec"], False))       # ни скан, ни дообучение её не перебивают
+            self.assertEqual(tick(300, rush_ts=now - APP.RUSH_MAX - 5), (["scan"], True))      # но не дольше 45 минут подряд
+            self.assertEqual(tick(300, vision_next=now + 500), (["scan"], True))               # просмотр не вышел: учимся как обычно
+            self.app.store.put("phone_vec", {"rated": 0, "rest": 5})
+            self.assertEqual(tick(300), (["scan"], True))             # смотреть больше нечего: по кругу не запускаем
+            self.app.store.put("phone_vec", None)
+            quiet["harvest_waiting"] = lambda now: False
+            self.assertEqual(tick(1000)[0], ["full"])                 # насмотрелась: обучение с ней
+            # обучение оборвал перезапуск панели: 6 часов не ждём, но и по кругу не запускаем
+            panel.fast_tried = False
+            self.assertEqual(tick(1000, fast_ts=now - 60)[0], ["full"])
+            self.assertNotEqual(tick(1000, fast_ts=now - 60)[0], ["full"])
+            self.assertEqual(tick(1000, fast_ts=now - 1900)[0], ["full"])
+            self.app.store.put("train_history", [{"ts": now, "quick": False}])      # обучение дошло до конца, быстрая не помогла
+            self.assertNotEqual(tick(1000, fast_ts=now - 1900)[0], ["full"])
+
+    def test_cut_viewing_is_repeated_sooner_for_the_fast_network(self):
+        panel = self.panel
+        for left, pause in (((1, 9), 600), (None, 3600)):
+            panel.fast_left, panel.job_act, panel.done = left, "phone-vec", "Задача прервана, нажмите ещё раз."
+            panel.smart_collect()
+            self.assertAlmostEqual(panel.smart_get()["vision_next"] - time.time(), pause, delta=5)
+        short, eye = self.strong_only(300, 1000)
+        with short, eye:
+            self.assertIn("Android закрыл подготовку", panel.fast_line())
+            panel.smart_on = True
+            panel.smart_set(vision_next=0)
+            self.app.store.put("phone_vec", {"speed": 1.2})
+            self.assertIn("посмотрела 300 из 1000 нужных фото, осталось ≈14 мин.", panel.fast_line())
+            self.app.store.put("phone_vec", {"rated": 0, "rest": 5})
+            self.assertIn("все 300 оценённых фото, что есть на телефоне, а нужно 1000", panel.fast_line())
+        short, eye = self.strong_only(1000, 1000)
+        panel.fast_seen = 0
+        with short, eye:
+            self.assertIn("осталось обучение", panel.fast_line())
 
     def test_harvest_restarts_when_the_fast_network_is_ready_or_the_model_has_grown(self):
         live, now = {"started": time.time() - 600, "taste": 6, "sites": {}, "code": APP._harvest_module().CODE_MARK}, time.time()
@@ -3965,6 +4020,8 @@ class SmartModeTests(unittest.TestCase):
         self.assertIn("➡ 1) Почти всё на этих ссылках у вас уже есть", says(known=900))
         self.assertIn("повторов 90%", says(known=900))
         self.assertIn("просит делать паузы (a.example)", says(slow={"a.example": 2.0}))
+        self.assertIn("Интернет: 0.02 МБ/с, запросов в минуту 10, на один 0.4 с, почти всё это время сайт молчит.", text)
+        self.assertIn("из них почти всё качается сам файл", says(net=(100, 10, 40, 1e7, 39)))
         self.assertIn("🚀 Быстро", says(judge=10, site=80, net=(100, 90, 10, 1), speed="polite"))
         self.assertIn("добавьте ещё сайты", says(judge=10, site=80, net=(100, 90, 10, 1)).lower())
         self.assertIn("процессор занят файлами", says(judge=10, site=10).lower())
@@ -3972,6 +4029,25 @@ class SmartModeTests(unittest.TestCase):
         self.assertNotIn("🐢", says(saved=1600))                  # быстро: объяснять нечего
         self.assertNotIn("🐢", says(ago=20))                      # только начали
         self.assertIn("сбор остановлен. Освободите место", says(full=1))
+
+    def test_report_names_the_site_that_became_slow_and_why_others_give_nothing(self):
+        panel, row = self.panel, lambda seconds, n=20: [n, 0, seconds * n, 1e6, 0]
+        self.assertEqual(panel.late_site({"a.example": row(1.6), "b.example": row(1.5)}), "")
+        self.assertEqual(self.app.store.get("site_usual"), {"a.example": 1.6, "b.example": 1.5})
+        self.assertIn("a.example отвечает за 11.0 с, а обычно за 1.6 с.", panel.late_site({"a.example": row(11), "b.example": row(1.5)}))
+        self.assertIn("c.example отвечает за 11.0 с, а b.example за 1.5 с.", panel.late_site({"c.example": row(11), "b.example": row(1.5)}))
+        self.assertEqual(panel.late_site({"c.example": row(11, 3), "b.example": row(1.5)}), "")      # трёх запросов мало для вывода
+        panel._usual_ts = 0
+        panel.late_site({"a.example": row(11)})
+        self.assertAlmostEqual(self.app.store.get("site_usual")["a.example"], 1.63)                  # плохой час обычным не становится
+        why = lambda **row: " ".join(panel.why_nothing(row))
+        self.assertIn("запрещает программам", why(robots=3, pages=1))
+        self.assertIn("ошибок 4", why(errors=4, pages=4))
+        self.assertEqual(why(skipped=50, pages=9), "")
+        self.assertIn("фото мелкие: 9", why(small=9, pages=3))
+        self.assertIn("не в вашем вкусе: 9", why(refused=9, pages=3))
+        self.assertIn("открыл страниц 5, фото не нашёл", why(pages=5))
+        self.assertIn("ещё не дошла очередь", why())
 
     def test_slowness_is_judged_by_the_last_minutes_not_by_the_whole_run(self):
         now = time.time()
@@ -4106,13 +4182,13 @@ class SmartModeTests(unittest.TestCase):
                 self.assertEqual(card["share"], 0.25)
                 self.assertEqual(card["text"], "⬇ Качаю: 50 из 200 · 5 фото в минуту · осталось ≈30 мин\n"
                                                "Модель посмотрела 80, не понравилось 50.\n"
-                                               "Начал сегодня в 18:20. Сегодня скачано: 90, из них модель даёт 8/10 и выше: 1.")
+                                               f"Начал сегодня в 18:20. Сегодня скачано: 90. Ещё не оценённых вами проверено моделью: {len(paths)}, из них 8/10 и выше: 1.")
                 self.assertEqual(card["past"], ["сегодня в 16:30, ≈1 ч: скачано 40, отсеяно 7", "01.05 в 18:30, ≈10 мин: скачано 500"])
             panel.harvest["proc"].poll = lambda: 0
             with mock.patch.object(panel, "start"):
                 state = panel.harvest_state()
             self.assertEqual(state["card"]["text"], "Сейчас не качаю. Последний сбор: сегодня в 18:30, скачано 50.\n"
-                                                    "Сегодня скачано: 90, из них модель даёт 8/10 и выше: 1.")
+                                                    f"Сегодня скачано: 90. Ещё не оценённых вами проверено моделью: {len(paths)}, из них 8/10 и выше: 1.")
             self.assertIn("оборвался", state["card"]["past"][0])        # парсер не дописал «готово»
             self.assertNotIn("до цели", state["text"])
             self.assertIn("закончился сегодня в 18:30: Скачано 50 из 200 · 5 фото/мин", panel.harvest_last)

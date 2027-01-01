@@ -147,6 +147,7 @@ VEC_RATED = 3000               # оценённых фото с вектором
 VIEW_FROM = 600                # с такого числа оценок сравниваем взгляд «фото целиком» с прежним
 VIEW_TOP = 600                 # столько лучших новых смотрим целиком заранее, чтобы после переключения рейтинг не просел
 VEC_FROM = 1000                 # с такого числа просмотренных оценок нейросеть участвует в прогнозе, сколько бы их ни было всего
+RUSH_MAX, RUSH_AGAIN = 45 * 60, 2 * 3600      # быстрая нейросеть готовится без перебоев не дольше первого, заново через второе
 JUDGE_LOOK = 60                # раз в столько секунд сборщик проверяет, не переучилась ли модель на ваших новых оценках
 LIVE_TAIL, LIVE_HOURS = 3_000_000, 24      # «Качается сейчас»: сколько байт с конца журнала читать и за сколько часов показывать
 JUDGE_HOURS = 6                # сбор идёт дольше: перезапускаем, чтобы он судил новой моделью, а не той, что была в начале
@@ -6637,7 +6638,7 @@ class Panel:
         self.after_harvest = False
         self.thumbs_proc, self.thumbs_out = None, None
         self.harvest_last, self.judge_test, self.probes = "", None, {}
-        self.fast_left, self.fast_asked = None, False
+        self.fast_left, self.fast_asked, self.fast_tried, self.fast_seen = None, False, False, 0.0
         self._tag_cache = None
         self.grid_items, self.grid_serial, self.grid_done = {}, 1000000, []
         self.smart_on, self.smart_note = bool(app.store.get("smart_on", False)), ""
@@ -6648,7 +6649,7 @@ class Panel:
         self.last_user, self.best_items = 0.0, {}
         self.saved_items = {}                 # сетка «Скачанные»
         self.recent_items = {}                # сетка «Новые фото»
-        self.live_queue, self.live_bands, self.live_files = [], [], (0.0, [])
+        self.live_queue, self.live_bands, self.live_files, self._usual_ts = [], [], (0.0, []), 0.0
         self.fresh_queue, self.low_queue, self.kept_queue, self.mine_queue, self.low_bands = [], [], [], [], []
         self.fresh_weak = self.fresh_waiting = 0
         self._tag_files = (0.0, {})
@@ -6773,6 +6774,8 @@ class Panel:
         busy = self.busy() or self.pending
         if self.waiting or not self.model or busy and self.job_act not in VEC_JOBS:
             return False                      # первую модель создаёт auto_stage/«Обучить»
+        if self.rush(time.time()):
+            return False                      # быстрая нейросеть вот-вот будет готова: её обучение учтёт и эти оценки
         if self.mode in ("best", "fix"):
             return False                      # в «Лучших» обучение стоит; продолжится в режиме «Оценивать»
         store = self.app.store
@@ -6815,6 +6818,44 @@ class Panel:
             "SELECT COUNT(CASE WHEN dhash IN (SELECT dhash FROM %s WHERE length(vec)>0) THEN 1 END), COUNT(*) FROM ratings"
             % PHONE_TABLES[phone_view(store)]).fetchone()
         return seen, vectors_needed(total)
+
+    def rush(self, now, fresh=False):
+        """Судит сильная нейросеть, а быстрая ещё не насмотрелась: её просмотр важнее скана и дообучения.
+
+        Иначе человек ставит оценки, каждые 40 запускают обучение, и просмотр не кончается часами."""
+        if fresh:
+            self.fast_left = self.fast_missing()
+        state = self.smart_get()
+        if (not self.smart_on or not self.fast_left or self.fast_left[0] >= self.fast_left[1]
+                or self.night().get("stage") or now < state.get("vision_next", 0)
+                or (self.app.store.get("phone_vec") or {}).get("rated") == 0):      # оценённые на телефоне кончились: смотреть нечего
+            return False
+        if now - state.get("rush_ts", 0) >= RUSH_AGAIN:
+            self.smart_set(rush_ts=now)
+            return True
+        return now - state["rush_ts"] < RUSH_MAX
+
+    def fast_line(self):
+        """Как идёт подготовка быстрой нейросети, если при сборе судит сильная."""
+        now, state = time.time(), self.smart_get()
+        if now - self.fast_seen > 15:
+            self.fast_seen, self.fast_left = now, self.fast_missing()
+        if not self.fast_left:
+            return ""
+        have, need = self.fast_left
+        if have >= need:
+            return f"Быстрая уже посмотрела {have} оценённых фото, осталось обучение: потом начнёт судить она."
+        if now < state.get("vision_next", 0) and state.get("vision_error"):
+            cut = state["vision_error"].startswith("Задача прервана")
+            return (f"Быстрая посмотрела {have} из {need} нужных фото. " + (
+                "Android закрыл подготовку, закройте лишние приложения. " if cut else f"Подготовка не вышла: {state['vision_error'][:80]} ")
+                + f"Продолжу {day_time(state['vision_next'])}.")
+        vectors = self.app.store.get("phone_vec") or {}
+        if vectors.get("rated") == 0:
+            return f"Быстрая посмотрела все {have} оценённых фото, что есть на телефоне, а нужно {need}: оценивайте дальше."
+        speed = vectors.get("speed") or 0
+        return (f"Готовлю быструю: посмотрела {have} из {need} нужных фото"
+                + (f", осталось {how_long((need - have) * speed)}" if speed else "") + "." + ("" if self.smart_on else " Включите автопилот."))
 
     def judge_net(self):
         """Какая нейросеть судит в идущем сборе: emb сильная, emb2 быстрая."""
@@ -7436,7 +7477,8 @@ class Panel:
                 self.smart_set(big_error="", big_next=0, **({"need_scores": True} if made else {}))
         elif self.job_act == "phone-vec":
             if failed:                            # нет onnxruntime/модели или задачу убил Android
-                pause = 3600 if self.done.startswith("Задача прервана") else 86400
+                cut = self.done.startswith("Задача прервана")
+                pause = 600 if cut and self.fast_left else 3600 if cut else 86400      # ради быстрой нейросети пробуем чаще
                 self.smart_set(vision_next=time.time() + pause, vision_error=self.done[:200])
             else:
                 self.smart_set(vision_error="", need_scores=True)
@@ -7479,6 +7521,9 @@ class Panel:
             self.smart_set(harvest_next=now)
         if self.busy() or self.pending or self.waiting:
             return
+        if self.rush(now, fresh=True):
+            self.start("phone-vec")
+            return
         if self.harvest_waiting(now):
             self.start("scan")
             return
@@ -7503,9 +7548,11 @@ class Panel:
             rested = now - state.get("full_ts", 0) >= SMART_FULL_HOURS * 3600
             sighted = vectors.get("rated") == 0 and not state.get("sighted")   # векторы оценённых впервые готовы
             big_ready = (store.get("big_vec") or {}).get("rated") == 0 and not state.get("sighted_big")
-            ready = (fast and (fast[0] >= 2 * fast[1] or fast[0] >= fast[1] and vectors.get("rated") == 0)
-                     and now - state.get("fast_ts", 0) >= 6 * 3600)
+            tried = state.get("fast_ts", 0)       # обучение могли оборвать (перезапуск панели, Android): тогда 6 часов не ждём
+            ready = fast and fast[0] >= fast[1] and (
+                now - tried >= 6 * 3600 or self._last_full_ts() < tried and (not self.fast_tried or now - tried >= 1800))
             if ready:                             # быстрая нейросеть посмотрела достаточно: пора ей судить при сборе
+                self.fast_tried = True
                 self.smart_set(fast_ts=now)
             outdated = self.model.d.get("rev", 0) < MODEL_REV and now - state.get("rev_ts", 0) >= 6 * 3600
             if outdated:
@@ -9113,12 +9160,17 @@ class Panel:
         midnight = time.mktime((*time.localtime(now)[:3], 0, 0, 0, 0, 0, -1))
         today = [r for r in runs if r["end"] >= midnight]
         done = sum(r["saved"] for r in today) + (numbers.get("saved", 0) if running else 0)
-        good = min(done, self.fresh_good(midnight)) if done else 0
-        day = f"Сегодня скачано: {done}" + (f", из них модель даёт 8/10 и выше: {good}" if good else "") + "."
+        seen, good = self.fresh_good(midnight) if done else (0, 0)
+        day = f"Сегодня скачано: {done}." + (f" Ещё не оценённых вами проверено моделью: {seen}, из них 8/10 и выше: {good}." if seen else "")
         if running and numbers:
+            last = self.harvest_recent(numbers["live"])
+            if last:                              # то же число, что в разборе ниже, а не за другие две минуты
+                rate = sum(row.get("saved", 0) for row in last["sites"].values()) / last["minutes"]
+                numbers = {**numbers, "rate": rate, "minutes": (numbers["target"] - numbers["saved"]) / rate
+                           if rate > 0 and numbers["target"] > numbers["saved"] else None}
             left, trusted = numbers["minutes"], sum(row.get("trusted", 0) for row in numbers["live"].get("sites", {}).values())
             text = (f"⬇ Качаю: {numbers['saved']}" + (f" из {numbers['target']}" if numbers["target"] else "")
-                    + (f" · {numbers['rate']:.0f} фото в минуту" if numbers["rate"] >= 0.5 else "") + (f" · осталось {how_long(left * 60)}" if left is not None else "")
+                    + (f" · {numbers['rate']:.0f} фото в минуту" if numbers["rate"] >= 0.5 else "") + (f" · осталось {how_long(left * 60)}" if left is not None and left < 48 * 60 else "")
                     + (f"\nМодель посмотрела {numbers['looked']}, не понравилось {numbers['refused']}." if numbers["looked"] else "")
                     + (f" Без просмотра, съёмками целиком, взято {trusted}." if trusted else "")
                     + (f"\nВаши оценки сборщик учёл до: {day_time(numbers['live']['model'])}." if numbers["live"].get("model") else "")
@@ -9156,7 +9208,7 @@ class Panel:
         less = lambda new, was: {k: max(0, v - (was or {}).get(k, 0)) for k, v in new.items() if isinstance(v, (int, float))}
         return {"minutes": (now - then) / 60, "time": less(live["time"], old.get("time")),
                 "sites": {name: less(row, (old.get("sites") or {}).get(name)) for name, row in live.get("sites", {}).items()},
-                "net": {host: [max(0, a - b) for a, b in zip(row, (old.get("net") or {}).get(host) or [0] * 4)]
+                "net": {host: [max(0, a - b) for a, b in zip(row, (old.get("net") or {}).get(host) or [0] * len(row))]
                         for host, row in (live.get("net") or {}).items()}}
 
     def harvest_brake(self, numbers):
@@ -9174,7 +9226,7 @@ class Panel:
         wall = max(1.0, last["time"].get("wall", 0))
         judge, site = (min(1.0, last["time"].get(key, 0) / wall) for key in ("judge", "site"))
         pause, answer = (sum(row[i] for row in last["net"].values()) for i in (1, 2))
-        asks = sum(row[0] for row in last["net"].values())
+        asks, size, body = (sum(row[i] for row in last["net"].values() if len(row) > i) for i in (0, 3, 4))
         pause_share = site * pause / max(0.1, pause + answer)
         known, looked, refused, saved = total("skipped") + total("duplicates"), total("looked"), total("refused"), total("saved")
         met = known + refused + saved + total("small") + total("errors")
@@ -9186,6 +9238,10 @@ class Panel:
         if met >= 20:
             bits = ((known, "уже есть у вас"), (refused, "не в вашем вкусе"), (total("small"), "мелкие"), (total("errors"), "ошибки"), (saved, "скачано"))
             lines.append("Из 100 встреченных: " + ", ".join(f"{name} {100 * n / met:.0f}" for n, name in bits if n) + ".")
+        if asks >= 10:
+            lines.append(f"Интернет: {size / 1e6 / last['minutes'] / 60:.2f} МБ/с, запросов в минуту {asks / last['minutes']:.0f}, на один {answer / asks:.1f} с, "
+                         + ("из них почти всё качается сам файл." if body > 0.7 * answer else "почти всё это время сайт молчит." if body < 0.3 * answer else
+                            f"из них файл качается {body / asks:.1f} с."))
         rows = sorted(last["sites"].items(), key=lambda kv: -kv[1].get("saved", 0))[:5]
         if rows:
             told = []
@@ -9194,13 +9250,18 @@ class Panel:
                 extra = [f"повторов {seen / (seen + row.get('looked', 0) + row.get('trusted', 0)):.0%}"] if seen >= 10 else []
                 extra += [f"отвечает {net[2] / net[0]:.1f} с"] if net[0] >= 3 else []
                 extra += ["просит делать паузы"] if name in (live.get("slow") or {}) else []
+                if row.get("saved", 0) < last["minutes"] / 2:
+                    extra += self.why_nothing((live.get("sites") or {}).get(name) or {})
                 told.append(f"{name} {row.get('saved', 0) / last['minutes']:.0f}/мин" + (f" ({', '.join(extra)})" if extra else ""))
             lines.append("Сайты: " + "; ".join(told) + ".")
         lanes = live["time"].get("lanes")
+        strong = self.judge_net() == "emb"
         if load or lanes:
-            lines.append((f"Потоков: {lanes}. " if lanes else "") + (f"Судит {'сильная' if self.judge_net() == 'emb' else 'быстрая'} нейросеть: "
+            lines.append((f"Потоков: {lanes}. " if lanes else "") + (f"Судит {'сильная' if strong else 'быстрая'} нейросеть: "
                          f"{load[0]:.1f} с на фото, занята {load[1]:.0%}." if load else ""))
-        advice = []
+        lines += [line for line in [strong and self.fast_line()] if line]
+        late = self.late_site(last["net"]) if site - pause_share >= 0.25 else ""
+        advice = [late] if late else []
         if known > 3 * max(looked, 20):
             advice.append("почти всё на этих ссылках у вас уже есть. Ищу новое глубже и в тегах по вашему вкусу, но новые сайты помогут больше всего")
         if judge >= 0.4:
@@ -9216,7 +9277,7 @@ class Panel:
         elif pause_share >= 0.3 and live.get("speed") != "max":
             advice.append("поставьте скорость «🚀 Быстро»" if live.get("speed") == "polite" else
                           "добавьте ещё сайты: они качаются одновременно, а паузы у каждого свои")
-        if site - pause_share >= 0.3 and asks:
+        if site - pause_share >= 0.3 and asks and not late:
             advice.append(f"сайты отвечают за {answer / asks:.1f} с. Проверьте интернет и VPN, добавьте ещё сайты")
         if 1 - judge - site >= 0.5:
             advice.append("процессор занят файлами. Закройте другие приложения, обучение и ночной режим лучше не запускать вместе со сбором")
@@ -9224,6 +9285,42 @@ class Panel:
             advice.append("на этих ссылках мало вашего: модель отсеивает больше двух третей. Возьмите теги, которые вы чаще лайкаете")
         lines += [f"➡ {n}) {text[0].upper()}{text[1:]}." for n, text in enumerate(advice[:3], 1)]
         return "\n\n" + "\n".join(lines)
+
+    @staticmethod
+    def why_nothing(row):
+        """Почему с сайта почти ничего нет, по счётчикам всего сбора: одна причина или пусто."""
+        get = lambda key: row.get(key, 0)
+        known = get("skipped") + get("duplicates")
+        if get("robots") and get("robots") >= get("pages"):
+            return ["запрещает программам сюда заходить"]
+        if get("errors") >= 3 and get("errors") >= get("saved"):
+            return [f"ошибок {get('errors')}: не отвечает или не пускает"]
+        if known >= 10:
+            return []                             # доля повторов уже показана
+        if get("small") >= 5 and get("small") > get("saved"):
+            return [f"фото мелкие: {get('small')}"]
+        if get("refused") >= 5 and get("refused") > get("saved"):
+            return [f"не в вашем вкусе: {get('refused')}"]
+        return [] if get("saved") else [f"открыл страниц {get('pages')}, фото не нашёл"] if get("pages") >= 3 else ["ещё не дошла очередь"]
+
+    def late_site(self, net):
+        """Сайт вдруг отвечает в разы дольше обычного или дольше соседей: сам сайт или связь с ним (VPN)."""
+        store, now = self.app.store, time.time()
+        pace = {host: row[2] / row[0] for host, row in net.items() if row[0] >= 8}
+        usual = store.get("site_usual") or {}
+        slow = max(pace, key=pace.get, default=None)
+        text = ""
+        if slow and pace[slow] >= 3:
+            near = min(pace, key=pace.get)
+            if pace[slow] >= 3 * usual.get(slow, 1e9):
+                text = f"{slow} отвечает за {pace[slow]:.1f} с, а обычно за {usual[slow]:.1f} с"
+            elif pace[slow] >= 3 * pace[near]:
+                text = f"{slow} отвечает за {pace[slow]:.1f} с, а {near} за {pace[near]:.1f} с"
+        if pace and now - self._usual_ts >= 300:
+            self._usual_ts = now                  # обычным считаем лучшее, что видели; со временем понемногу забываем
+            usual.update({host: round(min(v, usual.get(host, v) * 1.02), 2) for host, v in pace.items()})
+            store.put("site_usual", dict(list(usual.items())[-300:]))
+        return text and text + ". Похоже, плохая связь именно с ним: включите или смените VPN и сравните"
 
     def probe(self, data):
         """«Проверить сайты»: годятся ли вставленные ссылки. Сеть в своём потоке, страница спрашивает ещё раз (wait)."""
@@ -9259,12 +9356,12 @@ class Panel:
             threading.Thread(target=check, args=(links,), daemon=True).start()
 
     def fresh_good(self, since):
-        """Сколько скачанных с этого времени фото модель ставит на 8/10 и выше."""
+        """Скачанные с этого времени: (сколько модель уже проверила, сколько из них 8/10 и выше)."""
         if self._good_cache[0] != (since, self.scores_mark()) or time.time() - self._good_cache[1] > 60:
             low, high = path_bounds(str(Path(self.app.source) / "Harvest") + "/")
             found = self.app.store.db.execute("SELECT path FROM photos WHERE path>=? AND path<? AND mtime>=?", (low, high, since))
-            self._good_cache = ((since, self.scores_mark()), time.time(),
-                                sum(self.scores[r[0]][0] >= 7.5 for r in found if r[0] in self.scores))
+            points = [self.scores[r[0]][0] for r in found if r[0] in self.scores]
+            self._good_cache = ((since, self.scores_mark()), time.time(), (len(points), sum(p >= 7.5 for p in points)))
         return self._good_cache[2]
 
     def scores_mark(self):

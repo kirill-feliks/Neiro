@@ -474,7 +474,7 @@ class Pace:
     def __init__(self):
         self.lock, self.sites, self.asked = threading.Lock(), {}, 0
         self.crawl: dict[str, float] = {}    # сайт → пауза из его robots.txt: одна на все потоки
-        self.net: dict[str, list] = {}       # сайт → [запросов, секунд в паузах, секунд ждали ответ, байт]
+        self.net: dict[str, list] = {}       # сайт → [запросов, секунд в паузах, секунд на ответ, байт, сколько из секунд качался сам файл]
         self.next: dict[str, float] = {}
 
     def slow(self, host: str, usual: float, pause: float | None, scale: float = 1.0) -> bool:
@@ -507,10 +507,10 @@ class Pace:
                 if row["delay"] <= usual:
                     del self.sites[host]
 
-    def note(self, host, pause, answer, size):
+    def note(self, host, pause, answer, size, body=0.0):
         with self.lock:
-            row = self.net.setdefault(host, [0, 0.0, 0.0, 0])
-            for i, value in enumerate((1, pause, answer, size)):
+            row = self.net.setdefault(host, [0, 0.0, 0.0, 0, 0.0])
+            for i, value in enumerate((1, pause, answer, size, body)):
                 row[i] += value
 
     def ask(self, host: str) -> tuple[float, float, float]:
@@ -536,7 +536,7 @@ class Fetcher:
         self._checked: dict[str, float] = {}
         self._tls = None
         self.retry_scale = 1.0
-        self._lock = threading.Lock()
+        self._lock, self._took = threading.Lock(), threading.local()
         self.workers = max(1, int(workers))
         self._pool = None
         self._pending: dict = {}             # заранее запущенные загрузки (страницы и фото)
@@ -612,7 +612,9 @@ class Fetcher:
                 try:
                     conn.request("GET", path, headers=headers)
                     response = conn.getresponse()
+                    began = time.monotonic()
                     data = response.read(limit + 1)
+                    self._took.body = time.monotonic() - began
                     if len(data) <= limit and response.length:
                         raise urllib.error.URLError("соединение оборвалось на середине")
                     break
@@ -665,10 +667,10 @@ class Fetcher:
         for attempt in range(3):
             began = time.monotonic()
             self._turn(host, light)
-            asked = time.monotonic()
+            asked, self._took.body = time.monotonic(), 0.0
             try:
                 data, kind = self._open(url, headers, limit)
-                self.pace.note(host, asked - began, time.monotonic() - asked, len(data))
+                self.pace.note(host, asked - began, time.monotonic() - asked, len(data), self._took.body)
                 self.pace.fine(host, self.delay)
                 break
             except urllib.error.HTTPError as exc:
@@ -983,12 +985,14 @@ class Taste:
     # 228 настоящих фото, оценки 14 человек: 80,5% против 80,8% и 80,9% против 81,0% (две похожие нейросети)
     BULK, BULK_MOST = 4, 12              # «съёмки целиком»: столько кадров после понравившегося берём без просмотра; каждый
     # следующий понравившийся подряд удваивает запас, но не больше второго числа
+    SURE, SURE_FROM = 0.9, 15            # проверки посреди съёмок почти всегда удачны (столько из последних 40): проверяем вдвое реже
     EARLY = 1                            # сколько картинок ждёт просмотра наперёд сверх тех, что модель уже смотрит
 
     def __init__(self, judge, gate: float, floor: float, rejected=None, bulk=False):
         self.judge, self.gate, self.floor, self.rejected, self.bulk = judge, gate, floor, rejected, bulk
         self.lock, self.guard, self.mine = threading.Lock(), threading.Lock(), threading.local()
         self.good = self.tries = 0
+        self.checks = deque(maxlen=40)       # понравились ли кадры, по которым проверяли съёмку, взятую без просмотра
         self.crowd = max(1, getattr(judge, "crowd", 1))      # сколько фото нейросеть смотрит одновременно
         self.turn, self.free, self.urgent = threading.Condition(), self.crowd, 0
         self.pool, self.early = None, {}
@@ -1005,6 +1009,17 @@ class Taste:
         spec.loader.exec_module(module)
         return cls(module.Judge(conf), float(conf["gate"]), float(conf.get("floor") or 0),
                    Rejected(Path(conf["vectors"]).parent / "refused"), bool(conf.get("bulk")))
+
+    def checked(self, good):
+        """Съёмку брали без просмотра и проверили очередной кадр: понравился ли он."""
+        with self.lock:
+            self.checks.append(bool(good))
+
+    def steps(self):
+        """(сколько кадров взять без просмотра сначала, сколько самое большее)."""
+        with self.lock:
+            sure = len(self.checks) >= self.SURE_FROM and sum(self.checks) >= self.SURE * len(self.checks)
+        return (self.BULK * 2, self.BULK_MOST * 2) if sure else (self.BULK, self.BULK_MOST)
 
     @contextlib.contextmanager
     def _slot(self, urgent):
@@ -1496,6 +1511,7 @@ MAX_PAGE_TAGS = 40
 CODE_MARK = zlib.crc32(Path(__file__).read_bytes())      # по нему панель видит, что идёт сбор ещё прошлой версией программы
 PATIENCE, PATIENCE_FEW = 150.0, 8   # другие ссылки сайта ждут, а тут за столько секунд меньше стольких новых фото: уступить
 LOW_SPACE = 2_000_000_000    # меньше свободного места: сбор останавливается, иначе телефон встанет
+SITE_COUNTS = ("saved", "pages", "errors", "duplicates", "small", "looked", "refused", "skipped", "trusted", "robots")     # что видит панель
 MAX_LANES_TOTAL = 14         # всего потоков одновременно (разные сайты); на один сайт — не больше «lanes» режима
 SITE_LANES = 3               # выбранные теги одного сайта обходятся в столько потоков одновременно
 # Режимы скорости: пауза между запросами к сайту, параллельные загрузки внутри потока, потоков на сайт.
@@ -1722,6 +1738,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     bulk = bool(taste) and taste.bulk
     trust: dict[str, int] = {}                # галерея → сколько следующих кадров берём без просмотра: предыдущий понравился
     streak: dict[str, int] = {}               # галерея → сколько дал последний понравившийся кадр
+    unseen: set[str] = set()                  # галереи, где после кадров без просмотра проверки ещё не было
     relied: set[str] = set()                  # фото и страницы кадров, которые взяли так
     clock = shared.clock if shared is not None else Clock()
     site_tags: dict[str, str] = {}
@@ -1730,6 +1747,9 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
         """Кадр не понравился. Съёмка однородная: после нескольких таких подряд остальное не смотрим."""
         tasteless.add(root)
         bad_run[root] = bad_run.get(root, 0) + 1
+        if root in unseen:
+            unseen.discard(root)
+            taste.checked(False)
         if (root in gallery_link and root not in dry_galleries
                 and bad_run[root] >= (BORING_LATER if saved_in.get(root) else BORING)):
             dry_galleries.add(root)
@@ -1740,7 +1760,11 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     def like(root, score):
         """Кадр (или обложка) понравился: съёмка однородная, следующие несколько кадров берём не глядя."""
         if bulk and score is not None:
-            streak[root] = min(taste.BULK_MOST, max(taste.BULK, streak.get(root, 0) * 2)) if score >= taste.gate else 0
+            if root in unseen:
+                unseen.discard(root)
+                taste.checked(score >= taste.gate)
+            first, most = taste.steps()
+            streak[root] = min(most, max(first, streak.get(root, 0) * 2)) if score >= taste.gate else 0
             trust[root] = streak[root]
 
     def rely(root, url):
@@ -1750,6 +1774,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
         if trust.get(root, 0) <= 0 or root in suspect and not saved_in.get(root):
             return False
         trust[root] -= 1
+        unseen.add(root)
         relied.add(url)
         return True
 
@@ -2834,12 +2859,11 @@ def main(argv=None) -> int:
 
             def on_progress(stats, key=key, base_saved=base_saved, url=url):
                 with lock:
-                    row = live["sites"].setdefault(key, {"saved": 0, "pages": 0, "errors": 0,
-                                                         "duplicates": 0, "small": 0, "looked": 0, "refused": 0, "skipped": 0, "trusted": 0})
+                    row = live["sites"].setdefault(key, dict.fromkeys(SITE_COUNTS, 0))
                     prev = base_saved.get(url, {})
-                    for name in ("saved", "pages", "errors", "duplicates", "small", "looked", "refused", "skipped", "trusted"):
+                    for name in SITE_COUNTS:
                         row[name] += stats.get(name, 0) - prev.get(name, 0)
-                    base_saved[url] = {n: stats.get(n, 0) for n in ("saved", "pages", "errors", "duplicates", "small", "looked", "refused", "skipped", "trusted")}
+                    base_saved[url] = {n: stats.get(n, 0) for n in SITE_COUNTS}
                     live["full"] = live.get("full") or stats.get("full", 0)
             with shared.clock.lane():
                 stats = run_one(url, site_folder, max(1, shares.get(url, args.max) - had), depth, max(pages, 2000) if tags else pages,

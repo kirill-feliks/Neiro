@@ -1215,8 +1215,21 @@ class TasteGateTests(unittest.TestCase):
                 self.assertGreater(stats["trusted"], 0)
                 self.assertLess(stats["looked"], plain["looked"])
                 self.assertEqual(judge.kept + stats["trusted"], stats["saved"])
+                self.assertEqual(set(taste.checks), {True})                           # после взятых без просмотра пятый кадр понравился
                 rows = [json.loads(line) for f in Path(tmp).glob("*.jsonl") if f.name == H.MANIFEST for line in f.read_text().splitlines()]
                 self.assertEqual(sum("score" not in row for row in rows), stats["trusted"])     # балл им поставит панель
+
+    def test_checks_become_rarer_while_they_almost_always_please(self):
+        taste = H.Taste(None, 6, 4, bulk=True)
+        usual = (taste.BULK, taste.BULK_MOST)
+        for _ in range(taste.SURE_FROM - 1):
+            taste.checked(True)
+        self.assertEqual(taste.steps(), usual)
+        taste.checked(True)
+        self.assertEqual(taste.steps(), (usual[0] * 2, usual[1] * 2))
+        for _ in range(3):
+            taste.checked(False)
+        self.assertEqual(taste.steps(), usual)
 
     def test_shoot_that_stops_pleasing_is_looked_at_again(self):
         class Fading(RedJudge):                                               # обложка нравится, а кадры нет
@@ -1225,7 +1238,9 @@ class TasteGateTests(unittest.TestCase):
                 with Image.open(io.BytesIO(data)) as img:
                     return 9.0 if self.seen == 1 or min(img.size) > 400 else 1.0
         with tempfile.TemporaryDirectory() as tmp:
-            stats = self.collect(Path(tmp), H.Taste(Fading(), 6, 4, bulk=True), max_photos=5)
+            taste = H.Taste(Fading(), 6, 4, bulk=True)
+            stats = self.collect(Path(tmp), taste, max_photos=5)
+            self.assertEqual(set(taste.checks), {False})
             self.assertLessEqual(stats["saved"], H.Taste.BULK)                # больше запаса не взяли
             self.assertGreater(stats["refused"], 0)
 
@@ -1247,7 +1262,7 @@ class TasteGateTests(unittest.TestCase):
         self.assertEqual((got["lanes"], shared.clock.read()["lanes"]), (1, 0))
         self.assertGreaterEqual(got["judge"], round(0.02 * stats["looked"] - 0.05, 1))
         self.assertGreaterEqual(got["wall"], got["judge"] + got["site"] - 0.1)
-        (asked, _pause, _answer, size), = shared.pace.net.values()
+        (asked, _pause, _answer, size, _body), = shared.pace.net.values()
         self.assertGreater(asked, stats["saved"])
         self.assertGreater(size, 30_000)
 
