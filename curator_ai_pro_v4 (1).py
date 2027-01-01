@@ -145,6 +145,8 @@ PHONE_TOP = 1500               # быстрая нейросеть: новые �
 VEC_RATED = 3000               # оценённых фото с вектором хватает для обучения
 VIEW_FROM = 600                # с такого числа оценок сравниваем взгляд «фото целиком» с прежним
 VIEW_TOP = 600                 # столько лучших новых смотрим целиком заранее, чтобы после переключения рейтинг не просел
+VEC_FROM = 1000                 # с такого числа просмотренных оценок нейросеть участвует в прогнозе, сколько бы их ни было всего
+JUDGE_HOURS = 6                # сбор идёт дольше: перезапускаем, чтобы он судил новой моделью, а не той, что была в начале
 VEC_RECENT = 1000              # последние оценки получают вектор всегда: на них модель учится новому
 SITE_GALLERY = 40              # ❤ на обложке галереи: сколько кадров скачать
 BACKUP_KEEP = 5                # сколько резервных копий базы хранить
@@ -1570,8 +1572,13 @@ def rated_for_vectors(store, done, everything=None):
     order = sorted(paths, key=lambda h: (h not in recent, zlib.crc32(h.encode())))
     everything = night_active(store) if everything is None else everything
     enough = len(paths) if everything else max(VEC_RATED, len(paths) * 2 // 5) - len(done & set(paths))
-    todo = [h for h in order if h not in done]
-    return {h: paths[h] for n, h in enumerate(todo) if n < enough or h in recent}, set(paths)
+    todo = {}
+    for h in order:                               # недавние идут первыми. Удалённые файлы место в выборке не занимают
+        if len(todo) >= enough and h not in recent:
+            break
+        if h not in done and any(os.path.isfile(p) for p in paths[h]):
+            todo[h] = paths[h]
+    return todo, set(paths)
 
 
 def phone_vector_targets(store):
@@ -1582,12 +1589,12 @@ def phone_vector_targets(store):
     db = store.db
     done = {r[0] for r in db.execute(f"SELECT dhash FROM {PHONE_TABLES[phone_view(store)]}")}
     rated, all_rated = rated_for_vectors(store, done)
-    night = night_active(store)
-    if not night and len(rated) < VEC_DAY and len(done & all_rated) >= 300:
+    night, model = night_active(store), store.get("model") or {}
+    emb, lacking = model.get("emb"), bool(model.get("emb")) and not model.get("emb2")
+    if not night and not lacking and len(rated) < VEC_DAY and len(done & all_rated) >= 300:
         rated = {}                                # пара уроков: подождут, пока накопится, или до ночи
     # Второй вектор фото с вектором ViT-L-14 нужен, только если проверка показала, что вдвоём сети точнее.
     # Днём его не считаем вовсе: рейтинг меняется после каждого обучения, и в «лучших» всегда новые сотни фото.
-    emb = (store.get("model") or {}).get("emb")
     if emb and not (night and emb.get("both")):
         done |= {r[0] for r in db.execute("SELECT dhash FROM photo_vectors")}
     limit = None if night else PHONE_TOP
@@ -2032,6 +2039,11 @@ def best_share(base, opinion, y, wt, ids):
     return share, errors[share], errors[0.0]
 
 
+def vectors_needed(total):
+    """Сколько оценённых фото должна увидеть нейросеть, чтобы войти в модель."""
+    return max(300, min(total // 3, VEC_FROM))
+
+
 def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=None, ignored=(), days=None):
     """Участник «нейросеть видит фото»: линейная часть + «островки вкуса» (ядро RBF).
 
@@ -2043,7 +2055,7 @@ def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=No
     if not vectors:
         return None
     have = [i for i, smp in enumerate(samples) if smp[3] in vectors]
-    if len(have) < max(300, len(samples) // 3):
+    if len(have) < vectors_needed(len(samples)):
         return None
     liked = sum(y[i] >= LIKE_LINE for i in have)
     if liked < 40 or len(have) - liked < 40:
@@ -6573,6 +6585,7 @@ class Panel:
         self.after_harvest = False
         self.thumbs_proc, self.thumbs_out = None, None
         self.harvest_last, self.judge_test, self.probes = "", None, {}
+        self.fast_left, self.fast_asked = None, False
         self._tag_cache = None
         self.grid_items, self.grid_serial, self.grid_done = {}, 1000000, []
         self.smart_on, self.smart_note = bool(app.store.get("smart_on", False)), ""
@@ -6738,6 +6751,40 @@ class Panel:
                 "vision": str(self.app.vision_model), "gate": settings["gate"], "floor": settings["floor"],
                 "vectors": str(Path(folder) / JUDGED_FILE)}
 
+    def fast_missing(self):
+        """Быстрая нейросеть могла бы судить при сборе, но в модель ещё не вошла: (посмотрено оценённых, сколько нужно) или None."""
+        data, store = self.model.d if self.model else {}, self.app.store
+        if (not (data.get("emb") or {}).get("share") or (data.get("emb2") or {}).get("share")
+                or not Path(self.app.vision_model).is_file()):
+            return None
+        seen, total = store.db.execute(
+            "SELECT COUNT(CASE WHEN dhash IN (SELECT dhash FROM %s WHERE length(vec)>0) THEN 1 END), COUNT(*) FROM ratings"
+            % PHONE_TABLES[phone_view(store)]).fetchone()
+        return seen, vectors_needed(total)
+
+    def judge_net(self):
+        """Какая нейросеть судит в идущем сборе: emb сильная, emb2 быстрая."""
+        if "net" not in (self.harvest or {}):         # сбор пережил перезапуск панели
+            try:
+                conf = json.loads((Path(self.app.db_path).parent / "harvest_judge.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                conf = {}
+            return conf.get("net", "")
+        return self.harvest["net"]
+
+    def judge_stale(self, now):
+        """Почему идущий сбор пора перезапустить: быстрая нейросеть готова или модель давно переучилась. Пусто: не пора."""
+        if not self.harvest_running() or self.harvest.get("kind") == "tags":
+            return ""
+        conf = self.judge_conf(Path(self.app.db_path).parent)
+        if not conf or not self.harvest_read().get("taste"):
+            return ""
+        if conf["net"] == "emb2" and self.judge_net() == "emb":
+            return "перезапущен: теперь судит быстрая нейросеть"
+        began = self.harvest_read().get("started") or now
+        return ("перезапущен с новой моделью" if now - began >= JUDGE_HOURS * 3600
+                and (self.model.d.get("stamp") or 0) > began else "")
+
     def harvest_running(self):
         proc = (self.harvest or {}).get("proc")
         if proc is not None and proc.poll() is None:
@@ -6835,7 +6882,7 @@ class Panel:
         finally:
             log.close()
         self.harvest = {"proc": proc, "log": log_path, "count": number, "links": len(links),
-                        "judge_until": time.time() + JUDGE_FIRST if judge else 0,
+                        "judge_until": time.time() + JUDGE_FIRST if judge else 0, "net": judge["net"] if judge else "",
                         "live": live_path, "samples": [], "after": bool(data.get("after", True))}
         names = {"polite": "вежливо", "fast": "быстро", "max": "максимум"}
         return (f"Сбор запущен ({names[speed]}): {len(links)} ссыл., до {number} фото с каждой, без дублей "
@@ -7370,6 +7417,10 @@ class Panel:
             return
         if self.smart_on and not self.harvest_running() and now >= state.get("harvest_next", 0):
             self.smart_harvest(now)
+        stale = self.smart_on and self.judge_stale(now)
+        if stale:
+            self.harvest_stop(stale)
+            self.smart_set(harvest_next=now)
         if self.busy() or self.pending or self.waiting:
             return
         if self.harvest_waiting(now):
@@ -7382,6 +7433,10 @@ class Panel:
                 self._auto_try = info["total"]
                 self.start_full()
                 return
+        fast = self.fast_left = self.fast_missing()
+        if fast and not self.fast_asked:          # очередь считали по старым правилам: пересчитать
+            self.fast_asked = True
+            store.put("phone_vec", None)
         vectors = store.get("phone_vec") or {}
         seeing = now >= state.get("vision_next", 0)
         # Пока человек листает «Лучшие», рейтинг под ним не меняем.
@@ -7392,13 +7447,17 @@ class Panel:
             rested = now - state.get("full_ts", 0) >= SMART_FULL_HOURS * 3600
             sighted = vectors.get("rated") == 0 and not state.get("sighted")   # векторы оценённых впервые готовы
             big_ready = (store.get("big_vec") or {}).get("rated") == 0 and not state.get("sighted_big")
+            ready = (fast and (fast[0] >= 2 * fast[1] or fast[0] >= fast[1] and vectors.get("rated") == 0)
+                     and now - state.get("fast_ts", 0) >= 6 * 3600)
+            if ready:                             # быстрая нейросеть посмотрела достаточно: пора ей судить при сборе
+                self.smart_set(fast_ts=now)
             outdated = self.model.d.get("rev", 0) < MODEL_REV and now - state.get("rev_ts", 0) >= 6 * 3600
             if outdated:
                 self.smart_set(rev_ts=now)
             compare = bool(store.get("view_ready"))       # посмотрел выборку целиком: пора сравнить на ваших оценках
             if compare:
                 store.put("view_ready", None)
-            if sighted or big_ready or outdated or compare or (rested and since >= SMART_FULL_NEW):
+            if sighted or ready or big_ready or outdated or compare or (rested and since >= SMART_FULL_NEW):
                 self.smart_set(full_ts=now, sighted=state.get("sighted") or sighted,
                                sighted_big=state.get("sighted_big") or big_ready)
                 self.start_full()
@@ -7411,7 +7470,9 @@ class Panel:
         if calm and self.take_due(now):
             self.take()
             return
-        if self.judge_busy(now) and not self.night().get("stage"):
+        # сбор с сильной нейросетью в разы медленнее: ради быстрой один раз потеснимся
+        hurry = bool(fast) and (vectors["rated"] > 0 if "rated" in vectors else fast[0] < fast[1])
+        if self.judge_busy(now) and not self.night().get("stage") and not hurry:
             return                                # две нейросети сразу мешают друг другу: сначала отбор при скачивании
         left = vectors.get("rated", 1) + vectors.get("rest", 1)
         if self.night().get("stage") and self.job_act == "phone-vec" and self.big_wanted(state, now):
@@ -7735,6 +7796,10 @@ class Panel:
             left, speed = vectors["rated"] + vectors["rest"], vectors.get("speed") or 0
             lines.append(f"Нейросети осталось посмотреть фото: {left}"
                          + (f" ({how_long(left * speed)})." if speed else "."))
+        if self.fast_left:
+            have, need = self.fast_left
+            lines.append("⚡ Сейчас при сборе судит сильная нейросеть, она медленная. Готовлю быструю: " + (
+                f"посмотрела {have} оценённых фото из {need} нужных." if have < need else "фото посмотрела, осталось обучение."))
         if state.get("vision_error"):
             lines.append("⚠ Нейросеть на телефоне не работает, учусь без неё. " + state["vision_error"])
         big = self.app.store.get("big_vec") or {}
@@ -8933,6 +8998,9 @@ class Panel:
             return ""
         each, busy, _crowd = load
         if busy > 0.8:
+            if self.judge_net() == "emb" and Path(self.app.vision_model).is_file():
+                return (f"\n🧠 Скорость держит сильная нейросеть: смотрит до {60 / each:.0f} фото в минуту. Быстрая в несколько раз "
+                        "быстрее: автопилот готовит её сам и потом перезапустит сбор.")
             return (f"\n🧠 Скорость держит нейросеть телефона: смотрит до {60 / each:.0f} фото в минуту, и берёт только подходящие. "
                     "«Максимум» тут не ускорит. Помогают зарядка, прохладный телефон и закрытые приложения.")
         if known > 3 * max(numbers["looked"], 30):

@@ -2906,6 +2906,24 @@ class PhoneVectorTests(unittest.TestCase):
             self.index()
             self.assertEqual(APP.phone_vector_targets(self.app.store), ({}, {}))   # дальше вниз по списку не идёт
 
+    def test_deleted_files_do_not_hold_the_places_of_the_living(self):
+        store = self.app.store
+        train_on_gallery(self.app, 30)
+        with mock.patch.multiple(APP, VEC_RATED=12, VEC_RECENT=0):
+            queue = list(APP.rated_for_vectors(store, set())[0])
+            self.assertGreaterEqual(len(queue), 12)
+            gone = set(queue[:8])
+            for hsh, paths in APP.rated_for_vectors(store, set())[0].items():
+                for path in paths if hsh in gone else ():
+                    Path(path).unlink(missing_ok=True)
+            again = APP.rated_for_vectors(store, set())[0]
+            self.assertFalse(gone & set(again))
+            self.assertEqual(len(again), len(queue))             # вместо удалённых пришли другие
+            self.assertEqual(APP.rated_for_vectors(store, set(again))[0], {})
+
+    def test_network_joins_the_model_after_a_thousand_rated_photos(self):
+        self.assertEqual([APP.vectors_needed(n) for n in (100, 1500, 3000, 9737, 50000)], [300, 500, 1000, 1000, 1000])
+
     def test_remaining_time_is_said_in_words(self):
         self.assertEqual([APP.how_long(x) for x in (5, 600, 5400, 96000)],
                          ["меньше минуты", "≈10 мин", "≈1 ч 30 мин", "≈26 ч"])
@@ -3864,6 +3882,53 @@ class SmartModeTests(unittest.TestCase):
         proc = SimpleNamespace(poll=lambda: None, returncode=0, terminate=lambda: None)
         self.panel.harvest = {"proc": proc, "live": str(path), "log": str(path), **more}
         return mock.patch.object(self.panel, "harvest_running", return_value=True)
+
+    def strong_only(self, seen, need):
+        """Модель, где судит только сильная нейросеть, а быстрая посмотрела seen оценённых из need."""
+        eye = Path(self.app.db_path).parent / "fast.onnx"
+        eye.write_bytes(b"x")
+        self.panel.model = SimpleNamespace(d={"emb": {"share": 0.9}, "metrics": {"pairs": 0.8}, "stamp": 1, "rev": APP.MODEL_REV})
+        return mock.patch.multiple(self.panel, fast_missing=lambda: (seen, need)), mock.patch.object(self.app, "vision_model", eye)
+
+    def test_fast_network_is_prepared_even_while_the_strong_one_is_harvesting(self):
+        store, started = self.app.store, []
+        self.panel.smart_on = True
+        self.panel.smart_set(harvest_next=time.time() + 9999, sighted=True, sighted_big=True, full_ts=time.time())
+        for seen, queue, want in ((200, None, "phone-vec"), (1000, {"rated": 0, "rest": 0}, "full"),
+                                  (1000, {"rated": 900, "rest": 0}, "phone-vec"), (2000, {"rated": 900, "rest": 0}, "full"),
+                                  (200, {"rated": 0, "rest": 5}, None)):
+            short, eye = self.strong_only(seen, 1000)
+            self.panel.smart_set(fast_ts=0)
+            self.panel.fast_asked = queue is not None
+            store.put("phone_vec", queue)
+            with short, eye, mock.patch.multiple(
+                    self.panel, judge_busy=lambda now: True, judge_stale=lambda now: "", harvest_running=lambda: True, harvest_waiting=lambda now: False,
+                    take_due=lambda now: False, busy=lambda: False, start=lambda act, *a: started.append(act), start_full=lambda: started.append("full")):
+                self.panel.smart_tick()
+            self.assertEqual(started, [want] if want else [], (seen, queue))
+            started.clear()
+        self.assertIn("посмотрела 200 оценённых фото из 1000", self.panel.smart_info()["text"])
+
+    def test_harvest_restarts_when_the_fast_network_is_ready_or_the_model_has_grown(self):
+        live, now = {"started": time.time() - 600, "taste": 6, "sites": {}}, time.time()
+        self.panel.model = SimpleNamespace(d={"stamp": now})
+        with self.running(live), mock.patch.object(self.panel, "judge_conf", lambda folder: {"net": "emb2"}):
+            self.panel.harvest["net"] = "emb"
+            self.assertIn("быстрая", self.panel.judge_stale(now))
+            self.panel.harvest["net"] = "emb2"
+            self.assertEqual(self.panel.judge_stale(now), "")                # та же нейросеть, сбор недавний
+            self.assertIn("новой моделью", self.panel.judge_stale(now + 7 * 3600))
+            self.panel.model.d["stamp"] = live["started"] - 5                # модель с тех пор не менялась
+            self.assertEqual(self.panel.judge_stale(now + 7 * 3600), "")
+
+    def test_fast_network_is_not_missing_when_there_is_nothing_to_replace(self):
+        self.panel.model = SimpleNamespace(d={"emb2": {"share": 0.5}})
+        self.assertIsNone(self.panel.fast_missing())
+        eye = self.strong_only(0, 0)[1]
+        self.assertIsNone(self.panel.fast_missing())                          # файла быстрой нейросети нет
+        with eye:
+            total = self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+            self.assertEqual(self.panel.fast_missing(), (0, APP.vectors_needed(total)))
 
     def test_counter_says_what_holds_the_speed_and_what_to_do(self):
         def says(spent=10, saved=20, looked=100, known=0, **more):
