@@ -1034,6 +1034,55 @@ class TasteGateTests(unittest.TestCase):
         self.assertIsNone(taste.preview(jpeg(photo.resize((120, 140))), (9.0, None)))                 # мелкое: нужен второй взгляд
         self.assertEqual(taste.reused, 1)
 
+    def test_liked_shoot_is_taken_whole_and_checked_now_and_then(self):
+        for workers in (1, 4):
+            with self.subTest(workers=workers), tempfile.TemporaryDirectory() as tmp:
+                judge = RedJudge()
+                taste = H.Taste(judge, 6, 4, bulk=True)
+                stats = self.collect(Path(tmp), taste, workers=workers)
+                plain = self.collect(Path(tmp) / "plain", H.Taste(RedJudge(), 6, 4), workers=workers)
+                shoots = lambda place: {json.loads(line)["page"] for line in (place / H.MANIFEST).read_text().splitlines()}
+                self.assertEqual(shoots(Path(tmp)), shoots(Path(tmp) / "plain"))      # съёмки те же, ни одной чужой
+                self.assertEqual((stats["saved"], plain["saved"]), (24, 16))          # цена скорости: и слабые кадры из них
+                self.assertGreater(stats["trusted"], 0)
+                self.assertLess(stats["looked"], plain["looked"])
+                self.assertEqual(judge.kept + stats["trusted"], stats["saved"])
+                rows = [json.loads(line) for f in Path(tmp).glob("*.jsonl") if f.name == H.MANIFEST for line in f.read_text().splitlines()]
+                self.assertEqual(sum("score" not in row for row in rows), stats["trusted"])     # балл им поставит панель
+
+    def test_shoot_that_stops_pleasing_is_looked_at_again(self):
+        class Fading(RedJudge):                                               # обложка нравится, а кадры нет
+            def score(self, data, keep=True):
+                self.seen = getattr(self, "seen", 0) + 1
+                with Image.open(io.BytesIO(data)) as img:
+                    return 9.0 if self.seen == 1 or min(img.size) > 400 else 1.0
+        with tempfile.TemporaryDirectory() as tmp:
+            stats = self.collect(Path(tmp), H.Taste(Fading(), 6, 4, bulk=True), max_photos=5)
+            self.assertLessEqual(stats["saved"], H.Taste.BULK)                # больше запаса не взяли
+            self.assertGreater(stats["refused"], 0)
+
+    def test_harvest_stops_before_the_phone_is_full(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(H.shutil, "disk_usage", return_value=mock.Mock(free=1e9)):
+            stats = self.collect(Path(tmp), None)
+            self.assertEqual((stats["saved"], stats["full"]), (0, 1))
+
+    def test_clock_tells_what_the_lanes_were_waiting_for(self):
+        shared = H.RunShared()
+
+        class Slow(RedJudge):
+            def score(self, data, keep=True):
+                time.sleep(0.02)
+                return super().score(data, keep)
+        with tempfile.TemporaryDirectory() as tmp, shared.clock.lane():
+            stats = self.collect(Path(tmp), H.Taste(Slow(), 6, 4), shared=shared)
+            got = shared.clock.read()
+        self.assertEqual((got["lanes"], shared.clock.read()["lanes"]), (1, 0))
+        self.assertGreaterEqual(got["judge"], round(0.02 * stats["looked"] - 0.05, 1))
+        self.assertGreaterEqual(got["wall"], got["judge"] + got["site"] - 0.1)
+        (asked, _pause, _answer, size), = shared.pace.net.values()
+        self.assertGreater(asked, stats["saved"])
+        self.assertGreater(size, 30_000)
+
     def test_links_are_checked_before_they_are_used(self):
         base = self.url.split("/tag/")[0]
         check = lambda url: H.probe(H.Fetcher(0, True, timeout=5.0), url)

@@ -3220,7 +3220,7 @@ class SmartModeTests(unittest.TestCase):
     def test_bad_settings_are_clamped_and_running_search_is_not_doubled(self):
         self.panel.smart_config({"count": "abc", "tags": 999, "hours": -4, "speed": "warp"})
         self.assertEqual(self.panel.smart_settings(),
-                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0})
+                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0, "bulk": 1})
         with mock.patch.object(self.panel, "harvest_running", return_value=True):
             self.assertIn("уже идёт", self.panel.smart_config({"go": True})["msg"])
         self.assertEqual(self.harvests, [])
@@ -3910,7 +3910,7 @@ class SmartModeTests(unittest.TestCase):
         self.assertIn("посмотрела 200 оценённых фото из 1000", self.panel.smart_info()["text"])
 
     def test_harvest_restarts_when_the_fast_network_is_ready_or_the_model_has_grown(self):
-        live, now = {"started": time.time() - 600, "taste": 6, "sites": {}}, time.time()
+        live, now = {"started": time.time() - 600, "taste": 6, "sites": {}, "code": APP._harvest_module().CODE_MARK}, time.time()
         self.panel.model = SimpleNamespace(d={"stamp": now})
         with self.running(live), mock.patch.object(self.panel, "judge_conf", lambda folder: {"net": "emb2"}):
             self.panel.harvest["net"] = "emb"
@@ -3920,6 +3920,8 @@ class SmartModeTests(unittest.TestCase):
             self.assertIn("новой моделью", self.panel.judge_stale(now + 7 * 3600))
             self.panel.model.d["stamp"] = live["started"] - 5                # модель с тех пор не менялась
             self.assertEqual(self.panel.judge_stale(now + 7 * 3600), "")
+        with self.running({**live, "code": 1}):                              # сборщик остался от прошлой версии программы
+            self.assertIn("программа обновилась", self.panel.judge_stale(now))
 
     def test_fast_network_is_not_missing_when_there_is_nothing_to_replace(self):
         self.panel.model = SimpleNamespace(d={"emb2": {"share": 0.5}})
@@ -3930,19 +3932,46 @@ class SmartModeTests(unittest.TestCase):
             total = self.app.store.db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
             self.assertEqual(self.panel.fast_missing(), (0, APP.vectors_needed(total)))
 
-    def test_counter_says_what_holds_the_speed_and_what_to_do(self):
-        def says(spent=10, saved=20, looked=100, known=0, **more):
-            live = {"started": time.time() - 600, "target": 500, "judge": [spent, 100, 600, 1],
-                    "sites": {"a.example": {"saved": saved, "looked": looked, "skipped": known}}, **more}
-            with self.running(live):
+    def test_counter_explains_why_it_is_slow_and_what_to_do(self):
+        def says(saved=20, looked=100, known=0, refused=30, judge=50, site=50, net=(100, 10, 40, 1e7), ago=600, **more):
+            live = {"started": time.time() - ago, "target": 500, "judge": [judge, 100, 600, 1], "speed": "fast",
+                    "time": {"wall": 1000, "judge": judge * 10, "site": site * 10}, "net": {"a.example": list(net)},
+                    "sites": {"a.example": {"saved": saved, "looked": looked, "skipped": known, "refused": refused}}, **more}
+            with self.running(live, net=more.get("net_kind", "emb2")):
                 return self.panel.harvest_card(self.panel.harvest_numbers(), True)["text"]
-        self.assertIn("держит нейросеть телефона: смотрит до 10 фото в минуту", says(spent=590))
-        self.assertIn("держат повторы: 900", says(known=900))
+        text = says()
+        self.assertIn("🐢 Почему 2 в минуту, а не 150", text)
+        self.assertIn("🧠 нейросеть смотрит фото 50%, 🌐 сайты отвечают 40%, ⏸ паузы между запросами 10%", text)
+        self.assertIn("не в вашем вкусе 60, скачано 40", text)
+        self.assertIn("a.example 2/мин (отвечает 0.4 с)", text)
+        self.assertIn("➡ 1) Нейросеть не успевает", text)
+        self.assertIn("➡ 1) Почти всё на этих ссылках у вас уже есть", says(known=900))
+        self.assertIn("повторов 90%", says(known=900))
         self.assertIn("просит делать паузы (a.example)", says(slow={"a.example": 2.0}))
-        self.assertIn("ждёт фото. Добавьте ещё сайты", says())
-        self.assertIn("🚀 Быстро", says(speed="polite"))
-        self.assertNotIn("держ", says(spent=400))                 # всё загружено ровно
-        self.assertNotIn("держ", says(started=time.time() - 20))  # только начали
+        self.assertIn("🚀 Быстро", says(judge=10, site=80, net=(100, 90, 10, 1), speed="polite"))
+        self.assertIn("добавьте ещё сайты", says(judge=10, site=80, net=(100, 90, 10, 1)).lower())
+        self.assertIn("процессор занят файлами", says(judge=10, site=10).lower())
+        self.assertIn("модель отсеивает больше двух третей", says(refused=90))
+        self.assertNotIn("🐢", says(saved=1600))                  # быстро: объяснять нечего
+        self.assertNotIn("🐢", says(ago=20))                      # только начали
+        self.assertIn("сбор остановлен. Освободите место", says(full=1))
+
+    def test_slowness_is_judged_by_the_last_minutes_not_by_the_whole_run(self):
+        now = time.time()
+        live = lambda saved, wall: {"started": now - 7200, "target": 500, "time": {"wall": wall, "judge": wall / 2, "site": 0},
+                                    "sites": {"a.example": {"saved": saved}}, "net": {}}
+        with self.running(live(5000, 7200)):
+            self.panel.harvest["points"] = [(now - 400, live(4000, 6000)), (now - 310, live(4990, 6900)), (now - 20, live(5000, 7100))]
+            last = self.panel.harvest_recent(live(5000, 7200))
+        self.assertEqual((last["sites"]["a.example"]["saved"], last["time"]["wall"]), (10, 300))
+        self.assertAlmostEqual(last["minutes"], 310 / 60, places=1)
+
+    def test_whole_shoots_are_taken_unless_switched_off(self):
+        self.panel.model = SimpleNamespace(d={"metrics": {"pairs": 0.9}})
+        folder = Path(self.app.db_path).parent
+        self.assertTrue(self.panel.judge_conf(folder)["bulk"])
+        self.panel.smart_settings({"bulk": 0})
+        self.assertFalse(self.panel.judge_conf(folder)["bulk"])
 
     def test_pasted_sites_are_checked_in_the_background(self):
         harvest = mock.Mock(probe=lambda _f, url: {"mark": "ok" if "good" in url else "bad", "text": "т"})

@@ -100,7 +100,7 @@ IMPORT_BATCH = 300             # сколько фото из выбранной
 PHONE_VEC_SECONDS = 600        # векторы на телефоне: одна порция, потом очередь отдаётся обучению
 MODEL_REV = 6                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
 SMART_TICK = 15                # «Умный режим»: как часто решать, что делать дальше, сек
-SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0}   # настройки поиска
+SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0, "bulk": 1}   # настройки поиска
 SMART_TAG_REST = 3 * 86400     # недавно собранный тег отдыхает, пока есть другие
 TASTY_LINE = 8.0               # «вкусное»: 👍 и 🔥, но не 👌
 SURE = 0.95                    # «🎯 Режим 95%»: сколько из показанных должно понравиться
@@ -5898,6 +5898,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <label>Всего фото за поиск (0: не ограничивать)<input class="sin" id="s_total" type="number" min="0" max="50000"></label>
 <label>Скачивать только фото с баллом от (0: качать всё)<input class="sin" id="s_gate" type="number" min="0" max="9"></label>
 <label>Мусор: убирать новые фото с баллом ниже (0: не убирать)<input class="sin" id="s_floor" type="number" min="0" max="7"></label></div>
+<label style="display:flex;gap:8px;align-items:center;margin:6px 0"><input class="sin" type="checkbox" id="s_bulk" style="width:auto"> Брать понравившиеся съёмки целиком: в 2–4 раза быстрее, но слабых кадров больше</label>
 <button id="big_btn" data-act="big-install" style="width:100%;margin:6px 0">💪 Установить сильную нейросеть (скачает 1,2 ГБ, займёт 0,3 ГБ)</button>
 <small>«Максимум» качает быстрее, но сайт может временно заблокировать ваш IP. Настройки сохраняются сами.</small></details>
 <button id="best_pick" class="yes" style="width:100%;margin-top:8px">⬇ Лучшие фото: нажал и скачал</button>
@@ -6444,12 +6445,12 @@ setInterval(async()=>{const w=[...document.querySelectorAll('#v_cells div')].fil
   w.forEach(d=>{const s=r.states[d.dataset.id];if(s&&s[0]!=='wait')siteSet(d,s[0],s[1])})}catch(e){}},1500);
 let smartLoaded=false;
 function smartShow(m){$('smart_text').textContent=m.text;if(smartLoaded)return;smartLoaded=true;
- for(const k of ['speed','count','tags','hours','links','total','take','floor','gate'])$('s_'+k).value=m.settings[k];$('s_sure').checked=!!m.settings.sure}
-function smartRead(){return {speed:$('s_speed').value,count:$('s_count').value,tags:$('s_tags').value,hours:$('s_hours').value,links:$('s_links').value,total:$('s_total').value,take:$('s_take').value,floor:$('s_floor').value,gate:$('s_gate').value}}
+ for(const k of ['speed','count','tags','hours','links','total','take','floor','gate'])$('s_'+k).value=m.settings[k];$('s_sure').checked=!!m.settings.sure;$('s_bulk').checked=!!m.settings.bulk}
+function smartRead(){return {speed:$('s_speed').value,count:$('s_count').value,tags:$('s_tags').value,hours:$('s_hours').value,links:$('s_links').value,total:$('s_total').value,take:$('s_take').value,floor:$('s_floor').value,gate:$('s_gate').value,bulk:$('s_bulk').checked?1:0}}
 async function smartSend(go){if(!smartLoaded)return;if(go)$('smart_text').textContent='Запускаю поиск…';
  try{const r=await api('/smart',{...smartRead(),go});if(go)$('smart_text').textContent=r.msg}catch(e){$('smart_text').textContent='Ошибка связи. Повторите.'}}
 $('s_go').onclick=()=>smartSend(true);
-for(const k of ['speed','count','tags','hours','links','total','take','floor','gate'])$('s_'+k).onchange=()=>smartSend(false);
+for(const k of ['speed','count','tags','hours','links','total','take','floor','gate','bulk'])$('s_'+k).onchange=()=>smartSend(false);
 $('s_sure').onchange=async()=>{const on=$('s_sure').checked;try{await api('/smart',{sure:on?1:0})}catch(e){$('s_sure').checked=!on;$('smart_text').textContent='Ошибка связи. Повторите.'}};
 $('s_stop').onclick=()=>call('/act',{mode,act:'harvest-stop'});
 try{$('b_bad').checked=localStorage.getItem('neiro_rest_bad')==='1'}catch(e){}
@@ -6749,6 +6750,7 @@ class Panel:
             return None                                   # без нейросети эта модель судила бы вслепую
         return {"panel": str(Path(__file__).resolve()), "db": str(self.app.db_path), "net": net,
                 "vision": str(self.app.vision_model), "gate": settings["gate"], "floor": settings["floor"],
+                "bulk": bool(settings["bulk"]),
                 "vectors": str(Path(folder) / JUDGED_FILE)}
 
     def fast_missing(self):
@@ -6773,15 +6775,17 @@ class Panel:
         return self.harvest["net"]
 
     def judge_stale(self, now):
-        """Почему идущий сбор пора перезапустить: быстрая нейросеть готова или модель давно переучилась. Пусто: не пора."""
+        """Почему идущий сбор пора перезапустить: обновилась программа, готова быстрая нейросеть, модель давно переучилась. Пусто: не пора."""
         if not self.harvest_running() or self.harvest.get("kind") == "tags":
             return ""
-        conf = self.judge_conf(Path(self.app.db_path).parent)
-        if not conf or not self.harvest_read().get("taste"):
+        live, conf = self.harvest_read(), self.judge_conf(Path(self.app.db_path).parent)
+        if live.get("started") and live.get("code") != _harvest_module().CODE_MARK:
+            return "перезапущен: программа обновилась"      # сборщик переживает перезапуск панели и качал бы по-старому
+        if not conf or not live.get("taste"):
             return ""
         if conf["net"] == "emb2" and self.judge_net() == "emb":
             return "перезапущен: теперь судит быстрая нейросеть"
-        began = self.harvest_read().get("started") or now
+        began = live.get("started") or now
         return ("перезапущен с новой моделью" if now - began >= JUDGE_HOURS * 3600
                 and (self.model.d.get("stamp") or 0) > began else "")
 
@@ -7299,7 +7303,7 @@ class Panel:
         if data:
             for key, low, high in (("count", 1, 50000), ("tags", 1, 60), ("hours", 1, 168),
                                    ("total", 0, 50000), ("take", 1, 500), ("floor", 0, 7), ("gate", 0, 9),
-                                   ("strict", 0, 95), ("variety", 0, 1), ("sure", 0, 1)):
+                                   ("strict", 0, 95), ("variety", 0, 1), ("sure", 0, 1), ("bulk", 0, 1)):
                 try:
                     saved[key] = max(low, min(int(data[key]), high))
                 except (KeyError, TypeError, ValueError):
@@ -8969,12 +8973,12 @@ class Panel:
         good = min(done, self.fresh_good(midnight)) if done else 0
         day = f"Сегодня скачано: {done}" + (f", из них модель даёт 8/10 и выше: {good}" if good else "") + "."
         if running and numbers:
-            left = numbers["minutes"]
+            left, trusted = numbers["minutes"], sum(row.get("trusted", 0) for row in numbers["live"].get("sites", {}).values())
             text = (f"⬇ Качаю: {numbers['saved']}" + (f" из {numbers['target']}" if numbers["target"] else "")
                     + (f" · {numbers['rate']:.0f} фото в минуту" if numbers["rate"] >= 0.5 else "") + (f" · осталось {how_long(left * 60)}" if left is not None else "")
                     + (f"\nМодель посмотрела {numbers['looked']}, не понравилось {numbers['refused']}." if numbers["looked"] else "")
-                    + self.harvest_brake(numbers)
-                    + f"\nНачал {day_time(numbers['live'].get('started', now))}. {day}")
+                    + (f" Без просмотра, съёмками целиком, взято {trusted}." if trusted else "")
+                    + f"\nНачал {day_time(numbers['live'].get('started', now))}. {day}" + self.harvest_brake(numbers))
         elif running:
             text = "⏳ Сбор запускается: готовлю модель и открываю сайты…" + (f"\n{day}" if done else "")
         elif runs:
@@ -8989,29 +8993,88 @@ class Panel:
                          + (", оборвался" if r.get("cut") else f", {r['stopped']}" if r.get("stopped") else "")
                          for r in reversed(runs[-10:])]}
 
+    WHY_LAST, GOAL_RATE = 300, 150       # по скольким последним секундам судим о скорости; быстрее этого объяснять нечего
+
+    def harvest_recent(self, live):
+        """Что изменилось за последние минуты сбора: {время, встречено, по сайтам}. None: сбор только начался."""
+        now, points = time.time(), self.harvest.setdefault("points", [])
+        if points and points[0][1].get("started") != live.get("started"):
+            points.clear()
+        if not points:                            # панель открыли посреди сбора: считаем с его начала
+            points.append((live.get("started", now), {"started": live.get("started")}))
+        if now - points[-1][0] >= 20:
+            points.append((now, live))
+        while len(points) > 2 and now - points[1][0] >= self.WHY_LAST:
+            points.pop(0)
+        then, old = points[0]
+        if now - then < 60 or not live.get("time"):
+            return None
+        less = lambda new, was: {k: max(0, v - (was or {}).get(k, 0)) for k, v in new.items() if isinstance(v, (int, float))}
+        return {"minutes": (now - then) / 60, "time": less(live["time"], old.get("time")),
+                "sites": {name: less(row, (old.get("sites") or {}).get(name)) for name, row in live.get("sites", {}).items()},
+                "net": {host: [max(0, a - b) for a, b in zip(row, (old.get("net") or {}).get(host) or [0] * 4)]
+                        for host, row in (live.get("net") or {}).items()}}
+
     def harvest_brake(self, numbers):
-        """Что держит скорость сбора и что с этим делать: нейросеть телефона, повторы или сайт."""
+        """Почему сбор не быстрее: на что уходит время, что встречается, какие сайты тормозят и что с этим делать."""
         live = numbers["live"]
-        rows, load = live.get("sites", {}).values(), self.judge_load(live)
-        known = sum(row.get(key, 0) for row in rows for key in ("skipped", "duplicates"))
-        if load is None or time.time() - live.get("started", 0) < 60:
+        if live.get("full"):
+            return "\n\n⛔ В телефоне меньше 2 ГБ свободно: сбор остановлен. Освободите место: «🧹 Уборка папки» или удалите лишнее."
+        last = self.harvest_recent(live)
+        if last is None:
             return ""
-        each, busy, _crowd = load
-        if busy > 0.8:
+        total = lambda key: sum(row.get(key, 0) for row in last["sites"].values())
+        rate = total("saved") / last["minutes"]
+        if rate >= self.GOAL_RATE:
+            return ""
+        wall = max(1.0, last["time"].get("wall", 0))
+        judge, site = (min(1.0, last["time"].get(key, 0) / wall) for key in ("judge", "site"))
+        pause, answer = (sum(row[i] for row in last["net"].values()) for i in (1, 2))
+        asks = sum(row[0] for row in last["net"].values())
+        pause_share = site * pause / max(0.1, pause + answer)
+        known, looked, refused, saved = total("skipped") + total("duplicates"), total("looked"), total("refused"), total("saved")
+        met = known + refused + saved + total("small") + total("errors")
+        parts = [(judge, "🧠 нейросеть смотрит фото"), (site - pause_share, "🌐 сайты отвечают"),
+                 (pause_share, "⏸ паузы между запросами"), (1 - judge - site, "⚙ телефон разбирает файлы")]
+        lines = [f"🐢 Почему {rate:.0f} в минуту, а не {self.GOAL_RATE}. Последние {last['minutes']:.0f} мин:",
+                 "Время: " + ", ".join(f"{name} {part:.0%}" for part, name in sorted(parts, reverse=True) if part >= 0.03) + "."]
+        if met >= 20:
+            bits = ((known, "уже есть у вас"), (refused, "не в вашем вкусе"), (total("small"), "мелкие"), (total("errors"), "ошибки"), (saved, "скачано"))
+            lines.append("Из 100 встреченных: " + ", ".join(f"{name} {100 * n / met:.0f}" for n, name in bits if n) + ".")
+        rows = sorted(last["sites"].items(), key=lambda kv: -kv[1].get("saved", 0))[:5]
+        if rows:
+            told = []
+            for name, row in rows:
+                net, seen = last["net"].get(name) or [0] * 4, row.get("skipped", 0) + row.get("duplicates", 0)
+                extra = [f"повторов {seen / (seen + row.get('looked', 0) + row.get('trusted', 0)):.0%}"] if seen >= 10 else []
+                extra += [f"отвечает {net[2] / net[0]:.1f} с"] if net[0] >= 3 else []
+                extra += ["просит делать паузы"] if name in (live.get("slow") or {}) else []
+                told.append(f"{name} {row.get('saved', 0) / last['minutes']:.0f}/мин" + (f" ({', '.join(extra)})" if extra else ""))
+            lines.append("Сайты: " + "; ".join(told) + ".")
+        advice, load = [], self.judge_load(live)
+        if known > 3 * max(looked, 20):
+            advice.append("почти всё на этих ссылках у вас уже есть. Добавьте новые теги и сайты: это поможет больше всего")
+        if judge >= 0.4:
+            each = f" ({load[0]:.1f} с на фото)" if load else ""
             if self.judge_net() == "emb" and Path(self.app.vision_model).is_file():
-                return (f"\n🧠 Скорость держит сильная нейросеть: смотрит до {60 / each:.0f} фото в минуту. Быстрая в несколько раз "
-                        "быстрее: автопилот готовит её сам и потом перезапустит сбор.")
-            return (f"\n🧠 Скорость держит нейросеть телефона: смотрит до {60 / each:.0f} фото в минуту, и берёт только подходящие. "
-                    "«Максимум» тут не ускорит. Помогают зарядка, прохладный телефон и закрытые приложения.")
-        if known > 3 * max(numbers["looked"], 30):
-            return f"\n♻ Скорость держат повторы: {known} фото и галерей у вас уже есть. Добавьте новые теги или сайты."
+                advice.append(f"судит сильная, медленная нейросеть{each}. Не выключайте умный режим: он сам готовит быструю и перезапустит сбор")
+            else:
+                advice.append(f"нейросеть не успевает{each}. Зарядка, прохладный телефон, закрытые приложения")
+            if not self.smart_settings()["bulk"]:
+                advice.append("включите в настройках поиска «Брать понравившиеся съёмки целиком»")
         if live.get("slow"):
-            return ("\n🌐 Скорость держит сайт: просит делать паузы (" + ", ".join(name.split(":")[0] for name in list(live["slow"])[:3])
-                    + "). Добавьте другие сайты: они качаются одновременно.")
-        if busy < 0.5:
-            return ("\n🌐 Скорость держит сайт или интернет: нейросеть ждёт фото. Добавьте ещё сайты: они качаются одновременно"
-                    + (", и поставьте скорость «🚀 Быстро»." if live.get("speed") == "polite" else "."))
-        return ""
+            advice.append("сайт просит делать паузы (" + ", ".join(list(live["slow"])[:3]) + "). Быстрее с него нельзя, добавьте другие")
+        elif pause_share >= 0.3 and live.get("speed") != "max":
+            advice.append("поставьте скорость «🚀 Быстро»" if live.get("speed") == "polite" else
+                          "добавьте ещё сайты: они качаются одновременно, а паузы у каждого свои")
+        if site - pause_share >= 0.3 and asks:
+            advice.append(f"сайты отвечают за {answer / asks:.1f} с. Проверьте интернет и VPN, добавьте ещё сайты")
+        if 1 - judge - site >= 0.5:
+            advice.append("процессор занят файлами. Закройте другие приложения, обучение и ночной режим лучше не запускать вместе со сбором")
+        if looked >= 40 and refused > 0.7 * looked:
+            advice.append("на этих ссылках мало вашего: модель отсеивает больше двух третей. Возьмите теги, которые вы чаще лайкаете")
+        lines += [f"➡ {n}) {text[0].upper()}{text[1:]}." for n, text in enumerate(advice[:3], 1)]
+        return "\n\n" + "\n".join(lines)
 
     def probe(self, data):
         """«Проверить сайты»: годятся ли вставленные ссылки. Сеть в своём потоке, страница спрашивает ещё раз (wait)."""
