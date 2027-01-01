@@ -3572,9 +3572,19 @@ class Judge:
         if self.engine is None:
             return self.model.predict(feats, dhash)[0], None
         import numpy as np
-        known = PHONE_VECS if self.net == "emb2" else EMB_VECS
         raw = self.engine.encode(io.BytesIO(data))
-        vec = np.frombuffer(raw, dtype=np.float32 if self.net == "emb2" else np.float16).astype(np.float16)
+        return self.weigh(feats, code, np.frombuffer(raw, dtype=np.float32 if self.net == "emb2" else np.float16).astype(np.float16))
+
+    def again(self, data, found):
+        """Балл полного фото, если нейросеть уже видела этот кадр на превью: свет и резкость новые, взгляд прежний."""
+        feats, code, _w, _h = extract(io.BytesIO(data))
+        if self.engine is None:
+            return self.model.predict(feats, int(code, 16))[0], None
+        import numpy as np
+        return self.weigh(feats, code, np.frombuffer(base64.b64decode(found[1]["v"]), dtype=np.float16))
+
+    def weigh(self, feats, code, vec):
+        known, dhash = PHONE_VECS if self.net == "emb2" else EMB_VECS, int(code, 16)
         with self.guard:                          # вектор подставляем в общую таблицу: по очереди
             before = known.get(dhash)
             known[dhash] = vec
@@ -5865,6 +5875,8 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div id="smart_text" style="font-size:13px;color:#9be7a5;margin:6px 2px;white-space:pre-line"></div>
 <textarea class="sin" id="s_links" rows="3" style="margin-top:8px" placeholder="Ссылки, по одной в строке. Можно вместе:&#10;https://сайт/ (весь сайт)&#10;https://сайт/tag/ (все теги)&#10;https://сайт/tag/название (один тег)&#10;Пусто: сам выберу теги по вашему вкусу"></textarea>
 <button id="v_open" class="yes" style="width:100%;margin-top:8px">🌐 Смотреть сайт и лайкать</button>
+<button id="q_open" style="width:100%;margin-top:8px">🔍 Проверить сайты: можно ли с них качать</button>
+<div id="q_box" style="display:none;font-size:14px;margin:8px 2px"></div>
 <div class="row"><button id="s_go" class="yes">🔎 Искать сейчас</button><button id="s_stop">⏹ Стоп</button></div>
 <details><summary>⚙ Настройки поиска</summary>
 <div class="row"><label>Скорость<select id="s_speed"><option value="polite">🐢 Вежливо</option><option value="fast">🚀 Быстро</option><option value="max">⚡ Максимум</option></select></label>
@@ -6397,6 +6409,15 @@ async function readyGo(start){const run=start?++readyRun:readyRun,box=$('r_box')
    if(x.todo){const t=document.createElement('div');t.style.color='#93a0bb';t.textContent='→ '+x.todo;d.appendChild(t)}box.appendChild(d)}
   if(r.wait)setTimeout(()=>{if(run===readyRun&&box.style.display!=='none')readyGo(false)},2000)}catch(e){box.textContent='Ошибка связи. Повторите.'}}
 $('r_open').onclick=()=>{const b=$('r_box');if(b.style.display!=='none'){b.style.display='none';return}b.style.display='block';b.textContent='Проверяю…';readyGo(true)};
+let probeRun=0;
+async function probeGo(links){const run=links===undefined?probeRun:++probeRun,box=$('q_box');try{const r=await api('/probe',links===undefined?{}:{links});if(run!==probeRun)return;box.textContent='';
+  const h=document.createElement('b');h.textContent=r.title;box.appendChild(h);
+  for(const x of r.rows){const d=document.createElement('div');d.style.cssText='margin:6px 0;overflow-wrap:anywhere';d.textContent=readyMarks[x.mark]+' '+x.url.split('://')[1]+': '+x.text;box.appendChild(d)}
+  const bad=r.rows.filter(x=>x.mark==='bad').map(x=>x.url);
+  if(!r.wait&&bad.length&&bad.length<r.rows.length){const b=document.createElement('button');b.textContent='Убрать негодные из списка';b.style.width='100%';
+   b.onclick=()=>{$('s_links').value=$('s_links').value.split(/[\\s,;]+/).filter(u=>u&&!bad.includes(u)).join('\\n');$('s_links').dispatchEvent(new Event('change'));b.remove()};box.appendChild(b)}
+  if(r.wait)setTimeout(()=>{if(run===probeRun)probeGo()},1500)}catch(e){box.textContent='Ошибка связи. Повторите.'}}
+$('q_open').onclick=()=>{const b=$('q_box');b.style.display='block';b.textContent='Проверяю…';probeGo($('s_links').value)};
 let savedNext=0,savedBusy=false;
 async function savedGo(first){if(savedBusy||savedNext===null)return;savedBusy=true;try{const r=await api('/saved',{from:savedNext});savedNext=r.next;
   if(first)$('d_cells').textContent='';r.items.forEach(id=>{const d=document.createElement('div'),im=document.createElement('img');im.loading='lazy';im.src='/img?t='+T+'&id='+id+'&s=360';d.appendChild(im);
@@ -6551,7 +6572,7 @@ class Panel:
         self.tag_list, self.tags_rev = [], 0
         self.after_harvest = False
         self.thumbs_proc, self.thumbs_out = None, None
-        self.harvest_last, self.judge_test = "", None
+        self.harvest_last, self.judge_test, self.probes = "", None, {}
         self._tag_cache = None
         self.grid_items, self.grid_serial, self.grid_done = {}, 1000000, []
         self.smart_on, self.smart_note = bool(app.store.get("smart_on", False)), ""
@@ -8887,6 +8908,7 @@ class Panel:
             text = (f"⬇ Качаю: {numbers['saved']}" + (f" из {numbers['target']}" if numbers["target"] else "")
                     + (f" · {numbers['rate']:.0f} фото в минуту" if numbers["rate"] >= 0.5 else "") + (f" · осталось {how_long(left * 60)}" if left is not None else "")
                     + (f"\nМодель посмотрела {numbers['looked']}, не понравилось {numbers['refused']}." if numbers["looked"] else "")
+                    + self.harvest_brake(numbers)
                     + f"\nНачал {day_time(numbers['live'].get('started', now))}. {day}")
         elif running:
             text = "⏳ Сбор запускается: готовлю модель и открываю сайты…" + (f"\n{day}" if done else "")
@@ -8901,6 +8923,60 @@ class Panel:
                          + (f", отсеяно {r['refused']}" if r.get("refused") else "")
                          + (", оборвался" if r.get("cut") else f", {r['stopped']}" if r.get("stopped") else "")
                          for r in reversed(runs[-10:])]}
+
+    def harvest_brake(self, numbers):
+        """Что держит скорость сбора и что с этим делать: нейросеть телефона, повторы или сайт."""
+        live = numbers["live"]
+        rows, load = live.get("sites", {}).values(), self.judge_load(live)
+        known = sum(row.get(key, 0) for row in rows for key in ("skipped", "duplicates"))
+        if load is None or time.time() - live.get("started", 0) < 60:
+            return ""
+        each, busy, _crowd = load
+        if busy > 0.8:
+            return (f"\n🧠 Скорость держит нейросеть телефона: смотрит до {60 / each:.0f} фото в минуту, и берёт только подходящие. "
+                    "«Максимум» тут не ускорит. Помогают зарядка, прохладный телефон и закрытые приложения.")
+        if known > 3 * max(numbers["looked"], 30):
+            return f"\n♻ Скорость держат повторы: {known} фото и галерей у вас уже есть. Добавьте новые теги или сайты."
+        if live.get("slow"):
+            return ("\n🌐 Скорость держит сайт: просит делать паузы (" + ", ".join(name.split(":")[0] for name in list(live["slow"])[:3])
+                    + "). Добавьте другие сайты: они качаются одновременно.")
+        if busy < 0.5:
+            return ("\n🌐 Скорость держит сайт или интернет: нейросеть ждёт фото. Добавьте ещё сайты: они качаются одновременно"
+                    + (", и поставьте скорость «🚀 Быстро»." if live.get("speed") == "polite" else "."))
+        return ""
+
+    def probe(self, data):
+        """«Проверить сайты»: годятся ли вставленные ссылки. Сеть в своём потоке, страница спрашивает ещё раз (wait)."""
+        if data.get("links") is not None:
+            links = list(dict.fromkeys(x for x in re.split(r"[\s,;]+", str(data["links"])) if x.startswith(("http://", "https://"))))[:20]
+            if not links:
+                return {"rows": [], "wait": False, "title": "Вставьте ссылки в поле выше, по одной в строке."}
+            self.probes = {link: None for link in links}
+            threading.Thread(target=self.run_probe, args=(self.probes,), daemon=True).start()
+        found = self.probes
+        ready = [row for row in found.values() if row]
+        good = sum(row["mark"] != "bad" for row in ready)
+        return {"rows": [{"url": link, **(row or {"mark": "wait", "text": "проверяю…"})} for link, row in found.items()],
+                "wait": len(ready) < len(found),
+                "title": f"Проверено {len(ready)} из {len(found)}" if len(ready) < len(found) else f"Годятся {good} из {len(found)}"}
+
+    @staticmethod
+    def run_probe(found):
+        """Разные сайты проверяются одновременно, ссылки одного сайта по очереди, с паузой."""
+        harvest, sites = _harvest_module(), {}
+        for link in found:
+            sites.setdefault(urlparse(link).netloc.lower(), []).append(link)
+
+        def check(links):
+            fetcher = harvest.Fetcher(0.5, bool(os.environ.get("NEIRO_TEST_LOCAL")), timeout=15.0)
+            for link in links:
+                try:
+                    found[link] = harvest.probe(fetcher, link)
+                except Exception as exc:
+                    found[link] = {"mark": "bad", "text": f"не получилось проверить: {type(exc).__name__}"}
+            fetcher.close()
+        for links in sites.values():
+            threading.Thread(target=check, args=(links,), daemon=True).start()
 
     def fresh_good(self, since):
         """Сколько скачанных с этого времени фото модель ставит на 8/10 и выше."""
@@ -10611,7 +10687,7 @@ def serve(app, args):
                        "/folder": panel.folder,
                        "/grid": panel.grid, "/gridsave": panel.grid_save, "/gridundo": panel.grid_undo,
                        "/best": panel.best_grid, "/bestsave": panel.best_download, "/grab": panel.grab,
-                       "/smart": panel.smart_config, "/ready": panel.ready_check, "/versus": panel.versus_step, "/mirror": panel.mirror_step, "/sitefav": panel.site_fav, "/recent": panel.recent_photos, "/sweep": panel.sweep_list, "/sweepgo": panel.sweep_go, "/recentrate": panel.recent_rate, "/topsave": panel.top_save, "/kept": panel.kept_edit, "/saved": panel.saved_photos, "/recheck": panel.recheck, "/flip": panel.flip,
+                       "/smart": panel.smart_config, "/ready": panel.ready_check, "/probe": panel.probe, "/versus": panel.versus_step, "/mirror": panel.mirror_step, "/sitefav": panel.site_fav, "/recent": panel.recent_photos, "/sweep": panel.sweep_list, "/sweepgo": panel.sweep_go, "/recentrate": panel.recent_rate, "/topsave": panel.top_save, "/kept": panel.kept_edit, "/saved": panel.saved_photos, "/recheck": panel.recheck, "/flip": panel.flip,
                        "/favtags": panel.fav_tags, "/tagfav": panel.tag_fav}
             outside = {"/site": site.show, "/sitemore": site.more, "/sitelike": site.like, "/sitestate": site.states, "/lowgrab": site.low}   # сеть: без общего замка
             actions.update(outside)

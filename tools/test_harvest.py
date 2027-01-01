@@ -992,6 +992,64 @@ class TasteGateTests(unittest.TestCase):
                 self.collect(Path(tmp), taste, workers=workers)                  # отвергнутое второй раз не смотрим
                 self.assertFalse([h for h in self.hits if h[:3] in ("/c/", "/s/", "/f/") and int(re.findall(r"\d+", h)[0]) % 2])
 
+    def test_photo_seen_on_its_preview_is_not_looked_at_twice(self):
+        class Judge(RedJudge):
+            def __init__(self):
+                super().__init__()
+                self.looks, self.borrowed = [], []
+
+            def measure(self, data):
+                self.looks.append(Image.open(io.BytesIO(data)).size)
+                return self.score(data), {"v": hash(data)}
+
+            def again(self, data, found):
+                self.borrowed.append(found)
+                return self.score(data), found[1]
+        for workers in (1, 4):
+            with self.subTest(workers=workers), tempfile.TemporaryDirectory() as tmp:
+                judge = Judge()
+                stats = self.collect(Path(tmp), H.Taste(judge, 6, 4), workers=workers)
+                self.assertEqual((stats["saved"], judge.kept, len(judge.borrowed)), (16, 16, 16))
+                self.assertEqual({size for size in judge.looks}, {(160, 175)})       # полное фото нейросеть второй раз не смотрит
+                self.assertEqual(stats["looked"], 8 + 24)                            # обложки и кадры, каждый один раз
+                self.assertEqual({found[0] for found in judge.borrowed}, {9.0})
+
+    def test_preview_that_shows_another_frame_does_not_decide_for_the_photo(self):
+        taste = H.Taste(mock.Mock(crowd=1, again=lambda data, found: (found[0], None), measure=lambda data: (1.0, None)), 6, 4)
+        rnd = random.Random(5)
+        photo = Image.new("RGB", (6, 7))
+        photo.putdata([tuple(rnd.randrange(256) for _ in range(3)) for _ in range(42)])
+        photo = photo.resize((900, 1050), Image.Resampling.BICUBIC)
+
+        def jpeg(img):
+            out = io.BytesIO()
+            img.save(out, "JPEG", quality=90)
+            return out.getvalue()
+        full, small = jpeg(photo), taste.preview(jpeg(photo.resize((180, 210))), (9.0, None))
+        self.assertEqual(taste.look(full, before=small), (True, 9.0))
+        cut = taste.preview(jpeg(photo.crop((0, 75, 900, 975)).resize((200, 200))), (9.0, None))      # обрезано в квадрат
+        other = taste.preview(jpeg(photo.rotate(180).resize((180, 210))), (9.0, None))
+        for wrong in (cut, other, None):
+            self.assertEqual(taste.look(full, before=wrong)[1], 1.0)
+        self.assertIsNone(taste.preview(jpeg(photo.resize((120, 140))), (9.0, None)))                 # мелкое: нужен второй взгляд
+        self.assertEqual(taste.reused, 1)
+
+    def test_links_are_checked_before_they_are_used(self):
+        base = self.url.split("/tag/")[0]
+        check = lambda url: H.probe(H.Fetcher(0, True, timeout=5.0), url)
+        good = check(self.url)
+        self.assertEqual(good["mark"], "warn")                # фото 640×700: из тегов берём от 800
+        self.assertIn("превью на странице 8, фото 640×700", good["text"])
+        with mock.patch.object(H, "image_size", side_effect=lambda _f, url, _p, light=False: (200, 220) if light else (1200, 1800)):
+            self.assertEqual(check(self.url)["mark"], "ok")
+        with mock.patch.object(H, "image_size", return_value=(320, 180)):
+            self.assertIn("похоже, там видео", check(self.url)["text"])
+        self.assertIn("ошибка 404", check(base + "/nope/")["text"])
+        self.assertIn("не вижу превью", check(base + "/f/0_0.jpg")["text"])
+        with mock.patch.object(H.Fetcher, "allowed", return_value=False):
+            self.assertIn("robots.txt", check(self.url)["text"])
+        self.assertEqual(H.probe(H.Fetcher(0, False), self.url)["mark"], "bad")        # домашнюю сеть не трогаем
+
     def test_search_stops_when_nothing_fits_the_taste(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(RedJudge, "score", return_value=5.0):
             stats = self.collect(Path(tmp), H.Taste(RedJudge(), 9, 4))

@@ -3865,6 +3865,33 @@ class SmartModeTests(unittest.TestCase):
         self.panel.harvest = {"proc": proc, "live": str(path), "log": str(path), **more}
         return mock.patch.object(self.panel, "harvest_running", return_value=True)
 
+    def test_counter_says_what_holds_the_speed_and_what_to_do(self):
+        def says(spent=10, saved=20, looked=100, known=0, **more):
+            live = {"started": time.time() - 600, "target": 500, "judge": [spent, 100, 600, 1],
+                    "sites": {"a.example": {"saved": saved, "looked": looked, "skipped": known}}, **more}
+            with self.running(live):
+                return self.panel.harvest_card(self.panel.harvest_numbers(), True)["text"]
+        self.assertIn("держит нейросеть телефона: смотрит до 10 фото в минуту", says(spent=590))
+        self.assertIn("держат повторы: 900", says(known=900))
+        self.assertIn("просит делать паузы (a.example)", says(slow={"a.example": 2.0}))
+        self.assertIn("ждёт фото. Добавьте ещё сайты", says())
+        self.assertIn("🚀 Быстро", says(speed="polite"))
+        self.assertNotIn("держ", says(spent=400))                 # всё загружено ровно
+        self.assertNotIn("держ", says(started=time.time() - 20))  # только начали
+
+    def test_pasted_sites_are_checked_in_the_background(self):
+        harvest = mock.Mock(probe=lambda _f, url: {"mark": "ok" if "good" in url else "bad", "text": "т"})
+        with mock.patch.object(APP, "_harvest_module", return_value=harvest):
+            got = self.panel.probe({"links": "https://good.example/tag/\nhttps://bad.example/ мусор https://good.example/tag/"})
+            self.assertEqual([r["url"] for r in got["rows"]], ["https://good.example/tag/", "https://bad.example/"])
+            for _ in range(100):
+                got = self.panel.probe({})
+                if not got["wait"]:
+                    break
+                time.sleep(0.02)
+        self.assertEqual(([r["mark"] for r in got["rows"]], got["title"]), (["ok", "bad"], "Годятся 1 из 2"))
+        self.assertIn("Вставьте ссылки", self.panel.probe({"links": ""})["title"])
+
     def test_photos_reach_the_gallery_while_the_harvest_is_still_running(self):
         panel, now = self.panel, time.time()
         with self.running({"sites": {"a": {"saved": 60}, "b": {"saved": 30}}}):
@@ -4293,6 +4320,10 @@ class SmartModeTests(unittest.TestCase):
         judge.model = mock.Mock(predict=lambda f, h: (seen.append(h in APP.PHONE_VECS) or 7.0, 0))
         self.assertEqual(judge.score(Path(path).read_bytes()), 7.0)
         self.assertEqual(seen, [True])                                # модель видела вектор этого фото
+        small = judge.measure(Path(path).read_bytes())                # кадр уже виден на превью: нейросеть второй раз не зовём
+        judge.engine.encode = mock.Mock(side_effect=AssertionError("второй просмотр"))
+        self.assertEqual(judge.again(Path(path).read_bytes(), small), small)
+        self.assertEqual(small[1]["h"], code)
         self.assertNotIn(dhash, APP.PHONE_VECS)
         judge.keep()
         judge.keep()

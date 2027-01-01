@@ -30,6 +30,7 @@ import argparse
 import threading
 import concurrent.futures
 import contextlib
+import functools
 import hashlib
 import math
 import shutil
@@ -371,6 +372,56 @@ def full_photos(fetcher, url: str, limit: int = 40, max_pages: int = 5):
         if follow and follow not in opened and urllib.parse.urlsplit(follow).path.startswith(path):
             queue.append(follow)
     return out[:limit]
+
+
+def probe(fetcher, url: str, hops: int = 1) -> dict:
+    """Годится ли ссылка для сбора: {mark: ok|warn|bad, text}. Открывает страницу, до трёх галерей, по фото из каждой и одно превью."""
+    try:
+        if not fetcher.allowed(url):
+            return {"mark": "bad", "text": "сайт запрещает программам сюда заходить (robots.txt)"}
+        began = time.monotonic()
+        html = fetcher.page(url)
+        spent = time.monotonic() - began
+        view = page_view(html or "", url)
+        tiles = [t for t in view["tiles"] if fetcher.allowed(t["url"])]
+        if len(tiles) < 4:
+            first = next((t["url"] for t in view["tags"] if fetcher.allowed(t["url"])), None)
+            if first and hops:                    # это список тегов: судим по первому
+                return probe(fetcher, first, hops - 1)
+            return {"mark": "bad", "text": "не вижу превью: сайт рисует их скриптом, требует вход или это не страница с фото"}
+        size = (0, 0)
+        for tile in tiles[:3]:
+            shots = [([tile["url"]], url)] if tile["kind"] == "photo" else [
+                row[:2] for row in full_photos(fetcher, tile["url"], limit=1, max_pages=1)]
+            for address, page in [(a, page) for addresses, page in shots for a in addresses[:2]]:
+                if fetcher.allowed(address):
+                    size = max(size, image_size(fetcher, address, page), key=min)
+            if min(size) >= 800:
+                break
+        thumb = tiles[0]["src"]
+        small = image_size(fetcher, thumb, url, light=True) if thumb and fetcher.allowed(thumb) else (0, 0)
+    except urllib.error.HTTPError as exc:
+        return {"mark": "bad", "text": f"сайт не пускает программы (ошибка {exc.code})" if exc.code in (401, 403, 429, 503)
+                else f"страница не открылась (ошибка {exc.code})"}
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return {"mark": "bad", "text": f"не открылся: {str(getattr(exc, 'reason', exc))[:80]}"}
+    if min(size) < 500:
+        return {"mark": "bad", "text": f"превью {len(tiles)}, но крупных фото за ними не нашёл"
+                + (f" (самое большое {size[0]}×{size[1]})" if min(size) else "") + ": похоже, там видео или нужен вход"}
+    text = f"превью на странице {len(tiles)}, фото {size[0]}×{size[1]}, отвечает за {spent:.1f} с"
+    if min(size) < 800:
+        return {"mark": "warn", "text": text + ". Фото мельче 800 точек: из тегов такие не беру"}
+    if min(small) < Taste.CLEAR:
+        return {"mark": "ok", "text": text + ". Превью мелкие, отбор будет медленнее"}
+    return {"mark": "ok", "text": text}
+
+
+def image_size(fetcher, url, page, light=False):
+    try:
+        with Image.open(io.BytesIO(fetcher.image(url, page, light=light)[0])) as img:
+            return img.size
+    except Exception:
+        return 0, 0
 
 
 # ───────────────────────────── сетевое ─────────────────────────────
@@ -871,6 +922,8 @@ class Taste:
     # Доля скачанного, которую берём на пробу чуть ниже порога (до 1 балла). Без проб модель видит только то, в чём и так
     # уверена, и за неделю глупеет: проверено на 32 вкусах, 🔥 в топе 35% без проб и 42% с ними за те же 6 дней.
     TRY, TRY_BAND, TRY_START = 0.3, 1.0, 5
+    CLEAR = 150                          # короткая сторона превью, с которой нейросеть судит по нему не хуже, чем по полному фото:
+    # 228 настоящих фото, оценки 14 человек: 80,5% против 80,8% и 80,9% против 81,0% (две похожие нейросети)
     EARLY = 1                            # сколько картинок ждёт просмотра наперёд сверх тех, что модель уже смотрит
 
     def __init__(self, judge, gate: float, floor: float, rejected=None):
@@ -880,6 +933,7 @@ class Taste:
         self.crowd = max(1, getattr(judge, "crowd", 1))      # сколько фото нейросеть смотрит одновременно
         self.turn, self.free, self.urgent = threading.Condition(), self.crowd, 0
         self.pool, self.early = None, {}
+        self.reused = 0                      # сколько фото обошлось без второго просмотра
         self.spent, self.count = 0.0, 0      # сколько секунд смотрела модель и сколько картинок
 
     @classmethod
@@ -921,7 +975,7 @@ class Taste:
                     self.count += 1
 
     def warm(self, data, slack=0.0, good=None, alive=None):
-        """Посмотреть заранее, пока основной поток занят сетью. good() — картинка подходит: можно качать дальше."""
+        """Посмотреть заранее, пока основной поток занят сетью. good(найденное) — картинка подходит: можно качать дальше."""
         with self.guard:
             key = hashlib.sha1(data).digest()
             room = self.crowd * 3 if self.crowd > 1 else 1 + self.EARLY       # смотрит несколько: запас больше
@@ -937,7 +991,7 @@ class Taste:
                     return None                # эту галерею уже бросили: время нейросети не тратим
                 found = self._score(data)
                 if good is not None and found[0] >= self.gate - slack:
-                    good()                     # до ответа: иначе основной поток начнёт качать то же самое сам
+                    good(found)                # до ответа: иначе основной поток начнёт качать то же самое сам
                 return found
             self.early[key] = self.pool.submit(job)
 
@@ -948,16 +1002,46 @@ class Taste:
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
 
-    def look(self, data: bytes, slack: float = 0.0):
-        """(брать ли, балл). Не удалось оценить: берём, пусть решает человек."""
+    def preview(self, data, found):
+        """Превью, которое нейросеть уже посмотрела: {кадр, найденное} или None, если оно слишком мелкое."""
+        if Image is None or not hasattr(self.judge, "again"):
+            return None
+        try:
+            with Image.open(io.BytesIO(data)) as img:
+                return {"shape": img.width / img.height, "hash": gallery_hash(img), "found": found} if min(img.size) >= self.CLEAR else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def same(data, before):
+        """Полное фото показывает то же, что превью: не обрезано и не подменено. Второй просмотр ничего не добавит."""
+        if not before:
+            return False
+        try:
+            with Image.open(io.BytesIO(data)) as img:
+                return (abs(img.width / img.height / before["shape"] - 1) <= 0.03
+                        and bin(gallery_hash(img) ^ before["hash"]).count("1") <= KNOWN_LIMIT)
+        except Exception:
+            return False
+
+    def look(self, data: bytes, slack: float = 0.0, before=None):
+        """(брать ли, балл). Не удалось оценить: берём, пусть решает человек. before: что нейросеть увидела на превью этого кадра."""
         with self.guard:
             ready = self.early.pop(hashlib.sha1(data).digest(), None)
         try:
+            if ready is None and self.same(data, before):
+                score, self.mine.last = self.judge.again(data, before["found"])
+                with self.lock:
+                    self.reused += 1
+                return self.verdict(score, slack)
             # запас большой, а эта картинка ещё не начата: смотрим сами, не дожидаясь остальных
             found = ready.result() if ready is not None and not (self.crowd > 1 and ready.cancel()) else None
             score, self.mine.last = found or self._score(data, urgent=True)
         except Exception:
             return True, None
+        return self.verdict(score, slack)
+
+    def verdict(self, score, slack=0.0):
         if slack:                              # превью: решает полное фото, здесь отсекаем только явно слабое
             return score >= self.gate - slack, score
         with self.lock:
@@ -1429,6 +1513,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     saved_in: dict[str, int] = {}             # галерея → сколько из неё взяли
     bad_run: dict[str, int] = {}              # галерея → сколько кадров подряд не понравилось
     cover_score: dict[str, float] = {}
+    previews: dict[str, dict | None] = {}     # фото или страница кадра → что нейросеть увидела на его превью
     suspect: set[str] = set()                 # галереи, где уже встретился дубль
     site_tags: dict[str, str] = {}
 
@@ -1447,24 +1532,28 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
         """Превью пришло: модель смотрит его заранее, а понравившееся сразу начинает качаться."""
         root = gallery_root.get(target_url) or gallery_root.get(page, "")
 
-        def good():
+        def good(data, found):
+            previews[target_url] = taste.preview(data, found)
             if root in suspect and not saved_in.get(root) or root in dry_galleries or not fetcher.allowed(target_url):
                 return                        # похоже, эта галерея у вас уже есть: наперёд не качаем
             if target_url in gallery_root:        # страница: галерея или кадр
                 fetcher.prefetch_page(target_url, viewer_images(target_url) if target_url in viewer_urls else None)
             else:
-                fetcher.prefetch_image(target_url, page, room=4, then=glance_full)
+                fetcher.prefetch_image(target_url, page, room=4, then=glance_full(target_url))
 
         def then(data):
             if known_photo(data):
                 suspect.add(root)
             else:
-                taste.warm(data, slack, None if only_look else good, lambda: root not in dry_galleries)
+                taste.warm(data, slack, None if only_look else functools.partial(good, data), lambda: root not in dry_galleries)
         return then
 
-    def glance_full(data):
-        if not known_photo(data):
-            taste.warm(data)
+    def glance_full(key):
+        """Пришло полное фото: смотрим заранее, но только если нейросеть не видела этот кадр на превью. key: фото или его страница."""
+        def then(data):
+            if not known_photo(data) and not taste.same(data, previews.get(key)):
+                taste.warm(data)
+        return then
 
     def known_photo(data):
         try:
@@ -1528,6 +1617,8 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
         good, score = taste.look(data, slack)
         if score is not None:
             cover_score[url] = score
+            if good and url not in post_urls:
+                previews[url] = taste.preview(data, (score, getattr(taste.mine, "last", None)))
         if not good:
             seen.add(url, "taste", score, near=score >= taste.gate - slack - 1)
             cover = url in post_urls
@@ -1703,7 +1794,8 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                 for image, ahead, light in coming[:fetcher.workers * 2]:
                     if fetcher.allowed(ahead):
                         fetcher.prefetch_image(ahead, page_url, light=light, then=None if not taste else
-                                               glance(image, taste.THUMB_SLACK, page_url) if light else glance_full)
+                                               glance(image, taste.THUMB_SLACK, page_url) if light else
+                                               glance_full(page_url if page_url in viewer_urls else image))
             root_here = gallery_root.get(page_url, "")
             attempts = 0
             for _priority, raw in candidates:
@@ -1747,9 +1839,13 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                     settled.add(image_url)
                     continue
                 refused_before, dups_before = stats["refused"], stats["duplicates"]
+                seen_as = page_url if page_url in viewer_urls else image_url
                 result = save_image(fetcher, image_url, page_url, out_dir, manifest,
                                     domain, min_side, min_bytes, stats, smart,
-                                    tags=cur_tags, source_tags=cur_src, shared=shared, taste=taste, seen=seen)
+                                    tags=cur_tags, source_tags=cur_src, shared=shared, taste=taste, seen=seen,
+                                    before=previews.get(seen_as))
+                if seen_as == image_url:
+                    previews.pop(seen_as, None)        # только теперь: загрузка наперёд тоже смотрит сюда
                 if stats["refused"] > refused_before:
                     note_bad(root_here)
                 if stats["duplicates"] > dups_before:
@@ -1977,7 +2073,7 @@ def _keep_best(out_dir, manifest, keep, stats, log, since=0.0):
 
 
 def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_bytes, stats,
-               smart=False, tags=None, source_tags=None, shared=None, taste=None, seen=None):
+               smart=False, tags=None, source_tags=None, shared=None, taste=None, seen=None, before=None):
     remember = seen.add if seen is not None else lambda *_, **_k: None
     try:
         data, kind = fetcher.image(url, page_url)
@@ -2047,8 +2143,8 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
             return None
     score = None
     if taste is not None:                          # главный вопрос: понравится ли вам. Нет: файл не сохраняем
-        stats["looked"] += 1
-        good, score = taste.look(data)
+        stats["looked"] += not before                      # кадр уже посчитан по превью
+        good, score = taste.look(data, before=before)
         if not good:
             remember(url, "taste", score, near=score >= taste.gate - 1)
             taste.reject(data, url, page_url, score, "photo")
@@ -2340,7 +2436,7 @@ def main(argv=None) -> int:
         with lock:
             live["asked"], live["slow"] = shared.pace.asked, shared.pace.slowed()
             if taste:                              # что тормозит: нейросеть или сайт
-                live["judge"] = [round(taste.spent, 1), taste.count, round(time.time() - live["started"], 1), taste.crowd]
+                live["judge"] = [round(taste.spent, 1), taste.count, round(time.time() - live["started"], 1), taste.crowd, taste.reused]
             data = json.dumps(live, ensure_ascii=False)
         try:
             tmp = Path(args.stats).with_suffix(".tmp")
