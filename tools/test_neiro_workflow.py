@@ -4084,13 +4084,80 @@ class SmartModeTests(unittest.TestCase):
         self.assertEqual(panel.kept_edit({"ids": [weak, second, *rest]})["done"], 2)        # остальные хорошие
         self.assertEqual(count(), before + 3)
         self.assertTrue(all(Path(p).is_file() for p in pool.values()))                      # оригиналы на месте
-        self.assertEqual(panel.recent_photos({"kind": "auto"})["total"], 2)
-        self.assertEqual(panel.kept_edit({"ids": rest})["done"], 0)
+        got = panel.recent_photos({"kind": "auto"})                # оценённое лежит в папке, но второй раз не показывается
+        self.assertEqual((got["total"], got["rated"], got["items"]), (2, 2, []))
+        self.assertIn("Здесь всё оценено: 2 фото", got["note"])
+        shown = panel.recent_photos({"kind": "mine"})["items"]
+        mine = {f"{panel.recent_items[x['id']]['dhash']:016x}": x for x in shown}
+        liked, hated = mine[codes[0]], mine[codes[2]]
+        self.assertEqual((liked["mine"], hated["mine"]), ("like", "bad"))
+        self.assertEqual(panel.recent_rate({"id": hated["id"], "answer": "like"})["msg"], "Вернул в папку.")
+        self.assertEqual(inside(), 3)                              # правка в «Моих оценках» правит и папку
+        self.assertEqual(panel.recent_rate({"id": liked["id"], "answer": "bad"})["msg"], "Убрал из папки.")
+        self.assertEqual(inside(), 2)
+        for x, answer in ((hated, "bad"), (liked, "like")):
+            panel.recent_rate({"id": x["id"], "answer": answer})
+        self.assertEqual(inside(), 2)
+        self.assertEqual(panel.kept_edit({"ids": [x["id"] for x in shown]})["done"], 0)
         shutil.copy(pool[codes[0]], best / "Авто" / f"2026-12-05_01_{codes[0]}_y.jpg")      # 👎 в другом разделе
         with store.db:
             store.db.execute("UPDATE ratings SET score=1 WHERE dhash=?", (codes[0],))
         panel.auto_gather()
         self.assertEqual(inside(), 1)
+
+    def test_score_buttons_and_order_work_in_every_list(self):
+        panel, store = self.panel, self.app.store
+        panel.start("scores")
+        rated = {r[0] for r in store.db.execute("SELECT dhash FROM ratings")}
+        paths = [p for p, h in store.db.execute("SELECT path,dhash FROM photos ORDER BY path") if h not in rated]
+        marks = [9.6, 9.0, 8.96, 8.2, 7.4, 5.0, 4.9, 1.2]
+        panel.scores = dict.fromkeys(panel.scores, (2.0, 0.0))
+        panel.scores = {p: (v, 0.0) for p, v in zip(paths, marks)}
+        seen = lambda kind, **more: [x["score"] for x in panel.recent_photos({"kind": kind, **more})["items"]]
+        panel.smart_settings({"strict": 0, "variety": 0, "gate": 6})
+        del panel.model.d["gold"]
+        folder = self.app.best_dir / "Авто"
+        folder.mkdir(parents=True)
+        code = dict(store.db.execute("SELECT path,dhash FROM photos"))
+        for n, p in enumerate(paths[:len(marks)]):
+            shutil.copy(p, folder / f"{n:02}_{code[p][:6]}_x.jpg")
+        store.put("auto_picked", [code[p] for p in paths])
+        with mock.patch.multiple(APP, MIN_BEST_QUALITY=-1), mock.patch.object(APP, "odds", lambda _m, score: score / 10):
+            panel.smart_settings({"strict": 80})
+            best = [9.6, 9.0, 9.0, 8.2]
+            self.assertEqual(seen("top"), best)                                     # строгость 80%
+            self.assertEqual(seen("top", order="low"), best[::-1])
+            self.assertEqual(seen("top", band="7-8"), [7.4])                        # баллы выбраны: строгость не мешает
+            self.assertEqual(seen("top", band="0-5", order="low"), [1.2, 4.9])
+            got = panel.recent_photos({"kind": "top", "band": "9-11"})
+            self.assertEqual([x["score"] for x in got["items"]], best[:3])          # 8.96 на фото написано «9»: там и ищут
+            self.assertEqual({b["name"]: b["n"] for b in got["bands"]}, {"9–10": 3, "8–9": 1, "7–8": 1, "5–7": 1, "ниже 5": 2})
+            self.assertEqual(got["first"], "🏆 Топ · 4")
+            self.assertFalse(any(i.get("sure") for i in panel.recent_items.values()))
+            self.assertEqual(seen("", order="best"), [9.6, 9.0, 9.0, 8.2, 7.4])     # «Новые»: от 6 баллов
+            self.assertEqual(seen("", order="low"), [7.4, 8.2, 9.0, 9.0, 9.6])
+            self.assertEqual(seen("", band="0-5", order="best"), [4.9, 1.2])
+            self.assertEqual(panel.recent_photos({"kind": ""})["first"], "Удачные · 5")
+            self.assertEqual(seen("auto"), [1.2, 4.9, 5.0, 7.4, 8.2, 9.0, 9.0, 9.6])
+            self.assertEqual(seen("auto", order="best", band="9-11"), [9.6, 9.0, 9.0])
+            self.assertEqual(seen("top", band="мусор"), best)
+            panel.scores = {p: (9.5, 0.0) for p in paths[:3]}
+            self.assertIn("ничего не осталось", panel.recent_photos({"kind": "top", "band": "5-7"})["note"])
+            self.assertIn("С такими баллами", panel.recent_photos({"kind": "auto", "band": "5-7"})["note"])
+
+    def test_my_ratings_can_be_filtered_by_mark(self):
+        panel, db = self.panel, self.app.store.db
+        every = panel.recent_photos({"kind": "mine"})
+        count = {b["key"]: b["n"] for b in every["bands"]}
+        self.assertEqual(sum(count.values()), db.execute("SELECT COUNT(DISTINCT dhash) FROM ratings").fetchone()[0])
+        for key in ("like", "bad"):
+            got = panel.recent_photos({"kind": "mine", "band": key})
+            self.assertEqual({x["mine"] for x in got["items"]}, {key})
+            seen, at = len(got["items"]), got["next"]
+            while at is not None:
+                got = panel.recent_photos({"kind": "mine", "band": key, "from": at})
+                seen, at = seen + len(got["items"]), got["next"]
+            self.assertEqual(seen, count[key])
 
     def test_model_of_an_older_version_is_retrained_once(self):
         self.panel.start("scores")
