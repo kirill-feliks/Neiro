@@ -211,6 +211,21 @@ class FolderViewTests(unittest.TestCase):
                 value = rnd.getrandbits(64)
             self.assertEqual(index.near(value), APP.is_dup(value, base))
 
+    def test_duplicate_search_in_one_batch_gives_the_same_answers(self):
+        rnd = random.Random(6)
+        base = [rnd.getrandbits(64) for _ in range(400)] + [0, 2 ** 64 - 1] + [rnd.getrandbits(18) for _ in range(300)]
+        asked = [rnd.getrandbits(64) for _ in range(500)]
+        for _ in range(3000):
+            value = rnd.choice(base)
+            for _ in range(rnd.randint(0, 9)):
+                value ^= 1 << rnd.randrange(64)
+            asked.append(value)
+        index = APP.HashIndex(base)
+        got = index.near_many(asked)
+        self.assertEqual(got, [index.near(v) for v in asked])
+        self.assertTrue(any(got) and not all(got))
+        self.assertEqual((APP.HashIndex().near_many([1, 2]), index.near_many([])), ([False, False], []))
+
 
 # ───────────────────────────── оценки ──────────────────────────────────────
 class RatingSafetyTests(unittest.TestCase):
@@ -1430,6 +1445,52 @@ class RealPredictionsTests(unittest.TestCase):
         cached = {v[0] for v in (self.app.store.get("scores") or {}).get("s", {}).values()}
         self.assertGreater(len(cached), 2)
 
+    @unittest.skipIf(_np is None, "нужен numpy")
+    def test_ready_scores_survive_new_ratings_and_only_newly_seen_photos_are_scored_again(self):
+        self.model.d["emb2"] = {"share": 0.0}                  # модель со «зрением»: её баллы от новых оценок не меняются
+        counted = []
+
+        def score():
+            counted.clear()
+            real = APP.apply_model
+            with silence(), mock.patch.object(APP, "apply_model", side_effect=lambda m, i: (counted.append(i["dhash"]), real(m, i))), \
+                    mock.patch.object(APP, "vision_profile", side_effect=AssertionError("старый ранжировщик не нужен")):
+                return APP.score_all(self.app, self.model)
+        store = self.app.store
+        try:
+            items = score()
+            self.assertEqual(len(counted), len(items))
+            with store.db:
+                store.db.execute("UPDATE ratings SET ts=ts+1000")
+            score()
+            self.assertEqual(counted, [])
+            seen = items[0]["dhash"]
+            with store.db:
+                store.db.execute("INSERT INTO phone_vectors VALUES(?,?,?)", (
+                    f"{seen:016x}", _np.ones(512, dtype="float16").tobytes(), APP.VisionEngine.MODEL_ID))
+            score()
+            self.assertEqual(set(counted), {seen})
+            score()
+            self.assertEqual(counted, [])
+            other = next(i for i in items if Path(i["path"]).parent != Path(items[0]["path"]).parent)
+            with store.db:                                     # посмотрели два фото, но выбрана папка только с одним
+                store.db.executemany("INSERT OR REPLACE INTO phone_vectors VALUES(?,?,?)", [
+                    (f"{h:016x}", _np.ones(512, dtype="float16").tobytes(), APP.VisionEngine.MODEL_ID)
+                    for h in (seen, other["dhash"])])
+            with mock.patch.object(APP, "candidates", return_value=[{k: items[0][k] for k in ("path", "key", "blob", "dhash", "w", "h")}]):
+                score()
+            self.assertEqual(set(counted), {seen})
+            score()
+            self.assertEqual(set(counted), {other["dhash"]})   # второе пересчитано, а не осталось со старым баллом
+            score()
+            self.assertEqual(counted, [])
+            with store.db:                                     # векторы удалили: чему верить, неизвестно
+                store.db.execute("DELETE FROM phone_vectors")
+            score()
+            self.assertEqual(len(counted), len(items))
+        finally:
+            PhoneVectorTests.reset()
+
     def test_old_constant_cache_is_not_trusted(self):
         self.assertGreaterEqual(APP.SCORE_VERSION, 3)
         self.app.store.put("scores", {"stamp": self.model.d.get("stamp"), "sv": 2,
@@ -2492,6 +2553,27 @@ class GoldJudgeTests(unittest.TestCase):
         self.assertEqual(fill, sorted(fill, reverse=True))
         self.assertIn("P@10", " ".join(APP.check_lines({"pairs": 0.9, "top": top})))
         self.assertIsNone(APP.top_check({}, self.samples[:100], y[:100], blind[:100], [0] * 100))
+
+    def test_being_a_reference_photo_gives_no_hint_about_the_answer(self):
+        """Лайков среди образцов больше, чем среди всех фото: образцы из проверяемого фолда молчат."""
+        import numpy as np
+        r = np.random.default_rng(3)
+        X = r.normal(size=(300, 12)).astype(np.float32)
+        y, fold, marks = np.where(X[:, 0] > 0, 9.0, 1.0), np.arange(300) % 5, np.arange(0, 300, 2)
+        for part in range(5):
+            own = marks[fold[marks] != part]
+            full, clean = (APP.kernel_blind(*APP.head_rows(X, X.mean(0), m, 2.0), m, y, np.ones(300), fold, range(5), (1.0,))[1.0]
+                           for m in (marks, own))
+            self.assertLess(np.abs(full - clean)[fold == part].max(), 1e-6)
+
+    def test_judge_changes_its_mind_when_the_network_sees_the_photo(self):
+        with mock.patch.object(APP, "GOLD_MIN", 40):
+            model = APP.Model({"nets": [], "gold": APP.gold_fit(self.samples)})
+        known = self.samples[0][3]
+        vec = APP.EMB_VECS.pop(known)
+        self.assertEqual(model.gold(known), 0.0)
+        APP.EMB_VECS[known] = vec
+        self.assertNotEqual(model.gold(known), 0.0)
 
     def test_too_few_gold_photos_do_not_make_a_judge(self):
         with mock.patch.object(APP, "GOLD_MIN", 5000):
@@ -4588,6 +4670,65 @@ class GradientTreesTests(unittest.TestCase):
         liked = [v for v, lab in zip(APP.gb_logits(model, feats), y) if lab > 5]
         disliked = [v for v, lab in zip(APP.gb_logits(model, feats), y) if lab < 5]
         self.assertGreater(sum(liked) / len(liked), sum(disliked) / len(disliked))
+
+    @unittest.skipIf(_np is None, "нужен numpy")
+    def test_fast_maths_repeats_the_plain_python_answers(self):
+        samples = self.synthetic(260, lambda f: f[0] + 0.5 * f[1] > 0.8)
+        y, wt, folds = [s[1] for s in samples], [1.0 + (i % 3) for i in range(260)], [i % 5 for i in range(260)]
+        table = _np.asarray([[v - 0.5 for v in s[0]] for s in samples])
+        rows = table.tolist()
+        lams = (10.0, 30.0, 100.0)
+        fast, slow = (f(z, y, wt, folds, [0, 1, 2, 3, 4], lams) for f, z in ((APP.ridge_table, table), (APP.ridge_plain, rows)))
+        self.assertEqual(fast[0], slow[0])
+        self.assertLess(max(abs(a - b) for a, b in zip(fast[1], slow[1])), 1e-6)
+        self.assertLess(max(abs(a - b) for a, b in zip([*fast[2], fast[3]], [*slow[2], slow[3]])), 1e-6)
+        rel = APP.relevance(rows, y, wt)
+        self.assertLess(max(abs(a - b) for a, b in zip(APP.relevance(table, y, wt), rel)), 1e-9)
+        memory = [(r, t, w) for r, t, w in zip(rows[:100], y, wt)]
+        near = APP.knn_many(table[100:150], tuple(_np.asarray(c) for c in zip(*memory)))
+        self.assertLess(max(abs(a - APP.knn_predict(r, memory)) for a, r in zip(near, rows[100:150])), 1e-9)
+        net = APP.Net(len(rows[0]), seed=3)
+        self.assertLess(max(abs(a - net.predict(r)) for a, r in zip(net.many(table[:20]), rows)), 1e-9)
+
+    def test_work_on_several_cores_survives_a_killed_helper(self):
+        here = os.getpid()
+
+        def job(n):
+            if n == 1 and os.getpid() != here:
+                os.kill(os.getpid(), 9)                       # система остановила помощника на полпути
+            return n * n, os.getpid()
+        with mock.patch.object(os, "sched_getaffinity", return_value=set(range(8)), create=True):
+            self.addCleanup(APP.HELPERS.update, off=False)
+            got = APP.spread([lambda n=n: job(n) for n in range(7)])
+        self.assertEqual([value for value, _pid in got], [n * n for n in range(7)])
+        self.assertGreater(len({pid for _value, pid in got}), 1)      # остальное посчитали помощники
+        self.assertEqual(APP.spread([lambda: 5], True), [5])
+        self.assertTrue(APP.HELPERS["off"])                        # больше не рискуем
+        with mock.patch.object(os, "fork", side_effect=AssertionError("помощники выключены")):
+            self.assertEqual(APP.spread([lambda n=n: n for n in range(7)]), list(range(7)))
+
+    @unittest.skipIf(_np is None, "нужен numpy")
+    def test_number_of_threads_is_measured_once_and_only_before_numpy_starts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = APP.Store(Path(tmp) / "c.db")
+            clean = {k: v for k, v in os.environ.items() if k not in APP.THREAD_VARS}
+            without = {k: v for k, v in sys.modules.items() if k != "numpy"}
+            speeds = {"1": "0.9", "2": "0.41", "3": "0.4", "4": "0.5"}
+
+            def measure(_command, env=None, **_kw):
+                return SimpleNamespace(stdout=speeds[env["OPENBLAS_NUM_THREADS"]])
+            with mock.patch.dict(os.environ, clean, clear=True), mock.patch.object(APP, "free_cores", return_value=4), \
+                    mock.patch.object(APP.subprocess, "run", side_effect=measure) as run:
+                APP.tune_threads(store)                            # numpy уже загружен: поздно
+                self.assertEqual(run.call_count, 0)
+                with mock.patch.dict(sys.modules, without, clear=True):
+                    APP.tune_threads(store)
+                    self.assertEqual((run.call_count, os.environ["OPENBLAS_NUM_THREADS"]), (4, "2"))   # почти так же быстро и легче
+                    for name in APP.THREAD_VARS:
+                        del os.environ[name]
+                    APP.tune_threads(store)
+                    self.assertEqual((run.call_count, os.environ["OMP_NUM_THREADS"]), (4, "2"))
+            store.db.close()
 
     def test_pure_noise_does_not_break_training_or_give_wild_scores(self):
         rnd = random.Random(7)

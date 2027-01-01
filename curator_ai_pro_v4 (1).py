@@ -24,6 +24,7 @@ import base64
 import bisect
 import contextlib
 import copy
+import functools
 import hashlib
 import heapq
 import html
@@ -32,9 +33,11 @@ import itertools
 import json
 import math
 import os
+import pickle
 import random
 import secrets
 import re
+import select
 import shutil
 import signal
 import sqlite3
@@ -76,7 +79,7 @@ IGNORED_SCORE, IGNORED_WEIGHT = 3.0, 0.3      # увидели в «Лучших
 LIKE_LINE = 5.5                # граница «нравится» для метрики точности
 DUP_DISTANCE = 6               # сколько бит dhash могут отличаться у дубля
 MIN_RATINGS = 12               # минимум оценок для первой модели
-MAX_TRAIN = 15000              # потолок полного обучения: все ваши оценки (на телефоне ~12–15 мин)
+MAX_TRAIN = 15000              # потолок полного обучения: все ваши оценки
 MAX_TRAIN_QUICK = 2500         # быстрое обучение: равномерная выборка из ВСЕХ оценок
 KNN_MEMORY = 500               # сколько оценок помнит «сосед»
 COACH_TEACH, COACH_BEST = 100, 30   # шаги цикла «Тренера»: оценки в 🎓 и проверки в ⭐
@@ -95,7 +98,7 @@ MIN_BEST_QUALITY = 4.0         # ниже — технический брак, �
 BROWSE_MODES = ("v_all", "v_liked", "v_disliked")   # режимы просмотра с кнопками «Назад/Дальше»
 IMPORT_BATCH = 300             # сколько фото из выбранной папки добавлять за один раз
 PHONE_VEC_SECONDS = 600        # векторы на телефоне: одна порция, потом очередь отдаётся обучению
-MODEL_REV = 3                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
+MODEL_REV = 4                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
 SMART_TICK = 15                # «Умный режим»: как часто решать, что делать дальше, сек
 SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1}   # настройки поиска
 SMART_TAG_REST = 3 * 86400     # недавно собранный тег отдыхает, пока есть другие
@@ -104,7 +107,9 @@ HARD_SHARE, HARD_MIN = 0.2, 60 # анти-якорь: доля неудачны�
 HARD_PULL = 0.5                # сила анти-якоря; с 1.4 уже вредит. При обучении проверяется на ваших оценках и отключается, если не помог
 BEST_GRID_TOP = 10             # сетка «Выбрать и скачать»: только верхние 10% рейтинга
 NEAR_K = 5                     # модели, обученные раньше: сколько ближайших лайков смотреть
-KERN_MARKS = 2500              # «островки вкуса»: с какими оценёнными фото сравнивать каждое новое
+KERN_PROBE = 800               # по скольким из них подбираются настройки: быстрее в десятки раз, а выбор почти тот же
+KERN_TRIAL = 2500              # сколько их при проверке вслепую
+KERN_MARKS = 4000              # «островки вкуса»: с какими оценёнными фото сравнивать каждое новое. С 2500 до 4000: +0,3 пункта
 CONFLICTS, CONFLICT_SIMILAR = 30, 0.97   # сколько спорных пар показать и насколько похожими они должны быть
 SUSPECTS = 60                  # сколько подозрительных оценок предлагать перепроверить
 TAG_HELP = 0.35                # фото видела нейросеть: теги только подсказывают (поправка втрое меньше)
@@ -260,6 +265,8 @@ CREATE TABLE IF NOT EXISTS photos(
     path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, ver INTEGER,
     feats BLOB, dhash TEXT, w INTEGER, h INTEGER, err TEXT);
 CREATE INDEX IF NOT EXISTS photos_key ON photos(size, mtime);
+CREATE INDEX IF NOT EXISTS photos_ready ON photos(path, ver) WHERE feats IS NOT NULL AND ver>0;
+CREATE INDEX IF NOT EXISTS photos_broken ON photos(path) WHERE feats IS NULL;
 CREATE TABLE IF NOT EXISTS ratings(
     fkey TEXT PRIMARY KEY, dhash TEXT, path TEXT, score REAL, feats BLOB,
     session INTEGER, ts REAL, pred REAL, origin TEXT, ver INTEGER);
@@ -333,9 +340,12 @@ def legacy_file_key(size, mtime):
 
 def file_key(size, mtime, path=None):
     """Path-aware identity; legacy keys remain readable without migration."""
-    if path is None:
-        return legacy_file_key(size, mtime)
-    normalized = os.path.normcase(os.path.abspath(os.fspath(path)))
+    return legacy_file_key(size, mtime) if path is None else _path_key(int(size), int(mtime), os.fspath(path))
+
+
+@functools.lru_cache(maxsize=200_000)     # ключи всей галереи нужны при каждом нажатии: считаем один раз
+def _path_key(size, mtime, path):
+    normalized = os.path.normcase(os.path.abspath(path))
     payload = f"{normalized}\\0{int(size)}\\0{int(mtime)}".encode(
         "utf-8", "surrogatepass")
     return "v2:" + hashlib.blake2b(payload, digest_size=16).hexdigest()
@@ -365,8 +375,12 @@ def dhash(gray):
     return f"{bits:016x}"
 
 
-def hamming(a, b):
-    return bin(a ^ b).count("1")
+if hasattr(int, "bit_count"):                 # Python 3.10+: вдвое быстрее
+    def hamming(a, b):
+        return (a ^ b).bit_count()
+else:
+    def hamming(a, b):
+        return bin(a ^ b).count("1")
 
 
 def percentile(hist, total, q):
@@ -612,6 +626,12 @@ def gram(rows, targets, weights):
 
 def relevance(rows, targets, weights):
     """Насколько каждый признак связан с вашими оценками (модуль корреляции)."""
+    if hasattr(rows, "shape"):                # таблица numpy: то же самое, но сразу
+        import numpy as np
+        w, y = np.asarray(weights, dtype=np.float64), np.asarray(targets, dtype=np.float64)
+        dx, dy = rows - w @ rows / w.sum(), y - w @ y / w.sum()
+        spread_x, spread_y = np.maximum(w @ dx ** 2, 1e-9), max(float(w @ dy ** 2), 1e-9)
+        return (np.abs((w * dy) @ dx) / np.sqrt(spread_x * spread_y)).tolist()
     total = sum(weights)
     my = dot(weights, targets) / total
     dy = [y - my for y in targets]
@@ -642,6 +662,11 @@ class Net:
     def predict(self, x):
         h = [math.tanh(dot(row, x)) for row in self.w]
         return self.b + dot(self.v, h) + dot(self.skip, x)
+
+    def many(self, rows):
+        """То же, что predict, для таблицы numpy."""
+        import numpy as np
+        return self.b + np.tanh(rows @ np.asarray(self.w).T) @ np.asarray(self.v) + rows @ np.asarray(self.skip)
 
     def fit(self, rows, targets, weights, epochs, seed):
         rnd = random.Random(seed)
@@ -711,6 +736,17 @@ def knn_predict(x, memory, k=9):
     return num / den
 
 
+def knn_many(rows, memory, k=9):
+    """То же, что knn_predict, для таблицы numpy. Память: (признаки, оценки, веса) массивами."""
+    import numpy as np
+    known, y, w = memory
+    gaps = np.maximum((rows ** 2).sum(1)[:, None] + (known ** 2).sum(1)[None, :] - 2 * rows @ known.T, 0.0)
+    k = min(k, len(known))
+    close = np.argpartition(gaps, k - 1, axis=1)[:, :k]
+    pull = w[close] / (np.take_along_axis(gaps, close, 1) + 0.25)
+    return (pull * y[close]).sum(1) / pull.sum(1)
+
+
 class GBoost:
     """Небольшой бустинг по решающим деревьям: ловит сочетания признаков, которые линейная часть не видит.
 
@@ -748,42 +784,52 @@ class GBoost:
             hess = np.maximum(prob * (1 - prob), 1e-6) * w
             rows = np.flatnonzero(rng.random(n) < self.rowsample)
             cols = np.sort(rng.choice(d, max(8, int(d * self.colsample)), replace=False))
+            wide = len(cols)
             sub, gs, hs = B[np.ix_(rows, cols)], grad[rows], hess[rows]
-            place = sub + np.arange(len(cols), dtype=np.int64) * nbins
-            node = np.zeros(len(rows), dtype=np.int32)
+            place = sub + np.arange(wide, dtype=np.int64) * nbins
+            node = np.zeros(len(rows), dtype=np.int64)
             feat = np.full(slots, -1, dtype=np.int32)
             thr = np.zeros(slots, dtype=np.int32)
+
+            def histogram(who, group, groups):
+                """Суммы [градиент, вес, число фото] по ячейкам признаков для каждой группы фото."""
+                size = groups * wide * nbins
+                flat = (place[who] + (group * (wide * nbins))[:, None]).ravel()
+                return np.stack([np.bincount(flat, weights=np.repeat(gs[who], wide), minlength=size),
+                                 np.bincount(flat, weights=np.repeat(hs[who], wide), minlength=size),
+                                 np.bincount(flat, minlength=size)]).reshape(3, groups, wide, nbins)
+
+            alive, hist = np.zeros(1, dtype=np.int64), histogram(np.arange(len(rows)), node, 1)
             for level in range(depth):
-                first, count = 2 ** level - 1, 2 ** level
-                local = node - first
-                active = (local >= 0) & (local < count)
-                if not active.any():
-                    break
-                everyone = active.all()
-                flat = ((place if everyone else place[active])
-                        + (local if everyone else local[active])[:, None] * (len(cols) * nbins)).ravel()
-                size = count * len(cols) * nbins
-                g_hist = np.bincount(flat, weights=np.repeat(gs[active], len(cols)),
-                                     minlength=size).reshape(count, len(cols), nbins)
-                h_hist = np.bincount(flat, weights=np.repeat(hs[active], len(cols)),
-                                     minlength=size).reshape(count, len(cols), nbins)
-                c_hist = np.bincount(flat, minlength=size).reshape(count, len(cols), nbins)
-                gl, hl, cl = g_hist.cumsum(2), h_hist.cumsum(2), c_hist.cumsum(2)
+                gl, hl, cl = hist.cumsum(3)
                 gt, ht, ct = gl[:, :, -1:], hl[:, :, -1:], cl[:, :, -1:]
                 gain = (gl ** 2 / (hl + self.l2) + (gt - gl) ** 2 / (ht - hl + self.l2)
                         - gt ** 2 / (ht + self.l2))
                 gain[(cl < self.leaf) | (ct - cl < self.leaf)] = -1.0
-                gain = gain.reshape(count, -1)
+                gain = gain.reshape(len(alive), -1)
                 best = gain.argmax(1)
-                for slot in range(count):
-                    if gain[slot, best[slot]] > 1e-3:
-                        column, cut = divmod(int(best[slot]), nbins)
-                        feat[first + slot], thr[first + slot] = cols[column], cut
-                chosen = np.flatnonzero(active)
-                chosen = chosen[feat[node[chosen]] >= 0]
-                position = np.searchsorted(cols, feat[node[chosen]])
-                right = sub[chosen, position] > thr[node[chosen]]
-                node[chosen] = 2 * node[chosen] + 1 + right
+                good = gain[np.arange(len(alive)), best] > 1e-3
+                split = alive[good]
+                if not len(split):
+                    break
+                column = np.full(slots, -1, dtype=np.int64)
+                column[split], thr[split] = best[good] // nbins, best[good] % nbins
+                feat[split] = cols[column[split]]
+                moving = np.flatnonzero(column[node] >= 0)
+                here = node[moving]
+                node[moving] = 2 * here + 1 + (sub[moving, column[here]] > thr[here])
+                if level + 1 == depth:
+                    break
+                # считаем только меньшую из двух ветвей: вторая = родитель минус она
+                count, left = np.bincount(node, minlength=slots), 2 * split + 1
+                small = np.where(count[left] <= count[left + 1], left, left + 1)
+                group = np.full(slots, -1, dtype=np.int64)
+                group[small] = np.arange(len(small))
+                who = np.flatnonzero(group[node] >= 0)
+                part = histogram(who, group[node[who]], len(small))
+                rest, is_left = hist[:, good] - part, (small == left)[None, :, None, None]
+                hist = np.stack([np.where(is_left, part, rest), np.where(is_left, rest, part)], 2).reshape(3, -1, wide, nbins)
+                alive = np.stack([left, left + 1], 1).ravel()
             g_sum = np.bincount(node, weights=gs, minlength=slots)
             h_sum = np.bincount(node, weights=hs, minlength=slots)
             tree = (feat, thr, -g_sum / (h_sum + self.l2) * self.rate)
@@ -939,7 +985,7 @@ class Model:
 
     def top_extra(self, hashes):
         """Поправка к порядку лучших: сходство с 🔥 минус сходство с прошлыми промахами модели."""
-        out = [self.gold(h) if self.d.get("gold") else 0.0 for h in hashes]
+        out = self.golds(hashes) if self.d.get("gold") else [0.0] * len(hashes)
         if not self.d.get("hard"):
             return out
         import numpy as np
@@ -962,16 +1008,20 @@ class Model:
         pull = HARD_PULL * total / np.maximum(seen, 1)
         return [a - float(b) for a, b in zip(out, pull)]
 
+    def golds(self, hashes):
+        """Насколько каждое фото похоже на ваши 🔥, 0..10."""
+        key = lambda h: (h, h in EMB_VECS, h in PHONE_VECS)     # нейросеть досмотрела фото: мнение уже другое
+        new = [h for h in dict.fromkeys(hashes) if key(h) not in self._gold]
+        if new:
+            seen = [self._heads(self.d["gold"][name], "gold_" + name, vectors, new)
+                    for name, vectors in (("emb", EMB_VECS), ("emb2", PHONE_VECS)) if self.d["gold"].get(name)]
+            for h, *own in zip(new, *seen):
+                own = [v for v in own if v is not None]
+                self._gold[key(h)] = sum(own) / len(own) if own else 0.0
+        return [self._gold[key(h)] for h in hashes]
+
     def gold(self, dhash):
-        """Насколько фото похоже на ваши 🔥, 0..10."""
-        if dhash not in self._gold:
-            seen = []
-            for key, vectors in (("emb", EMB_VECS), ("emb2", PHONE_VECS)):
-                state, vec = self.d["gold"].get(key), vectors.get(dhash)
-                if state and vec is not None and vec.shape[0] == len(state["mean"]):
-                    seen.append(self._with_kernel(state, "gold_" + key, vectors, vec, 0.0))
-            self._gold[dhash] = sum(seen) / len(seen) if seen else 0.0
-        return self._gold[dhash]
+        return self.golds([dhash])[0]
 
     def _emb_np(self):
         try:
@@ -1013,15 +1063,10 @@ class Model:
         ridge = d["bias"] + z @ np.asarray(d["ridge"], dtype=np.float64)
         top = np.asarray(d["top"], dtype=np.int64)
         part = z[:, top]
-        nets = [n.b + np.tanh(part @ np.asarray(n.w).T) @ np.asarray(n.v) + part @ np.asarray(n.skip) for n in self.nets]
+        nets = [n.many(part) for n in self.nets]
         if self._memory is None:
             self._memory = tuple(np.asarray(c, dtype=np.float64) for c in zip(*d["memory"]))
-        memory, my, mw = self._memory
-        near = part * np.asarray(d["rel"], dtype=np.float64)[top]
-        gaps = np.maximum((near ** 2).sum(1)[:, None] + (memory ** 2).sum(1)[None, :] - 2 * near @ memory.T, 0.0)
-        close = np.argsort(gaps, axis=1, kind="stable")[:, :9]
-        pull = mw[close] / (np.take_along_axis(gaps, close, 1) + 0.25)
-        knn = (pull * my[close]).sum(1) / pull.sum(1)
+        knn = knn_many(part * np.asarray(d["rel"], dtype=np.float64)[top], self._memory)
         parts = [ridge, sum(nets) / len(nets) if nets else ridge, knn]
         opinions = [ridge, knn, *nets]
         if self.gb is not None:
@@ -1069,7 +1114,7 @@ class Model:
             self._with_kernel(state, key, vectors, X[0], 0.0)            # готовит образцы
             _mean, marks, weights = self._near[key]
             if marks is not None:
-                K = np.exp(kern["gamma"] * ((near_unit(X, mean) @ marks.T).astype(np.float64) - 1))
+                K = np.exp(kern["gamma"] * (near_unit(X, mean) @ marks.T - 1)).astype(np.float64)
                 value = np.clip((1 - kern["mix"]) * value
                                 + kern["mix"] * np.clip(K @ weights + kern["bias"], 0.0, 10.0), 0.0, 10.0)
         for i, v in zip(rows, value.tolist()):
@@ -1220,6 +1265,7 @@ def top_features(rel, count=32):
     return heapq.nlargest(count, range(len(rel)), key=rel.__getitem__)
 
 
+SPREAD_FROM = 1500                  # с какого числа оценок выгодно считать на нескольких ядрах
 GB_TREES = 400                      # деревьев при полном обучении (быстрое — 100)
 
 
@@ -1238,10 +1284,9 @@ def _sim_norm(ref, rows):
 def _sim_columns(query, likes, dislikes):
     """5 признаков: ближайший лайк, средний из 5 ближайших лайков, то же для дизлайков и разница."""
     import numpy as np
-    sl = np.sort(query @ likes.T, axis=1)
-    sd = np.sort(query @ dislikes.T, axis=1)
-    top_l, top_d = sl[:, -5:].mean(1), sd[:, -5:].mean(1)
-    return np.c_[sl[:, -1], top_l, sd[:, -1], top_d, top_l - top_d]
+    sl, sd = (np.partition(query @ known.T, -5, axis=1)[:, -5:] for known in (likes, dislikes))
+    top_l, top_d = sl.mean(1), sd.mean(1)
+    return np.c_[sl.max(1), top_l, sd.max(1), top_d, top_l - top_d]
 
 
 def sim_features(ref, rows):
@@ -1298,29 +1343,134 @@ def gb_logits(model, rows):
     return model.logits(np.c_[rows, sim_features(model.ref, rows)])
 
 
-def gb_cross_check(feats, y, wt, folds, used, trees):
-    """Прогноз деревьев «вслепую» по тем же фолдам, что и у остальных. Возвращает (калибровка, прогнозы)."""
-    logits = [0.0] * len(y)
-    for fold in used:
-        train_idx = [i for i in range(len(y)) if folds[i] != fold]
-        test_idx = [i for i in range(len(y)) if folds[i] == fold]
-        model = gb_fit(feats, y, wt, train_idx, trees)
-        if model is None:
-            return None, None
-        for i, value in zip(test_idx, gb_logits(model, [feats[i] for i in test_idx])):
-            logits[i] = float(value)
+HELPERS = {"off": False}            # помощник не справился: дальше считаем без них, чтобы не ждать каждый раз
+THREAD_VARS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS")
+THREAD_TEST = """
+import time, numpy as np
+a = np.random.default_rng(0).normal(size=(1500, 1500))
+best = 9e9
+for _ in range(3):
+    began = time.perf_counter()
+    np.linalg.solve(a.T @ a + 1500 * np.eye(1500), a[0])
+    best = min(best, time.perf_counter() - began)
+print(best)
+"""
+
+
+def free_cores():
+    try:
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+def tune_threads(store):
+    """Сколько потоков дать матрицам. numpy берёт все ядра, но медленные ядра телефона часто только тормозят быстрые.
+
+    Измеряется один раз. Вызывать надо до первого import numpy: потом число потоков уже не изменить."""
+    if "numpy" in sys.modules or any(os.environ.get(name) for name in THREAD_VARS):
+        return
+    cores, saved = free_cores(), store.get("matrix_threads") or {}
+    if str(cores) not in saved:
+        set_status("Подбираю самую быструю настройку счёта для этого телефона (один раз)…")
+        took = {}
+        for threads in sorted(n for n in {1, 2, 3, 4, 6, cores} if n <= cores):
+            try:
+                out = subprocess.run([sys.executable, "-c", THREAD_TEST], capture_output=True, text=True, timeout=60,
+                                     env={**os.environ, **dict.fromkeys(THREAD_VARS, str(threads))})
+                took[threads] = float(out.stdout)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+        best = min(took.values(), default=0)
+        saved[str(cores)] = next((n for n, seconds in took.items() if seconds <= 1.05 * best), 0)
+        store.put("matrix_threads", saved)
+    if saved[str(cores)]:
+        os.environ.update(dict.fromkeys(THREAD_VARS, str(saved[str(cores)])))
+
+
+def spread(jobs, big=True):
+    """Ответы независимых расчётов по порядку. Тяжёлые (big) считаются сразу на нескольких ядрах.
+
+    Если система остановила помощника или он завис, его часть считается здесь: ответ будет в любом случае."""
+    hands = min(4, free_cores() - 1, len(jobs)) if big and hasattr(os, "fork") and not HELPERS["off"] else 1
+    if hands < 2:
+        return [job() for job in jobs]
+    out, pipes, began = {}, {}, time.time()
+    for hand in range(1, hands):
+        try:
+            read, write = os.pipe()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")           # Python предупреждает о потоках numpy: после fork они создаются заново
+                pid = os.fork()
+        except OSError:
+            break
+        if not pid:                                       # помощник: посчитал, отдал ответ, исчез
+            try:
+                os.closerange(3, write)                   # замок задачи и база остаются только у главного
+                os.closerange(write + 1, 1024)
+                with os.fdopen(write, "wb") as pipe:
+                    pipe.write(pickle.dumps({n: jobs[n]() for n in range(hand, len(jobs), hands)}))
+            finally:
+                os._exit(0)
+        os.close(write)
+        pipes[hand] = (pid, read)
+    try:
+        for n in range(0, len(jobs), hands):
+            out[n] = jobs[n]()
+        limit = time.time() + 30 + 2 * (time.time() - began)
+        for _pid, read in pipes.values():
+            got = b""
+            while select.select([read], [], [], max(0.0, limit - time.time()))[0]:
+                part = os.read(read, 1 << 20)
+                if not part:
+                    break
+                got += part
+            try:
+                out.update(pickle.loads(got))
+            except Exception:                             # помощник не ответил целиком
+                HELPERS["off"] = True
+    finally:
+        for pid, read in pipes.values():
+            os.close(read)
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+            with contextlib.suppress(OSError):
+                os.waitpid(pid, 0)
+    return [out[n] if n in out else jobs[n]() for n in range(len(jobs))]
+
+
+def gb_cross_check(feats, y, wt, folds, used, trees, final=False):
+    """Прогноз деревьев «вслепую» по тем же фолдам, что и у остальных: (калибровка, прогнозы, деревья на всех оценках).
+
+    Последние нужны только готовой модели (final): они считаются заодно, пока другие ядра заняты проверкой."""
+    def fold_logits(fold):
+        model = gb_fit(feats, y, wt, [i for i in range(len(y)) if folds[i] != fold], trees)
+        return None if model is None else gb_logits(model, [feats[i] for i in range(len(y)) if folds[i] == fold]).tolist()
+
+    def everything():
+        model = gb_fit(feats, y, wt, list(range(len(y))), trees)
+        return model.state() if model else None
+
+    jobs = [functools.partial(fold_logits, fold) for fold in used] + ([everything] if final else [])
+    got = spread(jobs, len(y) >= SPREAD_FROM)
+    state, logits = got.pop() if final else None, [0.0] * len(y)
+    if None in got:
+        return None, None, None
+    for fold, values in zip(used, got):
+        for i, value in zip((i for i in range(len(y)) if folds[i] == fold), values):
+            logits[i] = value
     # логит → шкала 0..10 прямой подгонкой (два числа), чтобы смешивать с остальными участниками
     total = sum(wt)
     mean_x = sum(w * x for w, x in zip(wt, logits)) / total
     mean_y = sum(w * t for w, t in zip(wt, y)) / total
     var = sum(w * (x - mean_x) ** 2 for w, x in zip(wt, logits))
     if var <= 1e-9:
-        return None, None
+        return None, None, None
     slope = sum(w * (x - mean_x) * (t - mean_y) for w, x, t in zip(wt, logits, y)) / var
     if slope <= 0:                                     # деревья не угадывают даже направление
-        return None, None
+        return None, None, None
     cal = [slope, mean_y - slope * mean_x]
-    return cal, [clamp(cal[0] * x + cal[1]) for x in logits]
+    return cal, [clamp(cal[0] * x + cal[1]) for x in logits], state
 
 
 SERIES_SIMILAR = 0.94           # векторы ближе этого = почти тот же кадр серии (в «Лучших» не подряд)
@@ -1690,22 +1840,59 @@ def import_embeddings(store, path):
     with store.db:
         if replaced:          # другая нейросеть: старые векторы с новыми не смешиваются (их можно пересчитать)
             store.db.execute("DELETE FROM photo_vectors")
+            store.db.execute("DELETE FROM meta WHERE k='scores'")       # прежние баллы посчитаны по старым векторам
         store.db.executemany("INSERT OR REPLACE INTO photo_vectors VALUES(?,?,?)", rows)
     _EMB_COUNT[0] = -1
     return len(rows)
 
 
-def _ridge_np(X, y, w, lam):
-    """Взвешенный ridge: (коэффициенты, свободный член). X уже стандартизован."""
+def fit_sums(X, y, w, rows=None, step=1500):
+    """Суммы для взвешенной регрессии: (X'WX, X'Wy, X'W, вес, сумма y). X: таблица или функция «номера → строки».
+
+    Порциями: копия всей матрицы телефону не по памяти. Корень из веса даёт произведение матрицы на саму себя:
+    его numpy считает вдвое быстрее обычного."""
     import numpy as np
-    sw = w.sum()
-    xm = (w[:, None] * X).sum(0) / sw
-    ym = (w * y).sum() / sw
-    Xc = X - xm
-    a = Xc.T @ (w[:, None] * Xc)
-    a[np.diag_indices_from(a)] += lam
-    coef = np.linalg.solve(a, Xc.T @ (w * (y - ym)))
-    return coef, float(ym - xm @ coef)
+    rows = np.arange(len(y)) if rows is None else rows
+    take = X if callable(X) else X.__getitem__
+    size = take(rows[:1]).shape[1]
+    total = [np.zeros((size, size)), np.zeros(size), np.zeros(size), 0.0, 0.0]
+    for at in range(0, len(rows), step):
+        here = rows[at:at + step]
+        part, weight, target = take(here).astype(np.float64), w[here], w[here] * y[here]
+        total[1] += part.T @ target
+        total[2] += part.T @ weight
+        part *= np.sqrt(weight)[:, None]
+        total[0] += part.T @ part
+        total[3] += float(weight.sum())
+        total[4] += float(target.sum())
+    return total
+
+
+def ridge_solve(sums, lams):
+    """Ridge по готовым суммам: [(коэффициенты, свободный член)] для каждой регуляризации."""
+    import numpy as np
+    square, target, ones, weight, summed = sums
+    xm, ym, out = ones / weight, summed / weight, []
+    a, b = square - weight * np.outer(xm, xm), target - weight * ym * xm
+    for lam in lams:
+        coef = np.linalg.solve(a + lam * np.eye(len(a)), b)
+        out.append((coef, float(ym - xm @ coef)))
+    return out
+
+
+def linear_blind(X, yy, ww, fold, used, lams):
+    """Прогнозы линейной части вслепую: {регуляризация: прогнозы}."""
+    import numpy as np
+    parts = {f: fit_sums(X, yy, ww, np.flatnonzero(fold == f)) for f in used}
+    total = [sum(column) for column in zip(*parts.values())]
+    out = {lam: np.full(len(yy), total[4] / total[3]) for lam in lams}
+    for f, part in parts.items():
+        here = fold == f
+        train = [t - p for t, p in zip(total, part)]
+        if train[3] > 1e-9 and here.any():
+            for lam, (coef, bias) in zip(lams, ridge_solve(train, lams)):
+                out[lam][here] = np.clip(X[here] @ coef + bias, 0, 10)
+    return out
 
 
 def near_unit(rows, mean):
@@ -1737,27 +1924,26 @@ def series_folds(X, fold):
     return strict if np.bincount(strict).max() < 0.5 * len(X) else fold
 
 
-def kernel_blind(K, square, yy, ww, fold, used, lams):
-    """Прогнозы вслепую для нескольких регуляризаций сразу: {lam: прогнозы}."""
+def kernel_blind(K, square, marks, yy, ww, fold, used, lams):
+    """Прогнозы вслепую для нескольких регуляризаций сразу: {lam: прогнозы}.
+
+    Образцы из проверяемого фолда не участвуют: лайков среди образцов больше, чем среди всех фото,
+    и само попадание в образцы подсказывало бы ответ."""
     import numpy as np
-    def sums(rows):
-        k, w, y = K[rows].astype(np.float64), ww[rows], yy[rows]
-        return k.T @ (w[:, None] * k), k.T @ (w * y), k.T @ w, w.sum(), w @ y
+    sums = lambda f: fit_sums(K, yy, ww, np.flatnonzero(fold == f))
     # Матрицы большие: в памяти только общая и одного фолда, а не всех пяти сразу (телефон).
-    total = None
-    for f in used:
-        part = sums(fold == f)
-        total = part if total is None else tuple(t + p for t, p in zip(total, part))
+    total = fit_sums(K, yy, ww, np.flatnonzero(np.isin(fold, used)))
     out = {lam: np.full(len(yy), total[4] / total[3]) for lam in lams}
     for f in used:
-        gram_, target, ones, weight, summed = (t - p for t, p in zip(total, sums(fold == f)))
+        gram_, target, ones, weight, summed = (t - p for t, p in zip(total, sums(f)))
         here = fold == f
-        if weight <= 0 or not here.any():
+        if weight <= 1e-9 or not here.any():
             continue
-        avg = summed / weight
+        avg, keep = summed / weight, np.flatnonzero(fold[marks] != f)
+        gram_, near, side = gram_[np.ix_(keep, keep)], square[np.ix_(keep, keep)], (target - avg * ones)[keep]
+        rows = K[np.ix_(here, keep)]
         for lam in lams:
-            coef = np.linalg.solve(gram_ + lam * square, target - avg * ones)
-            out[lam][here] = np.clip(K[here] @ coef + avg, 0, 10)
+            out[lam][here] = np.clip(rows @ np.linalg.solve(gram_ + lam * near, side) + avg, 0, 10)
     return out
 
 
@@ -1815,16 +2001,21 @@ def head_state(X, yy, ww, hashes, lam, kern, vectors=None, ignored=()):
         yy = np.concatenate([yy, np.full(len(weak), IGNORED_SCORE)])
         hashes = list(hashes) + weak
     mean, std = X.mean(0), np.maximum(X.std(0), 1e-6)
-    coef, bias = _ridge_np(np.clip((X - mean) / std, -4, 4), yy, ww, lam)
+    Z = np.clip((X - mean) / std, -4, 4)
+    # у судьи (mix = 1) линейной части нет: только сравнение с образцами
+    coef, bias = ridge_solve(fit_sums(Z, yy, ww), (lam,))[0] if not kern or kern["mix"] < 1 else (np.zeros(len(mean)), 0.0)
     state = {"w": [round(float(v), 6) for v in coef], "bias": round(bias, 6),
              "mean": [round(float(v), 6) for v in mean], "std": [round(float(v), 6) for v in std],
              "lam": lam, "n": rated}
     if kern:
         marks = kernel_marks(yy, kern["count"])
-        K, square = head_rows(X, mean.astype(np.float32), marks, kern["gamma"])
-        K = K.astype(np.float64)
-        avg = float((ww * yy).sum() / ww.sum())
-        coef = np.linalg.solve(K.T @ (ww[:, None] * K) + kern["lam"] * square, K.T @ (ww * (yy - avg)))
+        unit = near_unit(X, mean.astype(np.float32))
+        near = lambda rows: np.exp(kern["gamma"] * (unit[rows] @ unit[marks].T - 1))
+        gram_, target, ones, weight, summed = fit_sums(near, yy, ww)     # таблицу целиком не держим: не по памяти телефону
+        avg = summed / weight
+        gram_ += np.float32(kern["lam"]) * near(marks)
+        gram_[np.diag_indices_from(gram_)] += kern["lam"] * 1e-3
+        coef = np.linalg.solve(gram_, target - avg * ones)
         state["kern"] = {**kern, "bias": round(avg, 6), "w": [round(float(v), 7) for v in coef],
                          "marks": [f"{hashes[i]:016x}" for i in marks]}
     return state
@@ -1871,29 +2062,35 @@ def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=No
     strict = series_folds(X, fold)
     error = lambda pred: float((ww * (pred - yy) ** 2).sum())
 
-    def linear(fold, lam):
-        pred = np.full(len(have), (ww * yy).sum() / ww.sum())
-        for f in used:
-            tr = fold != f
-            if tr.any() and not tr.all():
-                coef, bias = _ridge_np(Z[tr], yy[tr], ww[tr], lam)
-                pred[~tr] = np.clip(Z[~tr] @ coef + bias, 0, 10)
-        return pred
-    tried = {lam: linear(strict, lam) for lam in ((800.0,) if quick else (200.0, 800.0, 3000.0, 10000.0))}
+    tried = linear_blind(Z, yy, ww, strict, used, (800.0,) if quick else (200.0, 800.0, 3000.0, 10000.0))
     lam = min(tried, key=lambda k: error(tried[k]))
-    oof, kern = tried[lam], None
-    count = 600 if quick else KERN_MARKS
-    marks = kernel_marks(yy, count)
-    found, rows = None, {}
-    for gamma in ((2.0,) if quick else (1.0, 2.0, 4.0)):
-        rows = head_rows(X, mean.astype(np.float32), marks, gamma)
-        for lam_k, pred in kernel_blind(*rows, yy, ww, strict, used, (2.0,) if quick else (0.5, 2.0, 8.0)).items():
-            for mix in (0.25, 0.5, 0.75, 1.0):
-                mixed = (1 - mix) * tried[lam] + mix * pred
-                if found is None or error(mixed) < found[0]:
-                    found = (error(mixed), mixed, {"gamma": gamma, "lam": lam_k, "mix": mix, "count": count})
-    if found and found[0] < 0.99 * error(oof):
-        oof, kern = found[1], found[2]
+    oof = tried[lam]
+
+    def islands(count, gamma, lams, fold=strict):
+        """Прогнозы «островков вкуса» вслепую: {регуляризация: прогнозы}."""
+        marks = kernel_marks(yy, count)
+        return kernel_blind(*head_rows(X, mean.astype(np.float32), marks, gamma), marks, yy, ww, fold, used, lams)
+
+    def trial(count, gamma, lams):
+        """Их лучшие смеси с линейной частью: [(ошибка, прогнозы, настройки)]."""
+        return [(error(mixed), mixed, {"gamma": gamma, "lam": lam_k, "mix": mix})
+                for lam_k, pred in islands(count, gamma, lams).items() for mix in (0.25, 0.5, 0.75, 1.0)
+                for mixed in ((1 - mix) * tried[lam] + mix * pred,)]
+
+    place = lambda row: row[0]
+    if quick:
+        found = trial(600, 2.0, (2.0,))
+    else:                     # настройки ищем по малому числу образцов: выбор почти тот же, а считать в десятки раз меньше
+        found = sorted((row for gamma in (1.0, 2.0, 4.0) for row in trial(KERN_PROBE, gamma, (0.12, 0.5, 2.0, 8.0, 32.0))), key=place)
+        if len(yy) > KERN_PROBE:                            # двух лучших с разной шириной проверяем на всех образцах
+            first = found[0][2]
+            second = next(row[2] for row in found if row[2]["gamma"] != first["gamma"])
+            found = [row for kern in (first, second) for row in trial(KERN_TRIAL, kern["gamma"], (kern["lam"],))]
+    err, mixed, kern = min(found, key=place, default=(float("inf"), None, None))
+    if err < 0.99 * error(oof):
+        oof, kern = mixed, {**kern, "count": 600 if quick else KERN_MARKS}
+    else:
+        kern = None
     # сами по себе векторы должны отличать лайки от дизлайков вслепую, иначе они не нужны
     if pair_rate(oof.tolist(), yy.tolist()) < 0.56:
         return None
@@ -1903,12 +2100,10 @@ def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=No
         return None
     plain = own
     if (strict != fold).any():                              # то же на обычных фолдах: число сравнимо с прошлыми обучениями
-        pred = linear(fold, lam)
+        pred = linear_blind(Z, yy, ww, fold, used, (lam,))[lam]
         if kern:
-            if kern["gamma"] != gamma:
-                rows = head_rows(X, mean.astype(np.float32), marks, kern["gamma"])
-            pred = ((1 - kern["mix"]) * pred
-                    + kern["mix"] * kernel_blind(*rows, yy, ww, fold, used, (kern["lam"],))[kern["lam"]])
+            own_look = islands(600 if quick else KERN_TRIAL, kern["gamma"], (kern["lam"],), fold)[kern["lam"]]
+            pred = (1 - kern["mix"]) * pred + kern["mix"] * own_look
         plain = {i: float(p) for i, p in zip(have, pred)}
     when = [(days or {}).get(samples[i][3]) for i in have]
     moods = day_moods(when, yy, oof)                        # проверка выше шла по вашим настоящим оценкам, без поправок
@@ -1947,8 +2142,24 @@ def gold_fit(samples):
             continue
         out[key] = head_state(np.stack([vectors[r[3]] for r in rows]).astype(np.float64), gold, np.ones(len(rows)),
                               [r[3] for r in rows], 3000.0,
-                              {"gamma": 4.0, "lam": 1.0, "mix": 1.0, "count": KERN_MARKS}, vectors)
+                              {"gamma": 4.0, "lam": 1.0, "mix": 1.0, "count": KERN_TRIAL}, vectors)
     return out
+
+
+def gold_blind(samples, rows, fold):
+    """Мнение такого судьи вслепую, по фолдам: для проверки верхушки."""
+    import numpy as np
+    total, seen = np.zeros(len(rows)), np.zeros(len(rows))
+    for vectors in (EMB_VECS, PHONE_VECS):
+        have = np.asarray([n for n, i in enumerate(rows) if samples[i][3] in vectors], dtype=np.int64)
+        gold = np.asarray([10.0 if samples[rows[n]][1] >= GOLD_LINE else 0.0 for n in have])
+        if (gold > 0).sum() < GOLD_MIN or (gold == 0).sum() < GOLD_MIN:
+            continue
+        X = np.stack([vectors[samples[rows[n]][3]] for n in have]).astype(np.float32)
+        marks = kernel_marks(gold, KERN_TRIAL)
+        total[have] += kernel_blind(*head_rows(X, X.mean(0), marks, 4.0), marks, gold, np.ones(len(have)), fold[have], np.unique(fold[have]), (1.0,))[1.0]
+        seen[have] += 1
+    return total / np.maximum(seen, 1)
 
 
 def hard_fit(samples, y, blind):
@@ -2023,13 +2234,12 @@ def top_check(data, samples, y, blind, folds, batch=100, rounds=30):
     if len(rows) < 3 * batch:
         return None
     fold = series_folds(np.stack([vectors[samples[i][3]] for i in rows]), np.asarray([folds[i] for i in rows]))
-    judge, memory = np.zeros(len(rows)), np.zeros(len(rows))
+    judge, memory = gold_blind(samples, rows, fold), np.zeros(len(rows))
     for f in np.unique(fold):
         train = [rows[n] for n in np.flatnonzero(fold != f)]
         part, target = [samples[i] for i in train], [y[i] for i in train]
         test = np.flatnonzero(fold == f)
         hashes = [samples[rows[n]][3] for n in test]
-        judge[test] = Model({"nets": [], "gold": gold_fit(part)}).top_extra(hashes)
         memory[test] = Model({"nets": [], "hard": hard_fit(part, target, [blind[i] for i in train])}).top_extra(hashes)
     base, truth = np.asarray([blind[i] for i in rows]), np.asarray([y[i] for i in rows])
     good, gold = truth >= TASTY_LINE, truth >= GOLD_LINE
@@ -2268,6 +2478,53 @@ def yes_no_rate(scores, y):
     return right / len(rows)
 
 
+def ridge_table(z, y, wt, folds, used, lams):
+    """Линейная часть (numpy): (лучшая регуляризация, прогнозы вслепую, коэффициенты, свободный член)."""
+    import numpy as np
+    yy, ww, fold = np.asarray(y, dtype=np.float64), np.asarray(wt, dtype=np.float64), np.asarray(folds)
+    tried = linear_blind(z, yy, ww, fold, used, lams)
+    lam = min(lams, key=lambda value: float((ww * (tried[value] - yy) ** 2).sum()))
+    coef, bias = ridge_solve(fit_sums(z, yy, ww), (lam,))[0]
+    return lam, tried[lam].tolist(), coef.tolist(), bias
+
+
+def ridge_plain(z, y, wt, folds, used, lams):
+    """То же без numpy (медленно, но работает)."""
+    d = len(z[0])
+    parts = {}
+    for fold in used:
+        idx = [i for i, f in enumerate(folds) if f == fold]
+        rows, targets, weights = [z[i] for i in idx], [y[i] for i in idx], [wt[i] for i in idx]
+        parts[fold] = (*gram(rows, targets, weights), [dot(weights, column) for column in zip(*rows)],
+                       sum(weights), dot(weights, targets))
+
+    def solve(skip, lam):
+        """Ridge без фолда skip; свободный член считается отдельно."""
+        keep = [part for fold, part in parts.items() if fold != skip]
+        sw = sum(part[3] for part in keep) or 1e-9
+        xm = [sum(column) / sw for column in zip(*(part[2] for part in keep))]
+        ym = sum(part[4] for part in keep) / sw
+        a, b = [[0.0] * d for _ in range(d)], [0.0] * d
+        for i in range(d):
+            for j in range(i + 1):
+                a[i][j] = a[j][i] = sum(part[0][i][j] for part in keep) - sw * xm[i] * xm[j]
+            a[i][i] += lam
+            b[i] = sum(part[1][i] for part in keep) - sw * xm[i] * ym
+        w = cholesky_solve(a, b)
+        return w, ym - dot(w, xm)
+
+    best = (float("inf"), lams[0], [dot(wt, y) / sum(wt)] * len(y))
+    for lam in lams if len(used) > 1 else ():
+        pred = [0.0] * len(y)
+        for fold in used:
+            w, bias = solve(fold, lam)
+            for i, f in enumerate(folds):
+                if f == fold:
+                    pred[i] = clamp(bias + dot(w, z[i]))
+        best = min(best, (sum(wi * (p - t) ** 2 for wi, p, t in zip(wt, pred, y)), lam, pred), key=lambda row: row[0])
+    return best[1], best[2], *solve(None, best[1])
+
+
 def train(store, quick=False, verbose=True, samples=None, save=True):
     """Кросс-валидация → выбор регуляризации и долей ансамбля → финал."""
     if samples is None:
@@ -2290,84 +2547,64 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
     feats = [s[0] for s in samples]
     y = [s[1] for s in samples]
     wt = [s[2] for s in samples]
-    mean = [sum(c) / len(c) for c in zip(*feats)]
-    std = [max(math.sqrt(sum((v - m) ** 2 for v in c) / len(c)), 0.03)
-           for c, m in zip(zip(*feats), mean)]
-    z = [[clamp((v - m) / s, -4.0, 4.0) for v, m, s in zip(f, mean, std)]
-         for f in feats]
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    if np is not None:
+        table = np.asarray(feats, dtype=np.float64)
+        mean, std = table.mean(0).tolist(), np.maximum(table.std(0), 0.03).tolist()
+        z = np.clip((table - mean) / std, -4.0, 4.0)
+    else:
+        mean = [sum(c) / len(c) for c in zip(*feats)]
+        std = [max(math.sqrt(sum((v - m) ** 2 for v in c) / len(c)), 0.03)
+               for c, m in zip(zip(*feats), mean)]
+        z = [[clamp((v - m) / s, -4.0, 4.0) for v, m, s in zip(f, mean, std)]
+             for f in feats]
 
     folds = make_folds(samples, 5)
     used = sorted(set(folds))
     k = len(used)
-    parts = []
-    for fold in used:
-        idx = [i for i, f in enumerate(folds) if f == fold]
-        parts.append(gram([z[i] for i in idx], [y[i] for i in idx],
-                          [wt[i] for i in idx]))
-    d = len(mean)
-    total_a = [[sum(p[0][i][j] for p in parts) for j in range(i + 1)]
-               for i in range(d)]
-    total_b = [sum(p[1][i] for p in parts) for i in range(d)]
     center = dot(wt, y) / sum(wt)
-
-    def solve(skip, lam):
-        """Ridge без фолда skip; свободный член считается отдельно."""
-        idx = [i for i in range(len(z)) if folds[i] != skip]
-        sw = sum(wt[i] for i in idx) or 1e-9
-        xm = [sum(wt[i] * z[i][j] for i in idx) / sw for j in range(d)]
-        ym = sum(wt[i] * y[i] for i in idx) / sw
-        a = [[0.0] * d for _ in range(d)]
-        b = [0.0] * d
-        sa, sb = parts[used.index(skip)] if skip is not None else (None, None)
-        for i in range(d):
-            for j in range(i + 1):
-                v = total_a[i][j] - (sa[i][j] if sa else 0) - sw * xm[i] * xm[j]
-                a[i][j] = a[j][i] = v
-            a[i][i] += lam
-            b[i] = total_b[i] - (sb[i] if sb else 0) - sw * xm[i] * ym
-        w = cholesky_solve(a, b)
-        return w, ym - dot(w, xm)
 
     stage(2, "подбор ridge-регуляризации")
     oof = [[center] * len(y) for _ in range(3)]     # ridge, сеть, соседи
-    best_lam, best_err = 30.0, float("inf")
-    if k >= 2:
-        for lam in ((30.0,) if quick else (10.0, 30.0, 100.0, 300.0)):
-            pred = [center] * len(y)
-            for fold in used:
-                w, bias = solve(fold, lam)
-                for i in range(len(y)):
-                    if folds[i] == fold:
-                        pred[i] = clamp(bias + dot(w, z[i]))
-            err = sum(wi * (p - t) ** 2 for wi, p, t in zip(wt, pred, y))
-            if err < best_err:
-                best_lam, best_err, oof[0] = lam, err, pred
+    lams = (30.0,) if quick or k < 2 else (10.0, 30.0, 100.0, 300.0)
+    best_lam, oof[0], ridge, bias = (ridge_plain if np is None else ridge_table)(z, y, wt, folds, used, lams)
 
     epochs = max(8, min(60, 24000 // len(y)))
     stage(3, "проверка на отложенных фото")
-    for fold in used if k >= 2 else []:
+
+    def fold_members(fold):
+        """Сеть и соседи вслепую для одного фолда: (номера фото, прогнозы сети, прогнозы соседей)."""
         tr = [i for i in range(len(y)) if folds[i] != fold]
         te = [i for i in range(len(y)) if folds[i] == fold]
-        rel = relevance([z[i] for i in tr], [y[i] for i in tr],
-                        [wt[i] for i in tr])
-        top = top_features(rel)
-        memory = [(weigh(z[i], rel, top), y[i], wt[i])
-                  for i in tr[:KNN_MEMORY]]
-        net = None
+        rows, near = z[tr] if np is not None else [z[i] for i in tr], tr[:KNN_MEMORY]
+        rel = relevance(rows, [y[i] for i in tr], [wt[i] for i in tr])
+        top, net = top_features(rel), None
         if not quick:
             net = Net(len(top), seed=fold)
-            net.fit([[z[i][j] for j in top] for i in tr], [y[i] for i in tr],
-                    [wt[i] for i in tr], epochs, fold)
-        for i in te:
-            oof[2][i] = knn_predict(weigh(z[i], rel, top), memory)
-            oof[1][i] = (clamp(net.predict([z[i][j] for j in top]))
-                         if net else oof[0][i])
+            net.fit(rows[:, top] if np is not None else [[row[j] for j in top] for row in rows],
+                    [y[i] for i in tr], [wt[i] for i in tr], epochs, fold)
+        if np is not None:
+            part, pull = z[:, top], np.asarray(rel)[top]
+            memory = part[near] * pull, np.asarray([y[i] for i in near]), np.asarray([wt[i] for i in near])
+            return (te, np.clip(net.many(part[te]), 0.0, 10.0).tolist() if net else None,
+                    knn_many(part[te] * pull, memory).tolist())
+        memory = [(weigh(z[i], rel, top), y[i], wt[i]) for i in near]
+        return (te, [clamp(net.predict([z[i][j] for j in top])) for i in te] if net else None,
+                [knn_predict(weigh(z[i], rel, top), memory) for i in te])
+
+    many = len(y) >= SPREAD_FROM
+    for te, guess, near in spread([functools.partial(fold_members, fold) for fold in used], many and not quick) if k >= 2 else ():
+        for n, i in enumerate(te):
+            oof[1][i], oof[2][i] = guess[n] if guess else oof[0][i], near[n]
 
     # деревья: четвёртый участник; отключаются сами, если numpy нет или они не помогают
-    gb_cal, gb_trees = None, (100 if quick else GB_TREES)
+    gb_cal, gb_state, gb_trees = None, None, (100 if quick else GB_TREES)
     if k >= 2:
         try:
-            gb_cal, gb_oof = gb_cross_check(feats, y, wt, folds, used, gb_trees)
+            gb_cal, gb_oof, gb_state = gb_cross_check(feats, y, wt, folds, used, gb_trees, final=True)
             if gb_cal:
                 oof.append(gb_oof)
         except Exception as exc:                  # обучение не должно падать из-за деревьев
@@ -2377,9 +2614,12 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
 
     # доли участников: перебор с шагом 0.1, сумма долей = 1
     best_blend, best_err = [1.0] + [0.0] * (len(oof) - 1), float("inf")
+    # ошибка любой смеси складывается из попарных сумм: сами оценки перебирать для каждой смеси не нужно
+    cross = [[sum(w * p * q for w, p, q in zip(wt, a, b)) for b in oof] for a in oof]
+    aim = [sum(w * p * t for w, p, t in zip(wt, a, y)) for a in oof]
     for blend in blend_grid(len(oof), quick):
-        err = sum(wi * (dot(blend, row) - t) ** 2 for wi, row, t in zip(wt, zip(*oof), y))
-        if err < best_err:
+        err = sum(a * (sum(b * c for b, c in zip(blend, row)) - 2 * t) for a, row, t in zip(blend, cross, aim))
+        if err < best_err - 1e-9:
             best_err, best_blend = err, blend
     final = [dot(best_blend, col) for col in zip(*oof)]
     if len(best_blend) == 4 and best_blend[3] == 0:
@@ -2438,22 +2678,16 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
     stage(4, "финальное обучение")
     rel = relevance(z, y, wt)
     top = top_features(rel)
-    ridge, bias = solve(None, best_lam)
-    nets = []
-    for seed in range(0 if quick else 3):
+
+    def whole_net(seed):
         net = Net(len(top), seed=100 + seed)
-        net.fit([[row[j] for j in top] for row in z], y, wt, epochs, seed)
-        nets.append(net.state())
-    gb_state = None
-    if gb_cal:
-        try:
-            gb_model = gb_fit(feats, y, wt, list(range(len(y))), gb_trees)
-            gb_state = gb_model.state() if gb_model else None
-        except Exception:
-            gb_state = None
-        if gb_state is None:                          # финальное обучение не вышло: возвращаемся к трём участникам
-            best_blend, gb_cal = best_blend[:3], None
-            final = [dot(best_blend, col) for col in zip(*oof[:3])]
+        net.fit(z[:, top] if np is not None else [[row[j] for j in top] for row in z], y, wt, epochs, seed)
+        return net.state()
+    nets = spread([functools.partial(whole_net, seed) for seed in range(0 if quick else 3)], many)
+    if gb_cal and gb_state is None:                   # финальное обучение не вышло: возвращаемся к трём участникам
+        best_blend, gb_cal = best_blend[:3], None
+        final = [dot(best_blend, col) for col in zip(*oof[:3])]
+    gb_state = gb_state if gb_cal else None
     metrics = {"n": len(y), "mae": mae, "base": base, "acc": accuracy,
                "pairs": pairs, "seconds": time.time() - started,
                "trees": round(best_blend[3], 2) if len(best_blend) == 4 else 0.0,
@@ -2833,7 +3067,9 @@ def _auc(rows):
         return None
     if max(p for _k, p, _t in rows) - min(p for _k, p, _t in rows) < 0.05:
         return None                      # одинаковый прогноз у всех: оценка не имеет смысла
-    return sum((g > b) + 0.5 * (g == b) for g in good for b in bad) / (len(good) * len(bad))
+    bad.sort()                               # поиском, а не перебором всех пар: оценок уже тысячи
+    wins = sum(bisect.bisect_left(bad, g) + bisect.bisect_right(bad, g) for g in good) / 2
+    return wins / (len(good) * len(bad))
 
 
 # ───────────────────────────── Теги фото ────────────────────────────────
@@ -3749,7 +3985,7 @@ def apply_model(model, item):
     item["_scored"] = True
 
 
-def guess_ahead(model, items, size=256):
+def guess_ahead(model, items, size=1024):
     """Прогнозы пачками; без numpy (или если что-то не сошлось) каждое фото посчитается по одному, как раньше."""
     for at in range(0, len(items), size):
         group = items[at:at + size]
@@ -3808,6 +4044,37 @@ class HashIndex:
                     return True
         return False
 
+    def near_many(self, values):
+        """То же, что near() для каждого значения, но пачкой: на всей галерее в десятки раз быстрее."""
+        values = list(values)
+        try:
+            import numpy as np
+        except ImportError:
+            return [self.near(v) for v in values]
+        if not values or not self.exact:
+            return [False] * len(values)
+        known = np.fromiter(self.exact, np.uint64, len(self.exact))
+        asked, back = np.unique(np.fromiter(values, np.uint64, len(values)), return_inverse=True)
+        found = np.isin(asked, known)
+        for index in range(self.parts):
+            shift, wide = np.uint64(index * self.size), index == self.parts - 1
+            cut = lambda v: v >> shift if wide else (v >> shift) & np.uint64((1 << self.size) - 1)
+            order = np.argsort(cut(known), kind="stable")
+            chunks, rest = cut(known)[order], np.flatnonzero(~found)
+            left = np.searchsorted(chunks, cut(asked[rest]), "left")
+            count = np.searchsorted(chunks, cut(asked[rest]), "right") - left
+            total = np.cumsum(count)
+            at = 0
+            while at < len(rest):                 # порциями: пар бывает много, а память телефона не резиновая
+                end = max(at + 1, int(np.searchsorted(total, (total[at - 1] if at else 0) + 2_000_000, "right")))
+                number = count[at:end]
+                first = np.repeat(left[at:end] - (np.cumsum(number) - number), number) + np.arange(int(number.sum()))
+                who = np.repeat(rest[at:end], number)
+                close = bit_count(asked[who] ^ known[order[first]]) <= DUP_DISTANCE
+                found[who[close]] = True
+                at = end
+        return found[back].tolist()
+
 
 def all_photo_items(app):
     """Все проиндексированные фото для глобального топа, кроме дизлайков."""
@@ -3820,8 +4087,10 @@ def all_photo_items(app):
     service = tuple(excluded_prefixes(app))
     rows = app.store.db.execute(
         "SELECT path,size,mtime,feats,dhash,w,h FROM photos "
-        "WHERE feats IS NOT NULL AND ver=?", (FEATURE_VERSION,))
-    for path, size, mtime, blob, hsh, w, h in rows:
+        "WHERE feats IS NOT NULL AND ver=?", (FEATURE_VERSION,)).fetchall()
+    # Не показываем повторно даже слегка изменённые копии дизлайкнутого фото.
+    copies = blocked_hashes.near_many(int(row[4], 16) for row in rows)
+    for (path, size, mtime, blob, hsh, w, h), copy in zip(rows, copies):
         # Существование файла НЕ проверяем для каждой строки: на Android 20 000 вызовов
         # is_file() занимают десятки секунд. Пропавший файл отсеивается при показе.
         if not path.startswith(prefix) or path in disliked_paths:
@@ -3830,12 +4099,10 @@ def all_photo_items(app):
             continue
         if service and path.startswith(service):
             continue
-        dh = int(hsh, 16)
-        # Не показываем повторно даже слегка изменённые копии дизлайкнутого фото.
-        if blocked_hashes.near(dh):
+        if copy:
             continue
         yield {"path": path, "key": file_key(size, mtime, path), "blob": blob,
-               "dhash": dh, "w": w, "h": h}
+               "dhash": int(hsh, 16), "w": w, "h": h}
 
 
 def load_scores(store):
@@ -3845,35 +4112,61 @@ def load_scores(store):
     return data.get("s", {})
 
 
+def eyes_state(store, model):
+    """Сколько векторов у каждой нейросети модели: {участник: [таблица, число, последняя строка]}."""
+    tables = {"emb": "photo_vectors", "emb2": PHONE_TABLES[phone_view(store)]}
+    return {key: [table, *store.db.execute(f"SELECT COUNT(*),COALESCE(MAX(rowid),0) FROM {table}").fetchone()]
+            for key, table in tables.items() if model and model.d.get(key)}
+
+
+def looked_since(store, before, now):
+    """Отпечатки фото, которые нейросети посмотрели с прошлого подсчёта. None: сравнить нельзя, считать всё."""
+    out = set()
+    if set(before) != set(now):
+        return None
+    for key, (table, count, last) in now.items():
+        old_table, old_count, old_last = before[key]
+        fresh = [int(r[0], 16) for r in store.db.execute(f"SELECT dhash FROM {table} WHERE rowid>?", (old_last,))]
+        if old_table != table or count - len(fresh) > old_count or last < old_last:
+            return None
+        out.update(fresh)
+    return out
+
+
 def score_all(app, model, label="Оценка", cached_only=False, include_rated=False):
     """Прогнозы кэшируются: пока модель та же, повторно ничего не считается."""
     items = list(all_photo_items(app) if include_rated else candidates(app))
     cache = app.store.get("scores") or {}
-    # Профиль вкуса может измениться после новой ручной оценки даже без
-    # переобучения Ridge/MLP. Отдельная метка не даёт повторно смешивать
-    # уже смешанный прогноз и не оставляет устаревший CLIP-рейтинг.
+    # Старый визуальный ранжировщик нужен, пока нейросети в самой модели нет: она учится на тех же векторах, но
+    # на всех оценках. Вместе они считали одно и то же дважды, а любая новая оценка обнуляла готовые прогнозы.
+    old_eye = not (model and (model.d.get("emb") or model.d.get("emb2")))
+    # Его профиль меняется после каждой оценки даже без переобучения модели: метка не даёт смешать прогноз дважды.
     vision_stamp = app.store.db.execute(
         "SELECT COALESCE(MAX(ts),0) FROM ("
         "SELECT MAX(ts) AS ts FROM ratings UNION ALL "
         "SELECT MAX(ts) AS ts FROM vision_embeddings WHERE model_id=?)",
-        (VisionEngine.MODEL_ID,)).fetchone()[0]
-    # новые векторы телефона меняют прогноз даже при той же модели
-    phone_n = (app.store.db.execute(f"SELECT COUNT(*) FROM {PHONE_TABLES[phone_view(app.store)]}").fetchone()[0]
-               if model and model.d.get("emb2") else 0)
-    if phone_n:
+        (VisionEngine.MODEL_ID,)).fetchone()[0] if old_eye else 0
+    # новые векторы меняют прогноз даже при той же модели, но только у тех фото, которые нейросеть досмотрела
+    eyes = eyes_state(app.store, model)
+    if "emb2" in eyes:
         phone_vectors(app.store)
-    if model and model.d.get("emb"):
+    if "emb" in eyes:
         emb_vectors(app.store)
-        phone_n = [phone_n, len(EMB_VECS)]
+    looked = looked_since(app.store, cache.get("eyes") or {}, eyes)
     same = (bool(model) and cache.get("stamp") == model.d.get("stamp")
-            and cache.get("phone_n", 0) == phone_n
+            and looked is not None
             and cache.get("sv") == SCORE_VERSION
             and cache.get("vision_stamp", 0) == vision_stamp)
     known = cache.get("s", {}) if same or cached_only else {}
+    if same and looked and not cached_only:
+        # по всей таблице фото: сейчас может быть выбрана одна папка, а посмотрены и другие
+        changed = {path for path, code in app.store.db.execute("SELECT path,dhash FROM photos WHERE dhash IS NOT NULL")
+                   if int(code, 16) in looked}
+        known = {path: score for path, score in known.items() if path not in changed}
     started, fresh = time.time(), 0
     # Vision ranker включается только после достаточного числа ручных лайков
     # и дизлайков, привязанных к реально закэшированным эмбеддингам.
-    profile = vision_profile(app.store, VisionEngine.MODEL_ID)
+    profile = vision_profile(app.store, VisionEngine.MODEL_ID) if old_eye else None
     if profile and not profile.get("enabled", True):
         profile = None
     vision_rows = {r[0]: r[1] for r in app.store.db.execute(
@@ -3937,7 +4230,7 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
         merged.update({i["path"]: (round(i["score"], 3), round(i["doubt"], 3))
                        for i in items})
         app.store.put("scores", {"stamp": model.d.get("stamp"), "sv": SCORE_VERSION,
-                                 "vision_stamp": vision_stamp, "phone_n": phone_n, "s": merged})
+                                 "vision_stamp": vision_stamp, "eyes": eyes, "s": merged})
     return items
 
 
@@ -3954,7 +4247,7 @@ def build_queue(app, model, limit=60, items=None):
         plan = [0, 1, 0, 1, 0, 2]           # 50% / 33% / 17%
     else:
         pools, plan = [items], [0]
-    taken = rated_hashes(app.store)
+    taken = HashIndex(rated_hashes(app.store))
     blocked = blocked_keys(app.store)
     queue, chosen, pos = [], set(), [0] * len(pools)
     step = 0
@@ -3966,10 +4259,10 @@ def build_queue(app, model, limit=60, items=None):
             item = pools[which][pos[which]]
             pos[which] += 1
             if (item["path"] not in chosen and item["key"] not in blocked
-                    and not is_dup(item["dhash"], taken)
+                    and not taken.near(item["dhash"])
                     and Path(item["path"]).is_file()):
                 chosen.add(item["path"])
-                taken.append(item["dhash"])
+                taken.add(item["dhash"])
                 queue.append(item)
                 break
     return queue
@@ -4273,13 +4566,13 @@ def pick(app, threshold, minimum, maximum, auto):
     rated = rated_hashes(app.store)
 
     def select(limit_score):
-        chosen, hashes = [], list(rated)
+        chosen, hashes = [], HashIndex(rated)
         for item in fresh:
             if item["score"] < limit_score or len(chosen) >= maximum:
                 break
-            if not is_dup(item["dhash"], hashes):
+            if not hashes.near(item["dhash"]):
                 chosen.append(item)
-                hashes.append(item["dhash"])
+                hashes.add(item["dhash"])
         return chosen
 
     counts = [0] * 10
@@ -4614,13 +4907,13 @@ def best_cards(app, items, limit=24, token=None):
     token: если отчёт открыт из панели, фото кликабельно (открывается крупно).
     Подпись «лучше, чем N% фото» надёжнее самого балла: прогнозы сжаты к середине шкалы.
     """
-    taken = rated_hashes(app.store)
+    taken = HashIndex(rated_hashes(app.store))
     everything = sorted(i["score"] for i in items)
     cards = []
     for item in sorted(items, key=lambda i: -i["score"]):
         if len(cards) >= limit:
             break
-        if is_dup(item["dhash"], taken) or not Path(item["path"]).is_file():
+        if taken.near(item["dhash"]) or not Path(item["path"]).is_file():
             continue
         try:
             quality, _flags = technical_quality(unpack(item["blob"]), item["w"], item["h"])
@@ -4640,7 +4933,7 @@ def best_cards(app, items, limit=24, token=None):
                          f'<figcaption><b>№{len(cards) + 1}</b> · лучше, чем {share:.0f}% фото<br>'
                          f'прогноз {item["score"]:.1f} · кач. {quality:.0f}<br>'
                          f'<small>{html.escape(str(where.parent))}</small></figcaption></figure>')
-            taken.append(item["dhash"])
+            taken.add(item["dhash"])
         except (OSError, ValueError, SyntaxError):
             continue
     return cards
@@ -4990,7 +5283,7 @@ def save_best(app, scope="folder", count=50, threshold=7.0):
     db = app.store.db
     saved = {(r[0], r[1], r[2]) for r in db.execute(
         "SELECT src_path,size,mtime FROM best_copies")}
-    chosen, hashes = [], []
+    chosen, hashes = [], HashIndex()
     for item in top_order(model, [i for i in items if i["score"] >= threshold]):
         if len(chosen) >= count:
             break
@@ -4999,16 +5292,16 @@ def save_best(app, scope="folder", count=50, threshold=7.0):
         except OSError:
             continue                       # файл временно недоступен — пропуск, не ошибка
         if (item["path"], st.st_size, int(st.st_mtime)) in saved:
-            hashes.append(item["dhash"])
+            hashes.add(item["dhash"])
             report_data["existing"] += 1
             continue
         quality, _flags = technical_quality(unpack(item["blob"]), item["w"], item["h"])
         if quality < MIN_BEST_QUALITY:
             report_data["low_quality"] += 1
             continue
-        if is_dup(item["dhash"], hashes):
+        if hashes.near(item["dhash"]):
             continue
-        hashes.append(item["dhash"])
+        hashes.add(item["dhash"])
         chosen.append((item, st))
     for item, st in chosen:
         try:
@@ -5033,7 +5326,7 @@ def pseudo_samples(app, teacher, pool, limit):
     good, bad = [], []
     for item in pool:
         feats = unpack(item["blob"])
-        score, doubt = teacher.predict(feats)
+        score, doubt = teacher.predict(feats, item["dhash"])
         if doubt < 0.6 and (score >= 8 or score <= 2):
             (good if score >= 8 else bad).append(
                 (feats, score, 0.25, item["dhash"]))
@@ -5042,7 +5335,7 @@ def pseudo_samples(app, teacher, pool, limit):
 
 
 def mean_error(model, samples):
-    return sum(abs(model.predict(s[0])[0] - s[1]) for s in samples) / len(samples)
+    return sum(abs(model.predict(s[0], s[3])[0] - s[1]) for s in samples) / len(samples)
 
 
 def self_train(app):
@@ -5056,8 +5349,9 @@ def self_train(app):
     teacher = train(app.store, verbose=False, samples=learn, save=False)
     if not teacher or not check:
         return "Оценки слишком однообразны для самообучения."
-    taken = rated_hashes(app.store)
-    pool = [i for i in candidates(app) if not is_dup(i["dhash"], taken)]
+    pool = list(candidates(app))
+    copies = HashIndex(rated_hashes(app.store)).near_many(i["dhash"] for i in pool)
+    pool = [i for i, copy in zip(pool, copies) if not copy]
     random.shuffle(pool)
     pool = pool[:3000]
     extra = pseudo_samples(app, teacher, pool, len(learn) // 2)
@@ -5073,6 +5367,8 @@ def self_train(app):
     final = train(app.store, verbose=False, samples=samples + extra, save=False)
     final.d["metrics"] = full.d["metrics"]      # метрики только по вашим оценкам
     final.d["count"] = len(samples)
+    if full.d.get("emb2old"):                   # прежний взгляд на фото, которые целиком ещё не посмотрены
+        final.d["emb2old"] = full.d["emb2old"]
     save_model(app.store, final.d)
     return (f"Самообучение помогло: ошибка {before:.2f} → {after:.2f}, "
             f"добавлено {len(extra)} примеров.")
@@ -5087,6 +5383,8 @@ def run_job(app, args):
     message = "Модель обучена."
     try:
         with job_lock(app.db_path, act):
+            if act in ("train", "train-quick", "self", "scores", "take"):
+                tune_threads(store)
             message = _run_job_locked(app, args, act, store, count, before, message)
     except JobBusy as exc:
         message = f"Ошибка: {exc}"
@@ -5250,7 +5548,8 @@ def excluded_prefixes(app):
 
 def _photos_where(app):
     lo, hi = path_bounds(str(app.source / app.focus).rstrip("/") + "/")
-    sql = "FROM photos WHERE feats IS NOT NULL AND ver=? AND path>=? AND path<?"
+    # «ver>0» включает индекс photos_ready: счётчик галереи стоит на каждой странице, а полный проход ей не нужен
+    sql = "FROM photos WHERE feats IS NOT NULL AND ver>0 AND ver=? AND path>=? AND path<?"
     params = [FEATURE_VERSION, lo, hi]
     for prefix in excluded_prefixes(app):
         elo, ehi = path_bounds(prefix)
@@ -6471,10 +6770,11 @@ class Panel:
                 + ("Держите телефон на зарядке и Wi-Fi, Termux не закрывайте." if ready else
                    "⚠ Вставьте ссылки на теги или сайты в поле ниже: без них мне негде искать."))
 
-    def worthy(self, score):
-        """Проходит ли фото порог строгости из настроек."""
-        chance = odds(self.model, score)
-        return chance is None or chance * 100 >= self.smart_settings()["strict"]
+    def worthy(self, items):
+        """Фото, которые проходят порог строгости из настроек."""
+        strict = self.smart_settings()["strict"]
+        chances = ((item, odds(self.model, item["score"])) for item in items)
+        return [item for item, chance in chances if chance is None or chance * 100 >= strict]
 
     def top_items(self, doubt=False):
         """Лучшие неоценённые фото всей галереи, прошедшие порог строгости. doubt: наоборот, самые спорные."""
@@ -6487,7 +6787,7 @@ class Panel:
             pool = [(abs((odds(self.model, i["score"]) or 0) - 0.5), i) for i in pool if self.model.sees(i["dhash"]) or self.blind()]
             ranked = (i for _gap, i in sorted(pool, key=lambda row: (row[0], row[1]["path"])))
             return list(itertools.islice(distinct(ranked, HashIndex(rated)), 30))
-        pool = top_order(self.model, [i for i in pool if self.worthy(i["score"])])
+        pool = top_order(self.model, self.worthy(pool))
         ranked = (item for item, _repeat in series_last(pool, rated)) if variety else pool
         return list(itertools.islice(distinct(ranked, HashIndex(rated), variety), TOP_SHOW))
 
@@ -6878,7 +7178,7 @@ class Panel:
             until = time.mktime(time.struct_time(morning))
         if trial:
             until = now + 1200
-        store.put("night", {"stage": "look", "until": until, "finish": 600 if trial else NIGHT_FINISH,
+        store.put("night", {"stage": "look", "until": until, "finish": 600 if trial else self.night_finish(),
                             "smart": self.smart_on, "auto": self.autotrain_on,
                             "quality": self.night_quality(), "ratings": self.ratings_count(), **self.night_counts()})
         store.put("night_model", store.get("model"))    # сравнивать будем с тем, что было вечером
@@ -6895,6 +7195,11 @@ class Panel:
                     "Обычная ночь делает то же самое, только дольше.")
         return (f"🌙 Учусь до {hour}:00. Поставьте телефон на зарядку, включите Wi-Fi, Termux не закрывайте. "
                 "Утром здесь будет отчёт.")
+
+    def night_finish(self):
+        """За сколько секунд до утра начать обучение: прошлое полное обучение с тройным запасом, остальное время нейросети смотрят фото."""
+        seconds = (self.model.d.get("metrics") or {}).get("seconds") if self.model.d.get("full") else None
+        return max(1200, min(900 + 3 * int(seconds), NIGHT_FINISH)) if seconds else NIGHT_FINISH
 
     def night_end(self, night, report=""):
         self.app.store.put("night", {})
@@ -7193,7 +7498,7 @@ class Panel:
         more = bool(pool)
         pool = top_order(self.model if learned else None, (i for i in pool if i["score"] >= line))
         if learned and not data.get("all") and not want:      # середнячками не добиваем: они по кнопке «остальные»
-            pool = [i for i in pool if self.worthy(i["score"])]
+            pool = self.worthy(pool)
         series, variety = [], bool(self.smart_settings()["variety"])
         # оценённое, скачанное, показанное раньше и все их копии больше не предлагаем
         taken, out, repeats = HashIndex(met), [], False
@@ -8199,8 +8504,8 @@ class Panel:
             rated_now = {r[0] for r in db0.execute("SELECT path FROM ratings WHERE path IS NOT NULL")}
             skipped_now = blocked_keys(self.app.store)
             near_rated = HashIndex(rated_hashes(self.app.store))
-            items = [i for i in items if i["path"] not in rated_now and i["key"] not in skipped_now
-                     and not near_rated.near(i["dhash"])]
+            items = [i for i in items if i["path"] not in rated_now and i["key"] not in skipped_now]
+            items = [i for i, copy in zip(items, near_rated.near_many(i["dhash"] for i in items)) if not copy]
             missing = [i for i in items if i["path"] not in self.scores]
             if missing and len(missing) <= BEST_ONTHEFLY:
                 for item in missing:                 # немного без прогноза: считаем сразу
