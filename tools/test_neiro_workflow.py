@@ -3858,6 +3858,21 @@ class SmartModeTests(unittest.TestCase):
         self.assertFalse(set(first) & set(second))
         self.assertTrue(set(first) | set(second) <= set(tags.values()))
 
+    def test_autopilot_takes_many_places_when_links_give_only_repeats(self):
+        panel, live = self.panel, Path(self.app.db_path).parent / "harvest_live.json"
+        site = self.root / "Harvest" / "a.example"
+        site.mkdir(parents=True)
+        names = [a + b for a in ("beach", "sea", "forest", "city", "night", "snow", "lake") for b in ("", " red", " blue", " old", " new", " big", " wide")]
+        tags = {name: "https://a.example/tag/" + name.replace(" ", "-") for name in names}
+        panel._tag_files = (0.0, {})
+        (site / "tag_links.json").write_text(json.dumps(tags), encoding="utf-8")
+        for name in tags:
+            panel.toggle_tag(name, "")
+        for skipped, pilot, count in ((800, True, APP.PLACES_STUCK), (100, True, APP.PLACES_MORE), (800, False, 0)):
+            live.write_text(json.dumps({"done": False, "target": 9000, "sites": {
+                "a": {"saved": 130, "skipped": skipped, "looked": 100, "trusted": 100}}}), encoding="utf-8")
+            self.assertEqual(len(panel.fresh_places("https://a.example/", pilot)), count)
+
     def test_second_network_waits_while_the_harvester_uses_it(self):
         panel = self.panel
         panel.start("scores")
@@ -3935,7 +3950,7 @@ class SmartModeTests(unittest.TestCase):
     def test_counter_explains_why_it_is_slow_and_what_to_do(self):
         def says(saved=20, looked=100, known=0, refused=30, judge=50, site=50, net=(100, 10, 40, 1e7), ago=600, **more):
             live = {"started": time.time() - ago, "target": 500, "judge": [judge, 100, 600, 1], "speed": "fast",
-                    "time": {"wall": 1000, "judge": judge * 10, "site": site * 10}, "net": {"a.example": list(net)},
+                    "time": {"wall": 1000, "judge": judge * 10, "site": site * 10, "lanes": 9}, "net": {"a.example": list(net)},
                     "sites": {"a.example": {"saved": saved, "looked": looked, "skipped": known, "refused": refused}}, **more}
             with self.running(live, net=more.get("net_kind", "emb2")):
                 return self.panel.harvest_card(self.panel.harvest_numbers(), True)["text"]
@@ -3944,6 +3959,7 @@ class SmartModeTests(unittest.TestCase):
         self.assertIn("🧠 нейросеть смотрит фото 50%, 🌐 сайты отвечают 40%, ⏸ паузы между запросами 10%", text)
         self.assertIn("не в вашем вкусе 60, скачано 40", text)
         self.assertIn("a.example 2/мин (отвечает 0.4 с)", text)
+        self.assertIn("Потоков: 9. Судит быстрая нейросеть: 0.5 с на фото, занята 8%", text)
         self.assertIn("➡ 1) Нейросеть не успевает", text)
         self.assertIn("➡ 1) Почти всё на этих ссылках у вас уже есть", says(known=900))
         self.assertIn("повторов 90%", says(known=900))

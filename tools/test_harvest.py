@@ -912,6 +912,174 @@ class RedJudge:
         self.kept += 1
 
 
+class PagerTests(unittest.TestCase):
+    """Новое в любимом теге лежит на сотой странице: дойти до него быстро и запомнить место."""
+
+    def walk(self, new_from, end, mark=None, news=3):
+        pager = H.Pager("https://a.example/tags/x/", mark)
+        pager.learn("https://a.example/tags/x/page/2/")
+        number, path = 1, []
+        while number and len(path) < 300 and sum(n >= new_from and n <= end for n in path) < news:
+            path.append(number)
+            number = pager.after(number, "none" if number > end else "new" if number >= new_from else "old")
+        return path, pager.keep()
+
+    def test_new_photos_are_found_by_leaps(self):
+        path, kept = self.walk(101, 1000)
+        self.assertEqual(path, [1, 2, 4, 8, 16, 32, 64, 128, 129, 130])
+        self.assertEqual((kept["page"], kept["back"][0], kept["back"][-1]), (130, 127, 65))      # перепрыгнутое не забыто
+        again, _kept = self.walk(131, 1000, {"page": 130, "back": []})
+        self.assertEqual(again[:3], [1, 130, 131])                       # во второй раз сразу туда
+
+    def test_end_of_the_list_is_found_and_nothing_is_missed(self):
+        path, _kept = self.walk(81, 90, news=99)
+        self.assertTrue(set(range(81, 91)) <= set(path))
+        self.assertLess(len(path), 30)
+        path, kept = self.walk(1000, 60)                                 # нового нет вовсе
+        self.assertLess(len(path), 15)
+        self.assertEqual(kept, {"page": 60, "back": []})
+        self.assertEqual(self.walk(1, 3, news=99)[0], [1, 2, 3, 4])      # всё новое: подряд до конца
+        self.assertEqual(self.walk(1, 1, news=99)[0], [1, 2])
+
+    def test_page_addresses_of_different_sites(self):
+        for start, second, third in (("https://a.example/tag/x/", "https://a.example/tag/x/2/", "https://a.example/tag/x/3/"),
+                                     ("https://a.example/x", "https://a.example/x?sort=1&page=2", "https://a.example/x?sort=1&page=3"),
+                                     ("https://a.example/x.html", "https://a.example/x-2.html", "https://a.example/x-3.html")):
+            pager = H.Pager(start)
+            pager.learn(second)
+            self.assertEqual((pager.url(1), pager.url(3)), (start, third))
+            self.assertEqual([pager.number(u) for u in (start, second, third, start + "zz")], [1, 2, 3, 0])
+        pager = H.Pager("https://a.example/?q=x")
+        pager.learn("https://a.example/?q=x&offset=20", 20)
+        self.assertEqual((pager.url(4), pager.number("https://a.example/?q=x&offset=40")), ("https://a.example/?q=x&offset=60", 3))
+
+    def site(self, pages, link, data=False):
+        """Тег из pages страниц по 4 галереи. link(n): как страница n ссылается дальше. data: дальше первой только данные."""
+        asked = []
+
+        class Site(http.server.BaseHTTPRequestHandler):
+            def do_GET(handler):
+                path = handler.path
+                asked.append(path)
+                found = re.fullmatch(r"/tag/x/(?:page/(\d+)/)?", path)
+                number = int(found[1] or 1) if found and not (data and found[1]) else 0
+                portion = re.fullmatch(r"/tag/x/\?limit=4&offset=(\d+)", path) if data else None
+                photo = re.fullmatch(r"/f/(\d+)\.jpg", path)
+                gallery = re.fullmatch(r"/g/(\d+)/", path)
+                if portion:
+                    first = int(portion[1]) // 4 + 1
+                    body, kind = json.dumps([{"g_url": f"{base}/g/{first * 10 + i}/", "t_url": f"{base}/t/{first * 10 + i}.jpg", "desc": 'A "b"', "h": 450}
+                                             for i in range(4) if first <= pages]).encode(), "text/html"
+                elif path.startswith("/t/"):
+                    out = io.BytesIO()
+                    Image.new("RGB", (60, 70)).save(out, "JPEG")
+                    body, kind = out.getvalue(), "image/jpeg"
+                elif photo:
+                    rnd = random.Random(int(photo[1]))
+                    image = Image.new("RGB", (6, 7))
+                    image.putdata([tuple(rnd.randrange(256) for _ in range(3)) for _ in range(42)])
+                    out = io.BytesIO()
+                    image.resize((600, 700), Image.Resampling.BICUBIC).save(out, "JPEG", quality=90)
+                    body, kind = out.getvalue(), "image/jpeg"
+                elif gallery:
+                    body, kind = f'<a href="/f/{gallery[1]}.jpg"><img src="/t/{gallery[1]}.jpg"></a>'.encode(), "text/html"
+                elif number and number <= pages:
+                    body, kind = ("".join(f'<a href="/g/{number * 10 + i}/"><img src="/t/{number * 10 + i}.jpg"></a>' for i in range(4))
+                                  + link(number)).encode(), "text/html"
+                else:
+                    return handler.send_error(404)
+                handler.send_response(200)
+                handler.send_header("Content-Type", kind)
+                handler.send_header("Content-Length", str(len(body)))
+                handler.end_headers()
+                handler.wfile.write(body)
+
+            def log_message(handler, *_):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        return base, asked
+
+    def harvest(self, url, out, **kw):
+        return H.harvest(url, out, **{"max_photos": 8, "delay": 0, "min_side": 300, "min_bytes": 1000, "allow_local": True, "log": lambda *_: None,
+                                      "tags": True, "exact_tag": True, "per_tag": 0, "max_tags": 0, "max_pages": 400, **kw})
+
+    def known(self, out, base, pages):
+        out.mkdir(parents=True, exist_ok=True)
+        with (out / H.MANIFEST).open("w", encoding="utf-8") as handle:
+            for n in range(1, pages + 1):
+                for i in range(4):
+                    handle.write(json.dumps({"page": f"{base}/g/{n * 10 + i}/", "url": f"{base}/f/{n * 10 + i}.jpg", "sha256": f"{n}-{i}"}) + "\n")
+
+    def test_harvest_reaches_the_first_new_page_and_remembers_it(self):
+        following = lambda n: f'<a rel="next" href="/tag/x/page/{n + 1}/">Next</a>'       # видна только следующая страница
+        base, asked = self.site(70, following)
+        lists = lambda: [int(m[1] or 1) for m in (re.fullmatch(r"/tag/x/(?:page/(\d+)/)?", p) for p in asked) if m]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "site"
+            self.known(out, base, 40)
+            self.assertEqual(self.harvest(base + "/tag/x/", out)["saved"], 8)
+            self.assertEqual(lists()[:7], [1, 2, 4, 8, 16, 32, 64])
+            kept = H.Marks(out).get(base + "/tag/x/")
+            self.assertGreaterEqual(kept["page"], 64)
+            asked.clear()
+            self.assertEqual(self.harvest(base + "/tag/x/", out)["saved"], 8)
+            self.assertEqual(lists()[:2], [1, kept["page"]])                 # закладка
+            stats = self.harvest(base + "/tag/x/", out, max_photos=1000)
+            self.assertEqual(stats["saved"], 30 * 4 - 16)                    # до конца тега, с перепрыгнутым: ничего не пропало
+            self.assertEqual(stats["errors"], 0)                             # страница за концом списка это не ошибка
+
+    def test_pages_are_guessed_when_the_site_has_no_button(self):
+        base, asked = self.site(5, lambda n: "")
+        shared = H.RunShared()
+        with tempfile.TemporaryDirectory() as tmp:
+            stats = self.harvest(base + "/tag/x/", Path(tmp), max_photos=100, shared=shared)
+        self.assertEqual(stats["saved"], 20)
+        self.assertGreater(list(shared.turns.values())[0], 0)
+        base, asked = self.site(1, lambda n: "")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.harvest(base + "/tag/x/", Path(tmp), max_photos=100)["saved"], 4)
+        self.assertLessEqual(sum(p.startswith("/tag/x") for p in asked), 2 + H.Pager.GUESSES)
+
+    def test_rest_of_the_list_that_comes_as_data(self):
+        base, asked = self.site(40, lambda n: "", data=True)
+        shared = H.RunShared()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            self.known(out, base, 20)
+            stats = self.harvest(base + "/tag/x/", out, max_photos=8, shared=shared)
+            self.assertEqual((stats["saved"], stats["errors"]), (8, 0))
+            kept = H.Marks(out).get(base + "/tag/x/")["page"]
+            self.assertGreater(kept, 20)
+        self.assertIn("/tag/x/?limit=4&offset=124", asked)                   # страницы 2, 4, 8, 16, 32
+        asked.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.harvest(base + "/tag/x/", Path(tmp), max_photos=12, shared=shared)["saved"], 12)
+        self.assertEqual([p for p in asked if p.startswith("/tag/")][:2], ["/tag/x/", "/tag/x/?limit=4&offset=4"])      # уже не гадаем
+
+    def test_data_becomes_a_page(self):
+        url = "https://a.example/tag/x/?offset=20"
+        nested = {"next": "/tag/x/?offset=40", "items": [{"link": "/g/1/", "title": "<b>", "cover": {"src": "https://cdn.a.example/1.jpg"}},
+                                                         {"link": "https://ad.example/x/", "img": "//cdn.a.example/2.jpg"}]}
+        view = H.page_view(H.json_page(json.dumps(nested), url), url)
+        self.assertEqual([(t["kind"], t["url"]) for t in view["tiles"]][0], ("page", "https://a.example/g/1/"))
+        self.assertNotIn("ad.example", H.json_page(json.dumps(nested), url))      # чужие сайты не открываем
+        self.assertIn('<a href="/g/5/">', H.json_page(json.dumps({"html": '<a href="/g/5/"><img src="/5.jpg"></a>'}), url))
+        for empty in ("[]", "{}", '{"a": 1}', "[" * 5000, "{нет", '["x"]'):
+            self.assertIsNone(H.json_page(empty, url))
+
+    def test_link_without_new_photos_gives_way_only_when_others_wait(self):
+        base, _asked = self.site(300, lambda n: f'<a href="/tag/x/page/{n + 1}/">{n + 1}</a>')
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            self.known(out, base, 300)
+            self.assertEqual(self.harvest(base + "/tag/x/", out, patience=1e-9, waiting=lambda: True)["later"], 1)
+            self.assertNotIn("later", self.harvest(base + "/tag/x/", out, patience=1e-9, waiting=lambda: False))
+
+
 class TasteGateTests(unittest.TestCase):
     """Модель решает до скачивания: некрасивое не сохраняется, слабые галереи не открываются."""
 

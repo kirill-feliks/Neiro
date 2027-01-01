@@ -128,6 +128,7 @@ MOOD_MAX = 1.0                 # больше чем на балл настро�
 FLOOR_PAIRS = 0.7              # модель угадывает хуже: слабые фото сама не убирает
 AUTO_DIR = "Авто"              # одна папка автопилота в NEIRO_Best; раньше была своя на каждый день
 AUTO_NAME = re.compile(r"(?:^|_)\d{2,3}_([0-9a-f]{16}|[0-9a-f]{6})_")     # отпечаток фото в имени копии
+PLACES_STUCK = 30              # а столько, если прошлый сбор встречал почти одни повторы
 PLACES_MORE, PLACES_DRY = 3, 10   # сколько своих мест автопилот добавляет к вашим ссылкам: всегда и когда новое кончается
 VEC_JOBS = ("phone-vec", "big-vec")      # просмотр фото порциями: уступает обучению на ваших оценках
 JUDGE_FIRST = 3600             # пока сборщик отбирает фото нейросетью, вторая очередь фото ждёт, но не дольше
@@ -7740,15 +7741,17 @@ class Panel:
             live = json.loads((Path(self.app.db_path).parent / "harvest_live.json").read_text(encoding="utf-8"))
             saved = sum(row.get("saved", 0) for row in live["sites"].values())
             dry = live["done"] and (not saved or saved < (live.get("target") or 0) / 4)
+            total = lambda *keys: sum(row.get(key, 0) for row in live["sites"].values() for key in keys)
+            stuck = pilot and total("skipped", "duplicates") > 2 * max(50, total("looked", "trusted"))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            dry = False
-        count = PLACES_DRY if dry else PLACES_MORE if pilot else 0
+            dry = stuck = False
+        count = PLACES_STUCK if stuck else PLACES_DRY if dry else PLACES_MORE if pilot else 0
         if not count:
             return []
         known, now = set(re.split(r"[\s,;]+", links)), time.time()
         found = self.favourite_links()[:60]
         if self.tag_list:
-            found += [self.tag_list[i].get("url", "") for i in self.smart_tags(5)[0]]
+            found += [self.tag_list[i].get("url", "") for i in self.smart_tags(max(5, count))[0]]
         used = self.app.store.get("place_used") or {}     # недавние отдыхают: каждый раз другие места
         found = [url for url in dict.fromkeys(found) if url.startswith("http") and url not in known]
         return sorted(found, key=lambda url: now - used.get(url, 0) < SMART_TAG_REST)[:count]
@@ -9034,6 +9037,7 @@ class Panel:
         pause_share = site * pause / max(0.1, pause + answer)
         known, looked, refused, saved = total("skipped") + total("duplicates"), total("looked"), total("refused"), total("saved")
         met = known + refused + saved + total("small") + total("errors")
+        load = self.judge_load(live)
         parts = [(judge, "🧠 нейросеть смотрит фото"), (site - pause_share, "🌐 сайты отвечают"),
                  (pause_share, "⏸ паузы между запросами"), (1 - judge - site, "⚙ телефон разбирает файлы")]
         lines = [f"🐢 Почему {rate:.0f} в минуту, а не {self.GOAL_RATE}. Последние {last['minutes']:.0f} мин:",
@@ -9051,9 +9055,13 @@ class Panel:
                 extra += ["просит делать паузы"] if name in (live.get("slow") or {}) else []
                 told.append(f"{name} {row.get('saved', 0) / last['minutes']:.0f}/мин" + (f" ({', '.join(extra)})" if extra else ""))
             lines.append("Сайты: " + "; ".join(told) + ".")
-        advice, load = [], self.judge_load(live)
+        lanes = live["time"].get("lanes")
+        if load or lanes:
+            lines.append((f"Потоков: {lanes}. " if lanes else "") + (f"Судит {'сильная' if self.judge_net() == 'emb' else 'быстрая'} нейросеть: "
+                         f"{load[0]:.1f} с на фото, занята {load[1]:.0%}." if load else ""))
+        advice = []
         if known > 3 * max(looked, 20):
-            advice.append("почти всё на этих ссылках у вас уже есть. Добавьте новые теги и сайты: это поможет больше всего")
+            advice.append("почти всё на этих ссылках у вас уже есть. Ищу новое глубже и в тегах по вашему вкусу, но новые сайты помогут больше всего")
         if judge >= 0.4:
             each = f" ({load[0]:.1f} с на фото)" if load else ""
             if self.judge_net() == "emb" and Path(self.app.vision_model).is_file():
