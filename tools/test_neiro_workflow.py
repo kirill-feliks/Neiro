@@ -2543,20 +2543,49 @@ class GoldJudgeTests(unittest.TestCase):
         self.assertEqual(APP.level_rates([1.0] * 10, [10.0] * 5 + [1.0] * 5), {})
         self.assertIn("🔥 94%", " ".join(APP.check_lines({"pairs": 0.9, "levels": {"🔥": 0.94}})))
 
-    def test_sure_line_finds_the_softest_strictness_with_wanted_accuracy(self):
+    def test_sure_line_takes_the_widest_top_with_wanted_accuracy(self):
         import numpy as np
         r = np.random.default_rng(5)
-        chance = r.random(8000)
-        good = r.random(8000) < chance                                  # шанс честный
-        found = APP.sure_line(chance, good)
-        right = lambda line: good[chance * 100 >= line].mean()
-        self.assertGreaterEqual(right(found["line"]), APP.SURE)
-        self.assertLess(right(found["line"] - 5), APP.SURE)             # мягче уже нельзя
-        self.assertAlmostEqual(found["share"], 1 - found["line"] / 100, delta=0.02)
-        weak = APP.sure_line(chance * 0.85, r.random(8000) < chance * 0.85)
-        self.assertLess(weak["good"], APP.SURE)                         # такой точности нет: честно отдаём лучшее
-        self.assertGreater(weak["good"], 0.75)
-        self.assertIsNone(APP.sure_line(chance[:20], good[:20]))
+        score = r.random(8000)
+        good = r.random(8000) < score                                   # шанс честный: балл и есть шанс
+        found = APP.sure_line(score, good)
+        self.assertGreaterEqual(found["good"], APP.SURE)
+        self.assertAlmostEqual(found["score"], 0.92, delta=0.04)        # среди верхних 10% нравятся 95%
+        self.assertAlmostEqual(found["share"], float((score >= found["score"]).mean()), delta=0.001)
+        wider = [step for step in found["steps"] if step[2] > found["share"]]
+        self.assertTrue(wider and all(step[1] < APP.SURE for step in wider))
+        weak = APP.sure_line(score, r.random(8000) < score * 0.8)
+        self.assertLess(weak["good"], APP.SURE)                         # такой точности нет: самая узкая верхушка и честная цифра
+        self.assertEqual(weak["share"], weak["steps"][0][2])
+        self.assertIsNone(APP.sure_line(score[:100], good[:100]))
+
+    def test_sure_mode_narrows_itself_when_picked_photos_disappoint(self):
+        import numpy as np
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE ratings(dhash TEXT, score REAL, ts REAL)")
+        kept = {}
+        store = SimpleNamespace(db=db, get=kept.get, put=kept.__setitem__)
+        steps = [[9.0, 0.97, 0.01], [8.5, 0.96, 0.02], [8.0, 0.95, 0.04], [7.0, 0.8, 0.09]]
+        sure = {"score": 8.0, "good": 0.95, "share": 0.04, "steps": steps}
+        model = SimpleNamespace(d={"metrics": {"top": {"sure": sure}}})
+        self.assertEqual(APP.sure_rule(store, model), {"score": 8.0, "good": 0.95, "share": 0.04, "liked": 0, "seen": 0})
+        rate = lambda code, score: db.execute("INSERT INTO ratings VALUES(?,?,?)", (code, score, time.time()))
+        for n in range(20):
+            rate(f"good{n}", 9.0)
+        APP.sure_note(store, [f"good{n}" for n in range(20)] + ["good1", "unrated"])
+        self.assertEqual(len(kept["sure_picked"]), 21)
+        self.assertEqual(APP.sure_rule(store, model)["score"], 8.0)     # всё понравилось: шире проверенного не берём
+        for n in range(3):
+            rate(f"bad{n}", 1.0)
+        APP.sure_note(store, [f"bad{n}" for n in range(3)])
+        rule = APP.sure_rule(store, model)
+        self.assertEqual((rule["score"], rule["liked"], rule["seen"]), (8.5, 20, 23))
+        for n in range(30):
+            rate(f"worse{n}", 6.0)                                      # 👌 это ещё не «вкусно»
+        APP.sure_note(store, [f"worse{n}" for n in range(30)])
+        self.assertEqual(APP.sure_rule(store, model)["score"], 9.0)     # уже некуда: самая узкая
+        self.assertIsNone(APP.sure_rule(store, SimpleNamespace(d={"metrics": {"top": {"sure": {"line": 70, "good": 0.9}}}})))
+        self.assertIsNone(APP.sure_rule(store, None))
 
     def test_growth_compares_half_of_ratings_with_all_of_them(self):
         import numpy as np
@@ -2598,7 +2627,7 @@ class GoldJudgeTests(unittest.TestCase):
         self.assertEqual(fill, sorted(fill, reverse=True))
         text = " ".join(APP.check_lines({"pairs": 0.9, "top": top}))
         self.assertIn("P@10", text)
-        self.assertIn(f"при строгости {top['sure']['line']}%", text)
+        self.assertIn(f"верхние {top['sure']['share']:.1%}", text)
         self.assertIsNone(APP.top_check(self.samples[:100], y[:100], blind[:100], [0] * 100))
 
     def test_being_a_reference_photo_gives_no_hint_about_the_answer(self):
@@ -3134,7 +3163,7 @@ class SmartModeTests(unittest.TestCase):
     def test_bad_settings_are_clamped_and_running_search_is_not_doubled(self):
         self.panel.smart_config({"count": "abc", "tags": 999, "hours": -4, "speed": "warp"})
         self.assertEqual(self.panel.smart_settings(),
-                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1})
+                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0})
         with mock.patch.object(self.panel, "harvest_running", return_value=True):
             self.assertIn("уже идёт", self.panel.smart_config({"go": True})["msg"])
         self.assertEqual(self.harvests, [])
@@ -3563,6 +3592,44 @@ class SmartModeTests(unittest.TestCase):
             order = [i["dhash"] for i in APP.take_order(model, pool, set(), [], 70, True)]
             self.assertEqual(order, [1, 2, 3, 4, 0, 5, 6, 7])
             self.assertEqual([i["dhash"] for i in APP.take_order(model, pool, set(), [], 70, False)], list(range(8)))
+            rule = {"score": 8.0}                                   # «режим 95%»: до нужного числа слабыми не добиваем
+            self.assertEqual([i["dhash"] for i in APP.take_order(model, pool, set(), [], 70, False, rule)], [0, 1, 2])
+
+    def test_sure_mode_works_in_top_picking_and_download(self):
+        store, panel = self.app.store, self.panel
+        for i in range(12):
+            make_photo(self.root / "Harvest/x" / f"t{i}.jpg", 0.9 - 0.06 * i, 7000 + 41 * i)
+        with mock.patch.multiple(APP, MIN_BEST_QUALITY=-1, SERIES_SIMILAR=2.0):
+            panel.start("scan")
+            panel.start("scores")
+            new = sorted((panel.scores[i["path"]][0] for i in APP.candidates(self.app)), reverse=True)
+            line = new[4]
+            data = store.get("model")
+            data["metrics"]["top"] = {"p5": 1, "p10": 1, "ndcg": 1, "gold10": 1, "before": {"p10": 1, "ndcg": 1}, "strict": {},
+                                      "sure": {"score": line, "good": 0.96, "share": 0.02, "steps": [[line, 0.96, 0.02]]}}
+            store.put("model", data)
+            panel.model = APP.load_model(store)
+            above = sum(score >= line for score in new)
+            page = panel.recent_photos({"kind": "top"})
+            self.assertEqual((page["sure"]["on"], page["sure"]["good"]), (False, 0.96))
+            panel.smart_settings({"sure": 1})
+            page = panel.recent_photos({"kind": "top"})
+            self.assertEqual((page["sure"]["on"], page["sure"]["now"]), (True, above))
+            self.assertTrue(page["items"] and len(page["items"]) <= above)
+            panel.recent_rate({"id": page["items"][0]["id"], "answer": "bad"})
+            code = f"{panel.recent_items[page['items'][0]['id']]['dhash']:016x}"
+            self.assertEqual(store.get("sure_picked"), [code])      # на своих ошибках режим себя проверяет
+            self.assertEqual(panel.recent_photos({"kind": "top"})["sure"]["seen"], 1)
+            panel.take({"count": 50})
+            picked = store.get("auto_picked")
+            self.assertTrue(0 < len(picked) < above)
+            scores = {hsh: panel.scores[path][0] for path, hsh in store.db.execute("SELECT path,dhash FROM photos") if path in panel.scores}
+            self.assertTrue(all(scores[c] >= line - 0.001 for c in picked))
+            self.assertIn("Режим 95%", panel.done)
+            self.assertEqual(set(store.get("sure_picked")), {code, *picked})
+            panel.take({"count": 50})
+            self.assertIn("почти верных сейчас нет", panel.done)
+            self.assertIsNone(panel.recent_photos({"kind": "doubt"})["sure"])
 
     def test_candidates_are_looked_at_before_the_choice(self):
         import numpy as np

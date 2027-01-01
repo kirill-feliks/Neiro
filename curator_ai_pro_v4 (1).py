@@ -98,12 +98,13 @@ MIN_BEST_QUALITY = 4.0         # ниже — технический брак, �
 BROWSE_MODES = ("v_all", "v_liked", "v_disliked")   # режимы просмотра с кнопками «Назад/Дальше»
 IMPORT_BATCH = 300             # сколько фото из выбранной папки добавлять за один раз
 PHONE_VEC_SECONDS = 600        # векторы на телефоне: одна порция, потом очередь отдаётся обучению
-MODEL_REV = 5                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
+MODEL_REV = 6                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
 SMART_TICK = 15                # «Умный режим»: как часто решать, что делать дальше, сек
-SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1}   # настройки поиска
+SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0}   # настройки поиска
 SMART_TAG_REST = 3 * 86400     # недавно собранный тег отдыхает, пока есть другие
 TASTY_LINE = 8.0               # «вкусное»: 👍 и 🔥, но не 👌
-SURE = 0.95                    # «🎯 Точность 95%»: сколько из показанных должно понравиться
+SURE = 0.95                    # «🎯 Режим 95%»: сколько из показанных должно понравиться
+SURE_FROM, SURE_LAST = 30, 60  # самая узкая верхушка при проверке вслепую; по скольким вашим последним ответам режим себя проверяет
 MIRROR_SIDE, MIRROR_FROM = 20, 30   # «Проверить себя»: столько лайков и столько дизлайков за раз; с какого числа ответов показывать итог
 MIRROR_REST = 12 * 3600        # только что оценённое не переспрашиваем: вы его ещё помните
 BEST_GRID_TOP = 10             # сетка «Выбрать и скачать»: только верхние 10% рейтинга
@@ -2185,7 +2186,7 @@ def top_check(samples, y, blind, folds, batch=100, rounds=30):
     """Что попадает в верхушку, если показывать пачками: всё вслепую, серии целиком в одном фолде.
 
     Возвращает {p5, p10, ndcg, gold10, before: то же без судьи, strict: {строгость: [заполнено мест, вкусных]},
-    sure: при какой строгости нравятся SURE показанных}."""
+    sure: черта «режима 95%»}."""
     import numpy as np
     vectors = max((EMB_VECS, PHONE_VECS), key=lambda v: sum(smp[3] in v for smp in samples))
     rows = [i for i, smp in enumerate(samples) if smp[3] in vectors]
@@ -2219,22 +2220,52 @@ def top_check(samples, y, blind, folds, batch=100, rounds=30):
                  for pick in picks]
         count = sum(len(x) for x in shown)
         strict[str(line)] = [round(count / (10 * rounds), 3), round(sum(x.sum() for x in shown) / count, 3) if count else None]
-    return {**rate(base + judge), "before": rate(base), "strict": strict, "sure": sure_line(chance, good), "n": len(rows)}
+    return {**rate(base + judge), "before": rate(base), "strict": strict, "sure": sure_line(base, good), "n": len(rows)}
 
 
-def sure_line(chance, good):
-    """Самая мягкая строгость, при которой нравятся SURE показанных фото; если такой нет, самая точная из возможных."""
-    best = None
-    for line in range(50, 100, 5):                # дальше 95 ползунок строгости не идёт
-        shown = good[chance * 100 >= line]
-        if len(shown) < 50:                       # на горстке фото доля случайна
-            break
-        found = {"line": line, "good": round(float(shown.mean()), 3), "share": round(len(shown) / len(good), 3)}
-        if best is None or found["good"] > best["good"]:
-            best = found
-        if found["good"] >= SURE:
-            break
-    return best
+def sure_line(scores, good):
+    """Черта «режима 95%»: самая широкая верхушка, где нравятся SURE фото; если такой нет, самая узкая.
+
+    Строгость по шансу так высоко не достаёт: у верхних 4% фото шанс общий, а у самых верхних промахов меньше.
+    steps: [[балл от, доля удачных (чуть занижена: фото мало), доля прошедших]], узкие первыми."""
+    import numpy as np
+    order, steps, size = np.argsort(-scores, kind="stable"), [], SURE_FROM
+    while size <= len(order) / 4:
+        top = order[:size]
+        steps.append([math.floor(float(scores[top[-1]]) * 1000) / 1000, round(float(good[top].sum() + 1) / (size + 2), 3), round(size / len(order), 4)])
+        size = int(size * 1.5)
+    if not steps:
+        return None
+    score, rate, share = next((step for step in reversed(steps) if step[1] >= SURE), steps[0])
+    return {"score": score, "good": rate, "share": share, "steps": steps}
+
+
+def sure_rule(store, model):
+    """Черта «режима 95%» с поправкой на жизнь: {score, good, share, liked, seen} или None (нужно полное обучение).
+
+    liked из seen: сколько отобранных этим режимом фото вам правда понравилось. Если меньше SURE, верхушка сужается."""
+    found = (((model.d.get("metrics") if model else None) or {}).get("top") or {}).get("sure")
+    if not found or not found.get("steps"):
+        return None
+    marks = dict(store.db.execute("SELECT dhash,score FROM ratings ORDER BY ts"))
+    answers = [marks[code] >= TASTY_LINE for code in store.get("sure_picked") or [] if code in marks][-SURE_LAST:]
+    live = (sum(answers) + SURE * 40) / (len(answers) + 40)            # один промах ещё ничего не значит
+    want = found["share"] * min(1.0, (1 - SURE) / (1 - live) + 1e-6)
+    score, rate, share = next((step for step in reversed(found["steps"]) if step[2] <= want), found["steps"][0])
+    return {"score": score, "good": rate, "share": share, "liked": sum(answers), "seen": len(answers)}
+
+
+def sure_keep(model, items, rule):
+    """Фото выше черты, о которых есть мнение нейросети (если она вообще участвует)."""
+    plain = not (model.d.get("emb") or model.d.get("emb2"))
+    return [i for i in items if i["score"] >= rule["score"] and (plain or model.sees(i["dhash"]))]
+
+
+def sure_note(store, codes):
+    """Запомнить, что показал «режим 95%»: по вашим оценкам этих фото он себя проверяет."""
+    old = store.get("sure_picked") or []
+    known = set(old)
+    store.put("sure_picked", (old + [code for code in dict.fromkeys(codes) if code not in known])[-5000:])
 
 
 def level_rates(scores, y):
@@ -2466,8 +2497,8 @@ def check_lines(metrics):
             for line, (fill, good) in top["strict"].items()) + ".")
         sure = top.get("sure")
         if sure:
-            lines.append(f"🎯 Самый точный отбор: при строгости {sure['line']}% нравятся {sure['good']:.0%} показанных, "
-                         f"проходит {sure['share']:.0%} фото. Кнопка есть в «🏆 Топ-48».")
+            lines.append(f"🎯 Режим 95%: берёт верхние {sure['share']:.1%} фото, из таких вам нравились {sure['good']:.0%}. Чтобы набрать "
+                         f"20 таких, надо выбирать примерно из {round(20 / sure['share'], -2):.0f} новых: чем больше выбор, тем точнее топ.")
     levels = metrics.get("levels")
     if levels:
         lines.append("Насколько верно ставит выше ваших 👎: " + ", ".join(f"{mark} {rate:.0%}" for mark, rate in levels.items()) + ".")
@@ -5199,12 +5230,15 @@ def take_look(app, model, pool, count, choose):
     return made
 
 
-def take_order(model, pool, taken, rated, strict, variety):
-    """Очередь на отбор: сначала разные достойные фото, потом похожие на них кадры, и только затем те, что чуть слабее."""
+def take_order(model, pool, taken, rated, strict, variety, rule=None):
+    """Очередь на отбор: сначала разные достойные фото, потом похожие на них кадры, и только затем те, что чуть слабее.
+
+    rule: черта «режима 95%», слабее неё не берём совсем."""
     chance = {id(i): odds(model, i["score"]) for i in pool}
-    good = [i for i in pool if chance[id(i)] is None or chance[id(i)] * 100 >= strict]
+    good = [i for i in pool if i["score"] >= rule["score"]] if rule else [
+        i for i in pool if chance[id(i)] is None or chance[id(i)] * 100 >= strict]
     first, series = {id(i) for i in good}, []
-    for part in (good, [i for i in pool if id(i) not in first]):
+    for part in (good, [] if rule else [i for i in pool if id(i) not in first]):
         if variety:
             yield from distinct((i for i, again in series_last(part, rated) if not again), taken, True, series)
         yield from distinct(part, taken, False)
@@ -5224,15 +5258,16 @@ def take_best(app, model, count):
     met = [int(h, 16) for h in before + (store.get("top_saved") or [])] + ignored_photos(store)
     met += rated + [i["dhash"] for i in items if i["path"] in copied]
     pool = [i for i in items if i["path"] not in copied]
+    rule = sure_rule(store, model) if settings["sure"] else None
 
     def choose():
         order = top_order(model, [i for i in pool if i["score"] >= settings["floor"]], max(400, 4 * count))
         place = {id(i): n for n, i in enumerate(order)}
-        queue = take_order(model, order, HashIndex(met), rated, settings["strict"], settings["variety"])
+        queue = take_order(model, order, HashIndex(met), rated, settings["strict"], settings["variety"], rule)
         return sorted(itertools.islice(queue, count), key=lambda i: place[id(i)])
     looked = take_look(app, model, pool, count, choose)
     set_status("Отбираю лучшие…")
-    chosen = choose()
+    chosen = sure_keep(model, choose(), rule) if rule else choose()
     folder, day, done, levels, problem, started = app.best_dir / AUTO_DIR, time.strftime("%Y-%m-%d"), [], {}, "", time.time()
     for item in chosen:
         code = f"{item['dhash']:016x}"
@@ -5247,6 +5282,11 @@ def take_best(app, model, count):
         progress(len(done), len(chosen), started, "Откладываю лучшие фото")
     store.put("auto_picked", (before + done)[-20000:])
     store.put("take_done", {"n": len(done), "ts": time.time()})
+    if rule:
+        sure_note(store, done)
+    if not done and rule and not problem:
+        return (f"🎯 Режим 95%: среди {len(items)} новых фото почти верных сейчас нет (проходят верхние {rule['share']:.1%}). "
+                "Нажмите «🔎 Искать сейчас» или выключите режим в «🏆 Топ-48».")
     if not done:
         return problem.strip() or "Новых достойных фото нет: всё лучшее вы уже оценили или отобрали. Нажмите «🔎 Искать сейчас»."
     text = (f"🏆 Отобрал {len(done)} лучших из {len(items)} новых фото всех папок. "
@@ -5254,7 +5294,9 @@ def take_best(app, model, count):
             + f". Папка {BEST_DIR_NAME}/{AUTO_DIR}.")
     if looked:
         text += f" Перед отбором нейросеть рассмотрела ещё {looked}."
-    if len(chosen) < count:
+    if rule:
+        text += f" 🎯 Режим 95%: слабее не брал, из таких вам нравились {rule['good']:.0%}."
+    elif len(chosen) < count:
         text += f" Просили {count}, но остальные ниже {settings['floor']} баллов или повторяют прежние."
     return text + problem
 
@@ -5763,6 +5805,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <button id="y_open" style="width:100%;margin-top:8px">🪞 Проверить себя: где мой потолок (40 фото)</button>
 <button id="w_open" style="width:100%;margin-top:8px">⚖ Сравнение: точный балл новым фото</button>
 <div class="row" style="margin-bottom:0"><button id="take_go" class="yes">🏆 Отобрать лучшие фото</button><label style="font-size:13px">сколько штук (и автопилоту на день)<input class="sin" id="s_take" type="number" min="1" max="500"></label></div>
+<label style="display:block;font-size:13px;margin:6px 2px 0"><input type="checkbox" id="s_sure"> 🎯 Режим 95%: только самые верные, пусть и меньше, чем просили</label>
 <button id="t_open" class="yes" style="width:100%;margin-top:8px">🏆 Топ-48: оценить и сохранить</button>
 <button id="f_open" style="width:100%;margin-top:8px">🆕 Новые фото: посмотреть и оценить</button>
 <button id="low_open" style="width:100%;margin-top:8px">🔍 Пропущенный топ: поискать среди 1–5 баллов</button>
@@ -5920,7 +5963,7 @@ const helpText=b=>{
  if(mode==='liked'&&b.dataset.s!==undefined)return 'В режиме поиска по лайкам: оценка 6–10 добавит фото в положительный профиль. Оценка 0–5 лишь скроет фото из этой очереди и НЕ станет дизлайком для обучения.';
  if(b.id==='fix')return 'Проверить спорные: показывает кадры, в которых модель менее уверена. Твои оценки особенно полезны здесь.';
  if(b.id==='y_open')return 'Проверить себя: показывает 40 ваших уже оценённых фото без прошлой оценки. Итог: на сколько процентов вы сами совпадаете с собой. Выше этого числа не поднимется ни одна модель. Где ответы разошлись, оценкой становится середина.';
- if(b.id==='f_sure')return 'Ставит строгость, при которой на ваших прошлых оценках нравились 95% показанных фото. Фото станет меньше, зато почти без промахов. Автопилот и «Отобрать лучшие» берут ту же строгость.';
+ if(b.id==='f_sure')return 'Показывает и откладывает только самую верхушку, где вам нравились 95% фото (или сколько получается у вас). Фото станет меньше, зато почти без промахов. Действует на топ, «Лучшие фото», «Отобрать лучшие» и автопилот. Режим проверяет себя по вашим оценкам: при промахах сужает отбор сам.';
  if(b.id==='show_photos')return 'Показать фотографии: открывает настоящие фото выбранной папки (или всей галереи) по порядку.';
  if(b.id==='v_all')return 'Все фото: просмотр всех фото выбранного источника с кнопками «Назад» и «Дальше». Можно ставить и менять оценки.';
  if(b.id==='v_liked')return 'Понравившиеся: фото с вашей оценкой 7.5 и выше.';
@@ -6231,7 +6274,7 @@ async function freshGo(first,keep){if(freshBusy||freshNext===null)return;freshBu
   if(first&&freshKind==='picked')$('f_info').textContent=r.items.length?'Последний отбор, лучшие сверху. Файлы лежат в папке NEIRO_Best/Авто. Ваши 🔥 👍 👎 учат модель, 👎 уберёт фото из папки.':'Здесь пусто: нажмите «🏆 Отобрать лучшие фото».';
   if(first&&freshKind==='doubt')$('f_info').textContent=r.items.length?'Модель сомневается: шанс около 50%. Одна оценка здесь учит больше, чем в топе.':r.note||'Нужен рейтинг: сначала обучите модель.';
   if(r.strict!==undefined){$('f_strict').value=r.strict;$('f_variety').checked=!!r.variety;strictText();
-   const u=$('f_sure'),g=r.sure;u.style.display=g&&freshKind==='top'?'block':'none';if(g){u.textContent='🎯 '+(g.good>=.95?'Точность 95%':'Самый точный отбор')+': строгость '+g.line+'% (из таких вам нравились '+Math.round(g.good*100)+'%)';u.disabled=r.strict===g.line;u.onclick=()=>{$('f_strict').value=g.line;$('f_strict').onchange()}}}
+   const u=$('f_sure'),g=r.sure;u.style.display=g&&freshKind==='top'?'block':'none';$('f_strict').disabled=!!(g&&g.on);if(g){$('s_sure').checked=g.on;if(g.on)$('f_strict_t').textContent='Строгость: режим 95%';u.textContent=(g.on?'🎯 Режим 95% включён: прошло '+g.now+' фото, нажмите, чтобы выключить':'🎯 Включить режим 95%: только самые верные')+'. Из таких вам нравились '+Math.round(g.good*100)+'%'+(g.seen?', в самом режиме '+g.liked+' из '+g.seen:'')+'.';u.onclick=async()=>{u.disabled=true;try{await api('/smart',{sure:g.on?0:1});freshOpen('top')}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{u.disabled=false}}}}
   if(first&&freshKind==='mine')$('f_info').textContent='Ваши оценки, последние сверху. Нажмите другую, чтобы исправить.';
   if(first&&freshKind==='swept'&&r.items.length)$('f_info').textContent='Это я убрал сам. Если фото хорошее, поставьте оценку: оно вернётся на место, а я запомню.';
   if(first&&!freshKind&&r.waiting)$('f_info').textContent+=' Ещё проверяю новых: '+r.waiting+'.';
@@ -6273,12 +6316,13 @@ setInterval(async()=>{const w=[...document.querySelectorAll('#v_cells div')].fil
   w.forEach(d=>{const s=r.states[d.dataset.id];if(s&&s[0]!=='wait')siteSet(d,s[0],s[1])})}catch(e){}},1500);
 let smartLoaded=false;
 function smartShow(m){$('smart_text').textContent=m.text;if(smartLoaded)return;smartLoaded=true;
- for(const k of ['speed','count','tags','hours','links','total','take','floor','gate'])$('s_'+k).value=m.settings[k]}
+ for(const k of ['speed','count','tags','hours','links','total','take','floor','gate'])$('s_'+k).value=m.settings[k];$('s_sure').checked=!!m.settings.sure}
 function smartRead(){return {speed:$('s_speed').value,count:$('s_count').value,tags:$('s_tags').value,hours:$('s_hours').value,links:$('s_links').value,total:$('s_total').value,take:$('s_take').value,floor:$('s_floor').value,gate:$('s_gate').value}}
 async function smartSend(go){if(!smartLoaded)return;if(go)$('smart_text').textContent='Запускаю поиск…';
  try{const r=await api('/smart',{...smartRead(),go});if(go)$('smart_text').textContent=r.msg}catch(e){$('smart_text').textContent='Ошибка связи. Повторите.'}}
 $('s_go').onclick=()=>smartSend(true);
 for(const k of ['speed','count','tags','hours','links','total','take','floor','gate'])$('s_'+k).onchange=()=>smartSend(false);
+$('s_sure').onchange=async()=>{const on=$('s_sure').checked;try{await api('/smart',{sure:on?1:0})}catch(e){$('s_sure').checked=!on;$('smart_text').textContent='Ошибка связи. Повторите.'}};
 $('s_stop').onclick=()=>call('/act',{mode,act:'harvest-stop'});
 try{$('b_bad').checked=localStorage.getItem('neiro_rest_bad')==='1'}catch(e){}
 $('b_bad').onchange=()=>{try{localStorage.setItem('neiro_rest_bad',$('b_bad').checked?'1':'0')}catch(e){}bestLabel()};
@@ -6396,6 +6440,7 @@ class Panel:
         self.items, self.counter, self.rated, self.dirty = {}, 0, 0, False
         self.seen_best = set()
         self.min_score = max(0.0, min(10.0, float(app.store.get("panel_min_score", 8.0))))
+        self.top_total = 0                        # сколько фото прошло в «Топ» при последнем показе
         score_data = app.store.get("scores") or {}
         self.scores = (score_data.get("s", {}) if self.model and
                        score_data.get("stamp") == self.model.d.get("stamp")
@@ -6815,9 +6860,15 @@ class Panel:
                 + ("Держите телефон на зарядке и Wi-Fi, Termux не закрывайте." if ready else
                    "⚠ Вставьте ссылки на теги или сайты в поле ниже: без них мне негде искать."))
 
+    def sure_mode(self):
+        """Черта «режима 95%», если он включён и модель её знает."""
+        return sure_rule(self.app.store, self.model) if self.smart_settings()["sure"] else None
+
     def worthy(self, items):
-        """Фото, которые проходят порог строгости из настроек."""
-        strict = self.smart_settings()["strict"]
+        """Фото, которые проходят порог строгости из настроек или черту «режима 95%»."""
+        strict, rule = self.smart_settings()["strict"], self.sure_mode()
+        if rule:
+            return sure_keep(self.model, items, rule)
         chances = ((item, odds(self.model, item["score"])) for item in items)
         return [item for item, chance in chances if chance is None or chance * 100 >= strict]
 
@@ -6833,6 +6884,7 @@ class Panel:
             ranked = (i for _gap, i in sorted(pool, key=lambda row: (row[0], row[1]["path"])))
             return list(itertools.islice(distinct(ranked, HashIndex(rated)), 30))
         pool = top_order(self.model, self.worthy(pool))
+        self.top_total = len(pool)
         ranked = (item for item, _repeat in series_last(pool, rated)) if variety else pool
         return list(itertools.islice(distinct(ranked, HashIndex(rated), variety), TOP_SHOW))
 
@@ -7013,7 +7065,7 @@ class Panel:
         if data:
             for key, low, high in (("count", 1, 50000), ("tags", 1, 60), ("hours", 1, 168),
                                    ("total", 0, 50000), ("take", 1, 500), ("floor", 0, 7), ("gate", 0, 9),
-                                   ("strict", 0, 95), ("variety", 0, 1)):
+                                   ("strict", 0, 95), ("variety", 0, 1), ("sure", 0, 1)):
                 try:
                     saved[key] = max(low, min(int(data[key]), high))
                 except (KeyError, TypeError, ValueError):
@@ -8200,18 +8252,24 @@ class Panel:
         if kind in ("top", "doubt"):
             note, settings = "", self.smart_settings()
             saved, out = set(self.app.store.get("top_saved") or []), []
+            mode = self.sure_mode() if kind == "top" else None
             for item in self.top_items(kind == "doubt"):
+                item["sure"] = bool(mode)
                 self.grid_serial += 1
                 self.recent_items[self.grid_serial] = item
                 out.append({"id": self.grid_serial, "score": round(item["score"], 1), "mine": "",
                             "saved": f"{item['dhash']:016x}" in saved})
-            if not out and self.model and self.scores:
+            if not out and mode and self.scores:
+                note = (f"🎯 Режим 95%: почти верных фото сейчас нет, проходят только верхние {mode['share']:.1%}. Найдите новые "
+                        "(«🔎 Искать сейчас») или выключите режим кнопкой выше.")
+            elif not out and self.model and self.scores:
                 note = ("Спорных фото сейчас нет." if kind == "doubt" else
                         f"В этой пачке 9–10 не найдено: ни у одного фото шанс понравиться не дотягивает до {settings['strict']}%. "
                         "Найдите новые («🔎 Искать сейчас») или сдвиньте строгость влево.")
             return {"items": out, "next": None, "weak": 0, "waiting": 0, "floor": floor, "note": note,
                     "strict": settings["strict"], "variety": settings["variety"],
-                    "sure": (((self.model.d.get("metrics") if self.model else None) or {}).get("top") or {}).get("sure")}
+                    "sure": {**rule, "on": bool(mode), "now": self.top_total} if kind == "top" and (
+                        rule := mode or sure_rule(self.app.store, self.model)) else None}
         shown, out, weak, waiting, more = {i["dhash"] for i in self.recent_items.values()}, [], 0, 0, True
         # оценённое (и его копии) больше не показываем; исправить оценку можно в списке «Мои оценки»
         rated = HashIndex(rated_hashes(self.app.store)) if kind != "mine" else None
@@ -8277,6 +8335,8 @@ class Panel:
         item["_mine"] = answer
         self.dirty = True
         note = ""
+        if item.get("sure"):
+            sure_note(self.app.store, [f"{item['dhash']:016x}"])
         if answer != "bad":                       # отсеяли зря: фото возвращается на своё место
             swept = self.app.store.get("auto_swept") or []
             back = next((row for row in swept if row[0] == item["path"]), None)
