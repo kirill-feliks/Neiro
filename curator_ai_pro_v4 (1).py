@@ -6435,7 +6435,7 @@ async function freshGo(first,keep){if(freshBusy||freshNext===null)return;freshBu
   if(first)$('f_info').textContent=r.items.length?'Свежие сверху. 🔥 лучше лайка, 👍 нравится, 👌 нормально, 👎 нет. Оценённое исчезает через 2 секунды; ещё раз по той же кнопке: отменить.':r.note||(freshKind?'Отсев пуст.':'Новых фото пока нет.');
   if(first&&freshKind==='mine')$('f_info').textContent=r.items.length?'Ваши оценки, последние сверху. Нажмите другую, чтобы исправить; ещё раз по ней: вернуть как было. 👎 убирает копию из папок отобранного.':r.note;
   if(first&&freshKind==='low'&&r.items.length)$('f_info').textContent='Модель дала им мало, но ошибается и она. Лучшие сверху. 🔥 или 👍: «не скачано» скачается само, модель запомнит ошибку. 👎: согласны с ней.';
-  if(first&&(freshKind==='auto'||freshKind==='topdir')){$('f_rest').style.display=r.items.length?'block':'none';if(r.items.length)$('f_info').textContent='Папка '+r.folder+', фото: '+r.total+(r.rated?', из них оценено '+r.rated+' (они в «✏️ Мои оценки»)':'')+'. «Убрать»: только из папки, на вкус не влияет. 👎: убрать и запомнить, что не нравится. 🔥 👍: оставить и научить модель.'}
+  if(first&&(freshKind==='auto'||freshKind==='topdir')){$('f_rest').style.display=r.items.length?'block':'none';if(r.items.length)$('f_info').textContent='На телефоне в папке '+r.folder+' фото: '+r.total+'. Здесь показаны те, что без вашей оценки: '+(r.total-r.rated)+(r.rated?'. Уже оценены '+r.rated+': они остаются в папке, а в панели лежат в «✏️ Мои оценки»':'')+(r.gone?'. Убраны из папки '+r.gone+' (👎 и «убрать»): эти файлы в «_Отсев NEIRO/'+r.folder+'»':'')+'. «Убрать»: только из папки, на вкус не влияет. 👎: убрать и запомнить, что не нравится. 🔥 👍: оставить и научить модель.'}
   if(first&&freshKind==='top')$('f_info').textContent=r.items.length?(r.note||(freshBand?'Все неоценённые фото с такими баллами, строгость здесь не действует. ❤ на кнопке: сколько таких вам понравилось на деле. Нажмите «🏆 Топ-48», чтобы вернуться.':'Лучшее из всей галереи, что вы ещё не оценили. Оценённые уходят в «✏️ Мои оценки», за ними придут следующие.')):r.note||'Топа пока нет: нужен рейтинг. Нажмите «🧠 Обучить» или дождитесь умного режима.';
   if(first&&freshKind==='picked')$('f_info').textContent=r.items.length?'Последний отбор, лучшие сверху. Файлы лежат в папке NEIRO_Best/Авто. Ваши 🔥 👍 👎 учат модель, 👎 уберёт фото из папки.':'Здесь пусто: нажмите «🏆 Отобрать лучшие фото».';
   if(first&&freshKind==='doubt')$('f_info').textContent=r.items.length?'Модель сомневается: шанс около 50%. Одна оценка здесь учит больше, чем в топе.':r.note||'Нужен рейтинг: сначала обучите модель.';
@@ -6650,6 +6650,7 @@ class Panel:
         self.saved_items = {}                 # сетка «Скачанные»
         self.recent_items = {}                # сетка «Новые фото»
         self.live_queue, self.live_bands, self.live_files, self._usual_ts = [], [], (0.0, []), 0.0
+        self.gallery_todo = []                    # что переехало: об этом скажем галерее телефона
         self.fresh_queue, self.low_queue, self.kept_queue, self.mine_queue, self.low_bands = [], [], [], [], []
         self.fresh_weak = self.fresh_waiting = 0
         self._tag_files = (0.0, {})
@@ -7234,13 +7235,16 @@ class Panel:
                        + f"Папка {BEST_DIR_NAME}/{folder.name}, всего там собрано: {len(saved)}."
                        + (f" ⚠ Не удалось: {failed}, проверьте свободное место." if failed else "")}
 
-    def media_scan(self, folder):
-        if shutil.which("termux-media-scan"):     # чтобы галерея телефона сразу увидела перемены
-            subprocess.Popen(["termux-media-scan", "-r", str(folder)], stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def media_scan(self, folder=None):
+        """Чтобы галерея телефона увидела перемены: новые файлы папки и то, что переехало (прежнее место тоже, иначе фото там «останется»)."""
+        moved, self.gallery_todo = self.gallery_todo, []
+        if shutil.which("termux-media-scan"):
+            for args in ([["-r", str(folder)]] if folder else []) + [moved[i:i + 200] for i in range(0, len(moved), 200)]:
+                subprocess.Popen(["termux-media-scan", *args], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def auto_gather(self):
-        """Собрать старые папки «Авто <дата>» в одну и убрать из неё копии фото, которым вы поставили 👎."""
+        """Собрать старые папки «Авто <дата>» в одну и убрать из «Авто» и «Топ» копии фото, которым вы где угодно поставили 👎."""
         base = self.app.best_dir / AUTO_DIR
         moved = 0
         for old in sorted(self.app.best_dir.glob(AUTO_DIR + " ????-??-??")):
@@ -7257,14 +7261,14 @@ class Panel:
                 old.rmdir()                       # только пустую: чужие файлы остаются на месте
             except OSError:
                 pass
-        bad = {r[0] for r in self.app.store.db.execute(
-            "SELECT dhash FROM ratings GROUP BY dhash HAVING MAX(score)<=?", (STRONG_MINUS,))}
-        for file, code in self.kept_files("auto"):
+        bad, gone = {r[0] for r in self.app.store.db.execute(
+            "SELECT dhash FROM ratings GROUP BY dhash HAVING MAX(score)<=?", (STRONG_MINUS,))}, 0
+        for file, code in self.kept_files("auto") + self.kept_files("topdir"):
             if code in bad:
-                moved += self.put_aside({"copy": str(file)})
-        if moved:
-            self.media_scan(self.app.best_dir)
-        return moved
+                gone += self.put_aside({"copy": str(file)})
+        if moved or gone:
+            self.media_scan(self.app.best_dir if moved else None)
+        return moved + gone
 
     def kept_files(self, kind, aside=False):
         """Копии в папке: [(файл, отпечаток фото или пусто)]. kind: auto — папка автопилота, topdir — «Топ»; aside: убранные из неё."""
@@ -7297,8 +7301,7 @@ class Panel:
         data: band (баллы) и order: best (сначала лучшие). Оценённые остаются в папке, а показываются в «Моих оценках»."""
         db, data = self.app.store.db, data or {}
         if not at:
-            if kind == "auto":
-                self.auto_gather()
+            self.auto_gather()
             by_hash = {}
             for path, hsh in db.execute("SELECT path,dhash FROM photos WHERE feats IS NOT NULL AND ver=?", (FEATURE_VERSION,)):
                 if hsh and (hsh not in by_hash or path in self.scores):
@@ -7309,7 +7312,7 @@ class Panel:
                     path = by_hash.get(code)
                     guess = self.scores.get(path)
                     rows.append((guess[0] if guess else 0.0, str(file), path, guess and guess[0]))
-            self.kept_total, self.kept_rated = len(files), len(files) - len(rows)
+            self.kept_total, self.kept_rated, self.kept_gone = len(files), len(files) - len(rows), len(self.kept_files(kind, aside=True))
             self.kept_bands, chosen = self.band_cut(rows, data.get("band"), lambda row: row[0])
             self.kept_queue = sorted(rows if chosen is None else chosen,
                                      key=lambda r: (-r[0] if data.get("order") == "best" else r[0], r[1]))
@@ -7331,7 +7334,8 @@ class Panel:
                                         "w": w, "h": h, "score": score, "copy": file}))
         total = len(self.kept_queue)
         return {"items": out, "next": at + 30 if at + 30 < total else None, "weak": 0, "waiting": 0, "floor": 0, "total": self.kept_total,
-                "rated": self.kept_rated, "bands": self.kept_bands, "first": f"Все · {self.kept_total - self.kept_rated}", "orders": ["low", "best"],
+                "rated": self.kept_rated, "gone": self.kept_gone, "bands": self.kept_bands,
+                "first": f"Без оценки · {self.kept_total - self.kept_rated}", "orders": ["low", "best"],
                 "note": "" if total else "С такими баллами здесь ничего нет." if self.kept_total > self.kept_rated else
                 f"Здесь всё оценено: {self.kept_rated} фото. Изменить оценку можно в «✏️ Мои оценки»." if self.kept_total else
                 "Папка пока пустая. " + (
@@ -7350,6 +7354,7 @@ class Panel:
             shutil.move(str(source), str(target))
         except OSError:
             return 0
+        self.gallery_todo += [str(source), str(target)]
         item["aside"] = None if aside else str(target)
         if aside:
             item["copy"] = str(target)
@@ -7363,7 +7368,7 @@ class Panel:
                 return {"gone": False, "msg": "Список устарел, откройте его заново."}
             if not self.put_aside(item):
                 return {"gone": bool(item.get("aside")), "msg": "⚠ Не получилось перенести файл."}
-            self.media_scan(self.app.best_dir)
+            self.media_scan()
             return {"gone": bool(item["aside"]), "msg": "Убрал из папки. Нажмите ещё раз, чтобы вернуть." if item["aside"] else "Вернул в папку."}
         done = 0
         rated = {r[0] for r in self.app.store.db.execute("SELECT dhash FROM ratings")}
@@ -7493,6 +7498,7 @@ class Panel:
                 self.app.store.put("phone_vec", None)
                 self.smart_set(vision_next=0, **({} if moved == "look" else {"sighted": False}))
             self.auto_sweep()
+            self.auto_gather()                    # 👎 из уроков и других разделов убирают и копию в «Авто» и «Топ»
         elif self.job_act == "take":
             found = not failed and (self.app.store.get("take_done") or {}).get("n")
             # не вышло или нечего взять: повторим через час, а не каждые 15 секунд
@@ -8815,6 +8821,7 @@ class Panel:
             self.dirty = True
             if item.get("aside"):
                 self.put_aside(item)
+                self.media_scan()
             was = item["_was"][0][3] if item["_was"] else None
             return {"mine": self.recent_mark(was) if was is not None else "", "msg": "Отменено."}
         item["_prior"] = prior_ratings(db, item)
@@ -8836,7 +8843,7 @@ class Panel:
         if item.get("copy") and (answer == "bad") != bool(item.get("aside")):
             if self.put_aside(item):              # 👎 в папке отобранного убирает копию, другая оценка возвращает
                 note = "Убрал из папки." if item.get("aside") else "Вернул в папку."
-                self.media_scan(self.app.best_dir)
+                self.media_scan()
         self.autotrain()
         return {"mine": answer, "msg": note}
 

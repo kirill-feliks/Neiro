@@ -4307,7 +4307,8 @@ class SmartModeTests(unittest.TestCase):
         self.assertEqual(count(), before + 3)
         self.assertTrue(all(Path(p).is_file() for p in pool.values()))                      # оригиналы на месте
         got = panel.recent_photos({"kind": "auto"})                # оценённое лежит в папке, но второй раз не показывается
-        self.assertEqual((got["total"], got["rated"], got["items"]), (2, 2, []))
+        self.assertEqual((got["total"], got["rated"], got["gone"], got["items"]), (2, 2, 2, []))
+        self.assertEqual(got["first"], "Без оценки · 0")
         self.assertIn("Здесь всё оценено: 2 фото", got["note"])
         shown = panel.recent_photos({"kind": "mine"})["items"]
         mine = {f"{panel.recent_items[x['id']]['dhash']:016x}": x for x in shown}
@@ -4324,8 +4325,18 @@ class SmartModeTests(unittest.TestCase):
         shutil.copy(pool[codes[0]], best / "Авто" / f"2026-12-05_01_{codes[0]}_y.jpg")      # 👎 в другом разделе
         with store.db:
             store.db.execute("UPDATE ratings SET score=1 WHERE dhash=?", (codes[0],))
-        panel.auto_gather()
-        self.assertEqual(inside(), 1)
+        kept = best / "Топ" / f"{codes[0][:8]}_x.jpg"              # и в «Топ» оно тоже лежит
+        kept.parent.mkdir()
+        shutil.copy(pool[codes[0]], kept)
+        store.put("top_saved", [codes[0]])
+        told = []
+        panel.job_act, panel.done = "train-quick", "Готово"         # уберёт ближайшее дообучение, открывать папку не нужно
+        with mock.patch.object(APP.shutil, "which", return_value="x"), mock.patch.object(APP.subprocess, "Popen", lambda args, **_k: told.append(args)):
+            panel.smart_collect()
+        self.assertEqual((inside(), kept.exists()), (1, False))
+        self.assertTrue((self.app.source / "_Отсев NEIRO" / "NEIRO_Best" / "Топ" / kept.name).is_file())
+        self.assertIn(str(kept), told[0])                          # галерее телефона сказали и прежнее место: там фото больше нет
+        self.assertEqual(panel.gallery_todo, [])
 
     def test_score_buttons_and_order_work_in_every_list(self):
         panel, store = self.panel, self.app.store
