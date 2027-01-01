@@ -292,6 +292,8 @@ CREATE TABLE IF NOT EXISTS whole_vectors(
 CREATE TABLE IF NOT EXISTS photo_tags(
     dhash TEXT, tag TEXT, PRIMARY KEY(dhash, tag));
 CREATE INDEX IF NOT EXISTS photo_tags_tag ON photo_tags(tag);
+CREATE TABLE IF NOT EXISTS photo_from(
+    dhash TEXT PRIMARY KEY, site TEXT);
 CREATE TABLE IF NOT EXISTS best_copies(
     src_path TEXT, size INTEGER, mtime INTEGER, dest TEXT, score REAL, ts REAL,
     PRIMARY KEY(src_path, size, mtime));
@@ -3146,6 +3148,7 @@ TAG_ADJUST: dict[int, float] = {}     # отпечаток фото → попр
 TAG_SMOOTH = 5.0                      # «щепотка» среднего: тег с 1–2 фото почти ничего не весит
 TAG_MIN_N = 3                         # тег учитывается, если встретился хотя бы на стольких оценённых фото
 TAG_MAX_ADJ = 1.5                     # максимум ±1,5 балла из 10: теги подсказывают, но не решают
+SITE_MIN = 10                         # со скольких оценок судим, нравится ли вам сайт
 TAG_AUC_ON = 0.58                     # включаем только если на проверке теги реально различают лайки
 
 
@@ -3190,8 +3193,19 @@ def _harvest_module():
     return module
 
 
+HARVEST_NAME = re.compile(r"([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)_\d{5,}_[0-9a-f]{8}\.\w+$")      # так парсер называет файлы
+
+
+def site_host(url):
+    """Имя сайта из адреса: «www.Site.com/page» → «site.com». Не адрес: пусто."""
+    try:
+        return urlparse(str(url or "")).netloc.lower().removeprefix("www.")
+    except ValueError:
+        return ""
+
+
 def import_tags(app, quiet=False):
-    """Теги из harvest_manifest.jsonl (их пишет парсер) → таблица photo_tags по отпечатку фото.
+    """Теги и сайт из harvest_manifest.jsonl (их пишет парсер) → таблицы photo_tags и photo_from по отпечатку фото.
 
     Оригиналы не трогаем. Файл, которого сейчас нет в базе, пропускаем (не удаляем ничего).
     """
@@ -3200,7 +3214,7 @@ def import_tags(app, quiet=False):
     except Exception:
         return 0
     source, db = Path(app.source), app.store.db
-    added = 0
+    added, done = 0, app.store.get("tags_done") or {}
     try:
         for root, dirs, files in os.walk(str(source)):
             if root[len(str(source)):].count(os.sep) >= 4:
@@ -3208,7 +3222,12 @@ def import_tags(app, quiet=False):
             if harvest_module.MANIFEST not in files:
                 continue
             rows = []
+            known = dict(db.execute("SELECT path,dhash FROM photos WHERE dhash IS NOT NULL AND path>=? AND path<?",
+                                    path_bounds(root.rstrip("/") + "/")))
             try:
+                mark = [os.path.getsize(os.path.join(root, harvest_module.MANIFEST)), len(known)]
+                if done.get(root) == mark:        # с прошлого раза здесь ничего не прибавилось
+                    continue
                 for line in (Path(root) / harvest_module.MANIFEST).read_text(
                         encoding="utf-8", errors="replace").splitlines():
                     try:
@@ -3218,15 +3237,25 @@ def import_tags(app, quiet=False):
             except OSError:
                 continue
             tags_by_file = harvest_module.final_tags(rows)
-            for name, tags in tags_by_file.items():
-                path = os.path.join(root, name)
-                row = db.execute("SELECT dhash FROM photos WHERE path=?", (path,)).fetchone()
-                if not row or not row[0]:
+            sites = {row["file"]: site_host(row.get("start") or row.get("page")) for row in rows if row.get("file")}
+            for name, site in sites.items():
+                hsh = known.get(os.path.join(root, name))
+                if not hsh:
                     continue
-                for tag in tags:
-                    cur = db.execute("INSERT OR IGNORE INTO photo_tags VALUES(?,?)", (row[0], tag))
+                if site:
+                    db.execute("INSERT OR IGNORE INTO photo_from VALUES(?,?)", (hsh, site))
+                for tag in tags_by_file.get(name, ()):
+                    cur = db.execute("INSERT OR IGNORE INTO photo_tags VALUES(?,?)", (hsh, tag))
                     added += cur.rowcount
+            done[root] = mark
+        # Перенесённые и удалённые после оценки: имя файла парсера начинается с сайта.
+        for path, hsh in db.execute("""SELECT path,dhash FROM photos WHERE dhash IS NOT NULL AND dhash NOT IN (SELECT dhash FROM photo_from)
+                UNION ALL SELECT path,dhash FROM ratings WHERE dhash IS NOT NULL AND dhash NOT IN (SELECT dhash FROM photo_from)""").fetchall():
+            name = HARVEST_NAME.search(path or "")
+            if name:
+                db.execute("INSERT OR IGNORE INTO photo_from VALUES(?,?)", (hsh, name[1].lower().removeprefix("www.")))
         db.commit()
+        app.store.put("tags_done", done)
     except (OSError, sqlite3.Error):
         return added
     if added and not quiet:
@@ -3235,7 +3264,7 @@ def import_tags(app, quiet=False):
 
 
 def _tag_rows(store):
-    """Оценённые фото с тегами: [(dhash, лайк 1/0, [теги])]. Середина шкалы (между дизлайком и лайком) пропускается."""
+    """Оценённые фото с тегами: [(dhash, понравилось 1/0, [теги])]. 👌 это не «понравилось»."""
     by_photo: dict[str, list] = {}
     for dh, tag in store.db.execute("SELECT dhash,tag FROM photo_tags"):
         by_photo.setdefault(dh, []).append(tag)
@@ -3244,9 +3273,7 @@ def _tag_rows(store):
         if dh in seen or dh not in by_photo:
             continue
         seen.add(dh)
-        label = 1 if score >= LIKE_LINE else 0 if score <= STRONG_MINUS else None
-        if label is not None:
-            rows.append((dh, label, sorted(by_photo[dh])))
+        rows.append((dh, int(score >= STRONG_PLUS), sorted(by_photo[dh])))
     return rows, by_photo
 
 
@@ -5772,6 +5799,8 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 #k_cells div:not(.on){opacity:.45}#kgrid .g div.on::after{content:"🗑"!important}
 #f_cells{grid-template-columns:1fr 1fr}#f_cells p{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;margin:0}#f_cells p b{text-align:center;padding:9px 0;font-size:20px;opacity:.4;cursor:pointer}
 #f_cells>div.gone{opacity:.35;transition:opacity .4s}
+#f_sieve label,#b_sieve label{display:inline-block;font-size:14px;margin:6px 14px 4px 2px}#f_sieve .love,#b_sieve .love{padding:6px 10px;font-size:13px;margin:4px 6px 4px 0}
+.gridbox .g small{display:flex;flex-wrap:wrap;gap:4px;padding:4px 3px;font-size:12px;color:#93a0bb;white-space:nowrap}.gridbox .g small u{text-decoration:none;background:#1f2940;border-radius:7px;padding:4px 7px;overflow:hidden;text-overflow:ellipsis;max-width:100%;box-sizing:border-box}.gridbox .g small u.from{flex:0 0 100%;background:none;padding:2px 4px}#b_cells small u:nth-child(n+3){display:none}#b_cells div i{top:5px;bottom:auto}.gridbox .g small u.love{color:#ffb3c7}
 #f_cells p b.me{opacity:1;background:#175c3b;border-radius:8px}#f_cells div i{top:5px;bottom:auto}
 #zoom{display:none;position:fixed;inset:0;background:#000e;z-index:60}#zoom img{width:100%;height:100%;object-fit:contain}
 #sgrid .g u.got{top:36px;font-size:13px;background:#175c3b;color:#fff}#sgrid .g div[data-state=have]{opacity:.65}#sgrid .g div.on::after{content:none!important}
@@ -5836,7 +5865,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div id="grid" class="gridbox"><div id="grid_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="grid_cells"></div>
 <div class="bar"><button id="grid_undo">↩ Отменить пачку</button><button id="grid_close">✖ Закрыть</button>
 <button id="grid_ok" class="yes" style="grid-column:1/3">✔ Готово: не отмеченные = 👎 · следующая пачка</button></div></div>
-<div id="bgrid" class="gridbox"><div id="b_tags" class="tabs"></div><div id="b_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="b_cells"></div>
+<div id="bgrid" class="gridbox"><div id="b_sieve"></div><div id="b_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="b_cells"></div>
 <div class="bar"><label style="grid-column:1/3;font-size:13px"><input type="checkbox" id="b_bad"> Нескачанные = 👎 (вкус учится быстрее)</label>
 <button id="b_all">⬇ Скачать все</button><button id="b_close">✖ Закрыть</button>
 <button id="b_ok" class="yes" style="grid-column:1/3">Дальше</button></div></div>
@@ -5844,7 +5873,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <select id="k_kind" class="sin"><option value="junk">Убрать мусор</option><option value="top">Оставить только топ</option></select></div>
 <div id="k_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="k_cells"></div>
 <div class="bar"><button id="k_go" class="yes" style="grid-column:1/3">🧹 Убрать отмеченные</button><button id="k_undo">↩ Вернуть последнее</button><button id="k_close">✖ Закрыть</button></div></div>
-<div id="fgrid" class="gridbox"><div id="f_tune" class="row" style="display:none;align-items:center;gap:8px;color:#93a0bb;margin:6px 2px"><span id="f_strict_t"></span><input id="f_strict" type="range" min="0" max="95" step="5" style="flex:1"><label><input id="f_variety" type="checkbox"> без похожих</label></div><button id="f_sure" style="display:none;width:100%"></button><div id="f_bands" class="tags" style="display:none;gap:6px;flex-wrap:wrap;margin:6px 2px"></div><div id="f_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="f_cells"></div>
+<div id="fgrid" class="gridbox"><div id="f_sieve"></div><div id="f_tune" class="row" style="display:none;align-items:center;gap:8px;color:#93a0bb;margin:6px 2px"><span id="f_strict_t"></span><input id="f_strict" type="range" min="0" max="95" step="5" style="flex:1"><label><input id="f_variety" type="checkbox"> без похожих</label></div><button id="f_sure" style="display:none;width:100%"></button><div id="f_bands" class="tags" style="display:none;gap:6px;flex-wrap:wrap;margin:6px 2px"></div><div id="f_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="f_cells"></div>
 <div class="bar"><button id="f_save" class="yes" style="grid-column:1/3;display:none">💾 Сохранить топ в папку (кроме 👎)</button><button id="f_rest" class="yes" style="grid-column:1/3;display:none">👍 Остальные на экране хорошие</button><select id="f_kind" class="sin"><option value="top">🏆 Топ-48</option><option value="doubt">🎯 Спорные: учат сильнее всего</option><option value="">🆕 Новые удачные</option><option value="low">🔍 Пропущенный топ: 1–5 баллов</option><option value="picked">🏆 Последний отбор</option><option value="auto">📁 Папка автопилота</option><option value="topdir">📁 Папка «Топ»</option><option value="swept">🗑 Отсев: что убрал сам</option><option value="mine">✏️ Мои оценки: исправить</option></select><button id="f_close">✖ Закрыть</button></div></div>
 <div id="dgrid" class="gridbox"><div id="d_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="d_cells"></div>
 <div class="bar"><button id="d_close" style="grid-column:1/3">✖ Закрыть</button></div></div>
@@ -6247,6 +6276,18 @@ $('k_go').onclick=async()=>{if(sweepBusy)return;const ids=[...document.querySele
  if(ids.length){try{m=(await api('/sweepgo',{ids})).msg}catch(e){$('k_info').textContent='Ошибка связи. Повторите.';return}}sweepShow(!any,m)};
 $('k_undo').onclick=async()=>{try{const r=await api('/sweepgo',{undo:true});sweepShow(true,r.msg)}catch(e){$('k_info').textContent='Ошибка связи. Повторите.'}};
 $('k_close').onclick=()=>{$('kgrid').style.display='none';call('/next',{mode})};
+const sieveNew=()=>({site:'',tag:'',mine:false,all:false});
+function sieveDraw(box,r,f,go,info){const old=[...box.querySelectorAll('.tabs')].map(t=>t.scrollLeft);box.textContent='';if(!r||!r.sites.length&&!r.tags.length&&!f.site&&!f.tag&&!f.mine)return;
+ [['site','🌐 Все сайты',r.sites],['tag','🏷 Все теги',r.tags]].forEach(([k,all,rows],n)=>{if(!rows.length)return;const t=document.createElement('div');t.className='tabs';
+  [{name:''},...rows].forEach(x=>{const b=document.createElement('button');b.textContent=x.name?(x.mine?'💖 ':x.like?'❤ ':'')+x.name+(x.rate!==null?' '+x.rate+'%':'')+' · '+x.n:all;
+   b.classList.toggle('sel',f[k]===x.name);b.onclick=()=>{f[k]=x.name;f.all=false;go()};t.appendChild(b)});box.appendChild(t);t.scrollLeft=old[n]||0});
+ [['mine','💖 Только любимые'],['all','Показать все, не только лучшие']].forEach(([k,text])=>{const l=document.createElement('label'),c=document.createElement('input');c.type='checkbox';c.checked=f[k];c.onchange=()=>{f[k]=c.checked;go()};l.append(c,' '+text);box.appendChild(l)});
+ [['site',r.sites,'/sitefav',v=>({site:v})],['tag',r.tags,'/tagfav',v=>({name:v})]].forEach(([k,rows,path,body])=>{if(!f[k])return;const x=rows.find(y=>y.name===f[k]),b=document.createElement('button');b.className='love';
+  b.textContent=(x&&x.mine?'💔 Убрать из любимых: ':'💖 В любимые: ')+f[k];b.onclick=async()=>{b.disabled=true;try{const a=await api(path,body(f[k]));await go();info(a.msg)}catch(e){info('Ошибка связи. Повторите.');b.disabled=false}};box.appendChild(b)})}
+function originDraw(x,tap){const s=document.createElement('small'),o=x.from||{site:'',tags:[]};
+ const add=(text,love,k,v)=>{const u=document.createElement('u');u.textContent=text;u.className=k==='site'?'from':love?'love':'';if(tap)u.onclick=e=>{e.stopPropagation();tap(k,v)};s.appendChild(u)};
+ if(o.site)add('🌐 '+o.site,false,'site',o.site);o.tags.forEach(t=>add((t.like?'❤ ':'')+t.name,t.like,'tag',t.name));return s}
+let freshF=sieveNew();const freshSieve=()=>['','top','doubt'].includes(freshKind);
 let freshNext=0,freshBusy=false,freshKind='',freshWeak=0;const freshMarks={wow:'🔥',like:'👍',mid:'👌',bad:'👎'};
 let freshIds=[],freshBand='';
 const freshStays=()=>freshKind==='mine'||freshKind==='auto'||freshKind==='topdir';
@@ -6260,13 +6301,13 @@ async function lowGrab(x,k,d,mark){const info=t=>{$('f_info').textContent=t};
 function freshLeave(d,mine){clearTimeout(d.leave);d.classList.toggle('gone',!!mine&&!freshStays()||mine==='bad'&&freshKind!=='mine');if(!mine||freshStays())return;
  d.leave=setTimeout(()=>{const kind=freshKind;d.remove();if($('fgrid').style.display==='none'||document.querySelector('#f_cells>div'))return;
   if(kind==='top'||kind==='doubt'){freshNext=0;freshGo(false,true)}else if(freshNext!==null)freshGo(false);else $('f_info').textContent='Здесь всё оценено.'},2500)}
-async function freshGo(first,keep){if(freshBusy||freshNext===null)return;freshBusy=true;try{const r=await api('/recent',{from:freshNext,kind:freshKind,band:freshBand,keep:!!keep});freshNext=r.next;if(first){$('f_cells').textContent='';freshWeak=0;freshIds=[]}freshIds.push(...r.items.map(x=>x.id));if(keep)$('f_info').textContent=r.items.length?(freshKind==='doubt'?'Следующие спорные.':'Следующие лучшие.'):freshKind==='doubt'?'Спорные закончились.':'Топ весь оценён. Нажмите «Сохранить», а новые появятся после поиска.';freshWeak=r.weak;if(first)freshBands(r);
+async function freshGo(first,keep){if(freshBusy||freshNext===null)return;freshBusy=true;try{const r=await api('/recent',{from:freshNext,kind:freshKind,band:freshBand,keep:!!keep,...(freshSieve()?freshF:{})});freshNext=r.next;if(first){$('f_cells').textContent='';freshWeak=0;freshIds=[]}freshIds.push(...r.items.map(x=>x.id));if(keep)$('f_info').textContent=r.items.length?(freshKind==='doubt'?'Следующие спорные.':'Следующие лучшие.'):freshKind==='doubt'?'Спорные закончились.':'Топ весь оценён. Нажмите «Сохранить», а новые появятся после поиска.';freshWeak=r.weak;if(first){freshBands(r);sieveDraw($('f_sieve'),freshSieve()?r.sieve:null,freshF,()=>freshOpen(freshKind),t=>{$('f_info').textContent=t});if(freshF.all)$('f_save').style.display='none'}
   r.items.forEach(x=>{const d=document.createElement('div'),im=document.createElement('img'),i=document.createElement('i'),p=document.createElement('p');im.loading='lazy';im.src='/img?t='+T+'&id='+x.id+'&s=360';
    im.onclick=()=>{$('zoom').firstChild.src='/img?t='+T+'&id='+x.id;$('zoom').style.display='block'};if(x.saved)d.dataset.saved=1;d.dataset.id=x.id;i.textContent=(x.saved?'💾 ':'')+(x.kind==='refused'?(x.whole?'📂 галерея, не скачана · ':'не скачано · '):x.kind==='swept'?'🗑 отсев · ':'')+(x.score!==null?'модель: '+x.score:x.mine?'оценено вами':'ещё без балла');
    const mark=m=>[...p.children].forEach(b=>b.classList.toggle('me',b.dataset.f===m));
    if(freshKind==='auto'||freshKind==='topdir'){const b=document.createElement('b');b.textContent='✖';b.title='Убрать из папки без дизлайка';b.onclick=async()=>{try{const a=await api('/kept',{id:x.id});d.classList.toggle('gone',a.gone);$('f_info').textContent=a.msg}catch(e){$('f_info').textContent='Ошибка связи. Нажмите ещё раз.'}};p.appendChild(b)}
    for(const k in freshMarks){if(x.kind==='refused'&&k==='mid')continue;const b=document.createElement('b');b.dataset.f=k;b.textContent=freshMarks[k];b.onclick=async()=>{try{if(x.kind==='refused'&&k!=='bad'){await lowGrab(x,k,d,mark);return}const a=await api('/recentrate',{id:x.id,answer:k});mark(a.mine);freshLeave(d,a.mine);if(a.msg)$('f_info').textContent=a.msg}catch(e){$('f_info').textContent='Ошибка связи. Нажмите ещё раз.'}};p.appendChild(b)}
-   mark(x.mine);d.append(im,i,p);$('f_cells').appendChild(d)});
+   mark(x.mine);d.append(im,i,originDraw(x,(k,v)=>{const kind=freshSieve()?freshKind:'top';freshF={...sieveNew(),[k]:v};freshOpen(kind)}),p);$('f_cells').appendChild(d)});
   if(first)$('f_info').textContent=r.items.length?'Свежие сверху. 🔥 лучше лайка, 👍 нравится, 👌 нормально, 👎 нет. Оценённое исчезает через 2 секунды; ещё раз по той же кнопке: отменить.':r.note||(freshKind?'Отсев пуст.':'Новых фото пока нет.');
   if(first&&freshKind==='low'&&r.items.length)$('f_info').textContent='Модель дала им мало, но ошибается и она. Лучшие сверху. 🔥 или 👍: «не скачано» скачается само, модель запомнит ошибку. 👎: согласны с ней.';
   if(first&&(freshKind==='auto'||freshKind==='topdir')){$('f_rest').style.display=r.items.length?'block':'none';if(r.items.length)$('f_info').textContent='Папка '+r.folder+', фото: '+r.total+'. Слабые сверху. ✖ убрать, 👎 убрать и запомнить, 🔥 👍 оставить и научить модель.'}
@@ -6282,14 +6323,14 @@ async function freshGo(first,keep){if(freshBusy||freshNext===null)return;freshBu
   if(!r.items.length&&freshNext!==null)setTimeout(()=>freshGo(false),50)}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{freshBusy=false}}
 function strictText(){$('f_strict_t').textContent='Строгость '+$('f_strict').value+'%'}
 $('f_strict').oninput=strictText;$('f_strict').onchange=$('f_variety').onchange=async()=>{try{await api('/smart',{strict:$('f_strict').value,variety:$('f_variety').checked?1:0});freshOpen('top')}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}};
-function freshOpen(kind,band){if(!band)freshBand='';$('f_rest').style.display='none';$('f_bands').style.display='none';$('f_tune').style.display=kind==='top'?'flex':'none';$('f_sure').style.display='none';freshKind=kind;$('f_kind').value=kind;$('f_save').style.display=kind==='top'?'block':'none';$('fgrid').style.display='block';$('fgrid').scrollTop=0;$('f_cells').textContent='';$('f_info').textContent='Секунду…';freshNext=0;freshBusy=false;freshGo(true)}
+function freshOpen(kind,band){if(!band)freshBand='';$('f_rest').style.display='none';$('f_bands').style.display='none';$('f_tune').style.display=kind==='top'?'flex':'none';$('f_sure').style.display='none';freshKind=kind;$('f_kind').value=kind;$('f_save').style.display=kind==='top'?'block':'none';$('fgrid').style.display='block';$('fgrid').scrollTop=0;$('f_cells').textContent='';$('f_info').textContent='Секунду…';freshNext=0;freshBusy=false;return freshGo(true)}
 let takeSeen=null,takeLast=0;
 function takeGo(n){takeSeen=takeLast;call('/act',{mode,act:'take',count:Number(n)})}
 function takeShow(d){takeLast=d.taken||0;if(takeSeen===null)return;
  if(takeLast!==takeSeen){takeSeen=null;if(![...document.querySelectorAll('.gridbox')].some(g=>g.style.display==='block'))freshOpen('picked')}
  else if(!d.running&&d.state==='Ошибка')takeSeen=null}
 $('take_go').onclick=()=>takeGo($('s_take').value);
-$('t_open').onclick=()=>freshOpen('top');$('f_open').onclick=()=>freshOpen('');$('low_open').onclick=()=>freshOpen('low');$('auto_open').onclick=()=>freshOpen('auto');
+for(const [n,kind] of [['t_open','top'],['f_open',''],['low_open','low'],['auto_open','auto']])$(n).onclick=()=>{freshF=sieveNew();freshOpen(kind)};
 $('f_rest').onclick=async()=>{const b=$('f_rest');b.disabled=true;try{const r=await api('/kept',{ids:freshIds});if(r.done)freshOpen(freshKind);$('f_info').textContent=r.msg;setTimeout(()=>{$('f_info').textContent=r.msg},900)}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{b.disabled=false}};
 $('f_kind').onchange=()=>freshOpen($('f_kind').value);
 $('f_save').onclick=async()=>{const b=$('f_save');b.disabled=true;try{const r=await api('/topsave',{ids:freshIds});$('f_info').textContent=r.msg;$('fgrid').scrollTop=0}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{b.disabled=false}};
@@ -6327,28 +6368,26 @@ $('s_stop').onclick=()=>call('/act',{mode,act:'harvest-stop'});
 try{$('b_bad').checked=localStorage.getItem('neiro_rest_bad')==='1'}catch(e){}
 $('b_bad').onchange=()=>{try{localStorage.setItem('neiro_rest_bad',$('b_bad').checked?'1':'0')}catch(e){}bestLabel()};
 let bestShown=[];
-let bestAll=false,bestTag='';
-function bestTags(r){const box=$('b_tags'),x=box.scrollLeft;box.textContent='';if(!(r.tags||[]).length)return;
- [{name:''},...r.tags].forEach(t=>{const b=document.createElement('button');b.textContent=t.name?(t.mine?'💖 ':'❤ ')+t.name+' · '+t.n:'Все';
-  b.classList.toggle('sel',bestTag===t.name);b.onclick=()=>{bestTag=t.name;bestAll=false;bestGo('/best',{})};box.appendChild(b)});box.scrollLeft=x}
+let bestF=sieveNew();
 function bestLabel(){const bad=$('b_bad').checked;$('b_ok').disabled=!bestShown.length&&!bestMore;
  $('b_ok').textContent=bestMore?'Показать остальные фото':bad?'Дальше ➡ (нескачанные = 👎)':'Дальше ➡'}
 let bestMore=false;
 async function grabIt(id,done){try{const r=await api('/grab',{id});done(r)}catch(e){done({on:null,msg:'Ошибка связи. Нажмите ещё раз.'})}}
-function bestDraw(r){bestShown=r.items.map(x=>x.id);bestMore=!!r.more;bestTags(r);const box=$('b_cells');box.textContent='';
+function bestDraw(r){bestShown=r.items.map(x=>x.id);bestMore=!!r.more;sieveDraw($('b_sieve'),r.sieve,bestF,()=>bestGo('/best',{}),t=>{$('b_info').textContent=t});const box=$('b_cells');box.textContent='';
  r.items.forEach(x=>{const d=document.createElement('div');d.dataset.id=x.id;let wait=false;
   const im=document.createElement('img');im.src='/img?t='+T+'&id='+x.id+'&s=360';im.loading='lazy';d.appendChild(im);
   if(x.chance!==null&&x.chance!==undefined){const i=document.createElement('i');i.textContent='≈'+x.chance+'%';d.appendChild(i)}
+  d.appendChild(originDraw(x));
   d.onclick=()=>{if(wait)return;wait=true;d.style.opacity=.5;
    grabIt(x.id,r=>{wait=false;d.style.opacity=1;if(r.on!==null)d.classList.toggle('on',r.on);$('b_info').textContent=r.msg})};box.appendChild(d)});
  $('b_info').textContent=r.msg||'Нажмите на фото: оно сразу скачается в NEIRO_Best и засчитается как лайк. Нажмите ещё раз, чтобы отменить. % = шанс, что понравится.';
  bestLabel();$('bgrid').scrollTop=0}
 async function bestGo(path,body){$('b_info').textContent='Секунду…';$('b_ok').disabled=true;
- try{bestDraw(await api(path,{...body,all:bestAll,tag:bestTag}))}catch(e){$('b_info').textContent='Ошибка связи. Повторите.';$('b_ok').disabled=false}}
-$('best_pick').onclick=()=>{bestAll=false;bestTag='';$('bgrid').style.display='block';bestGo('/best',{})};
+ try{bestDraw(await api(path,{...body,...bestF}))}catch(e){$('b_info').textContent='Ошибка связи. Повторите.';$('b_ok').disabled=false}}
+$('best_pick').onclick=()=>{bestF=sieveNew();$('bgrid').style.display='block';bestGo('/best',{})};
 $('b_close').onclick=()=>{$('bgrid').style.display='none';call('/next',{mode})};
 $('b_all').onclick=()=>bestGo('/bestsave',{chosen:bestShown,shown:bestShown});
-$('b_ok').onclick=()=>{if(bestMore)bestAll=true;const bad=$('b_bad').checked;bestGo(bad?'/bestsave':'/best',{shown:bestShown,rest_bad:bad})};
+$('b_ok').onclick=()=>{if(bestMore)bestF.all=true;const bad=$('b_bad').checked;bestGo(bad?'/bestsave':'/best',{shown:bestShown,rest_bad:bad})};
 $('grab_btn').onclick=()=>{if(!cur)return;const c=cur;grabIt(c.id,r=>{$('msg').textContent=r.msg;
  if(cur===c&&r.on!==null)$('grab_btn').textContent=r.on?'✅ Скачано (нажмите, чтобы отменить)':'⬇ Скачать это фото'})};
 $('p_btn').onclick=async()=>{await smartSend(false);call('/act',{mode,act:'pilot-toggle',links:$('h_links').value})};
@@ -6440,7 +6479,8 @@ class Panel:
         self.items, self.counter, self.rated, self.dirty = {}, 0, 0, False
         self.seen_best = set()
         self.min_score = max(0.0, min(10.0, float(app.store.get("panel_min_score", 8.0))))
-        self.top_total = 0                        # сколько фото прошло в «Топ» при последнем показе
+        self.top_total, self.top_flow = 0, iter(())        # сколько фото прошло в «Топ» при последнем показе и ещё не показанные
+        self._site_cache, self._sieve_cache = (0.0, {}, None), (None, 0.0, None)
         score_data = app.store.get("scores") or {}
         self.scores = (score_data.get("s", {}) if self.model and
                        score_data.get("stamp") == self.model.d.get("stamp")
@@ -6872,21 +6912,29 @@ class Panel:
         chances = ((item, odds(self.model, item["score"])) for item in items)
         return [item for item, chance in chances if chance is None or chance * 100 >= strict]
 
-    def top_items(self, doubt=False):
-        """Лучшие неоценённые фото всей галереи, прошедшие порог строгости. doubt: наоборот, самые спорные."""
+    def top_items(self, doubt=False, data=None):
+        """Лучшие неоценённые фото всей галереи, прошедшие порог строгости. doubt: наоборот, самые спорные.
+
+        data: фильтр с экрана (site, tag, mine) и all: без порога. Остальные фото ждут в self.top_flow."""
+        self.top_flow, self.top_sieve, data = iter(()), None, data or {}
         if not self.model or not self.scores:
             return []
         with focus_scope(self.app, ""):
             pool = [{**i, "score": self.scores[i["path"]][0]} for i in candidates(self.app) if i["path"] in self.scores]
+        keep, self.top_sieve = self.sieve(data, {f"{i['dhash']:016x}" for i in pool})
+        if keep is not None:
+            pool = [i for i in pool if f"{i['dhash']:016x}" in keep]
         rated, variety = rated_hashes(self.app.store), bool(self.smart_settings()["variety"])
         if doubt:                                 # шанс около половины: здесь одна ваша оценка учит больше всего
             pool = [(abs((odds(self.model, i["score"]) or 0) - 0.5), i) for i in pool if self.model.sees(i["dhash"]) or self.blind()]
             ranked = (i for _gap, i in sorted(pool, key=lambda row: (row[0], row[1]["path"])))
             return list(itertools.islice(distinct(ranked, HashIndex(rated)), 30))
-        pool = top_order(self.model, self.worthy(pool))
+        every = bool(data.get("all"))
+        pool = top_order(self.model, pool if every else self.worthy(pool))
         self.top_total = len(pool)
-        ranked = (item for item, _repeat in series_last(pool, rated)) if variety else pool
-        return list(itertools.islice(distinct(ranked, HashIndex(rated), variety), TOP_SHOW))
+        ranked = (item for item, _repeat in series_last(pool, rated)) if variety and not every else pool
+        self.top_flow = distinct(ranked, HashIndex(rated), variety and not every)
+        return list(itertools.islice(self.top_flow, TOP_SHOW))
 
     def blind(self):
         """Модель обучена без нейросети: её мнения о фото не будет, сколько ни жди."""
@@ -7432,7 +7480,7 @@ class Panel:
         line = order[len(order) // 10] if order else 99.0
         verdict = {}
         for path, score in db.execute("SELECT p.path,r.score FROM photos p JOIN ratings r ON r.dhash=p.dhash"):
-            verdict[path] = score >= LIKE_LINE
+            verdict[path] = score >= STRONG_PLUS
         links, sites, total = {}, {}, [0, 0]
         for root, _dirs, files in os.walk(str(Path(self.app.source) / "Harvest")):
             if _harvest_module().MANIFEST not in files:
@@ -7461,12 +7509,12 @@ class Panel:
     def source_shares(self, urls, total):
         """Сколько фото взять с каждой ссылки: удачным больше, но пятая часть делится поровну, чтобы не застрять."""
         links, sites, base = self.source_stats()
-        value = {}
+        value, loved = {}, set(self.app.store.get("liked_sites") or [])
         for url in urls:
             n, good = sites.get(urlparse(url).netloc, (0, 0))
             site = (good + 20 * base) / (n + 20)
             n, good = links.get(url, (0, 0))
-            value[url] = (good + 20 * site) / (n + 20)
+            value[url] = (good + 20 * site) / (n + 20) + (0.1 if site_host(url) in loved else 0)
         weight = sum(v * v for v in value.values()) or 1.0
         return ({url: max(1, round(total * (0.2 / len(urls) + 0.8 * v * v / weight))) for url, v in value.items()},
                 value)
@@ -7609,19 +7657,12 @@ class Panel:
                 and i["path"] not in copied and i["key"] not in blocked]
         for item in pool:                         # модели ещё нет: фото показываем всё равно, просто без рейтинга
             item["score"], item["doubt"] = self.scores[item["path"]] if learned else (random.random(), 0.0)
-        # Теги, по которым есть что показать: любимые и те, что вы чаще лайкаете.
-        fresh = {f"{i['dhash']:016x}" for i in pool}
-        tagged = {t["name"]: set() for t in self.fav_tags()["tags"]}
-        want = str(data.get("tag") or "")
-        if want:
-            tagged.setdefault(want, set())
-        for name, photos in tagged.items():
-            photos.update(r[0] for r in self.app.store.db.execute("SELECT dhash FROM photo_tags WHERE tag=?", (name,))
-                          if r[0] in fresh)
-        if want:
-            pool = [i for i in pool if f"{i['dhash']:016x}" in tagged[want]]
+        keep, buttons = self.sieve(data, {f"{i['dhash']:016x}" for i in pool})
+        want = " и ".join(str(data[key]) for key in ("site", "tag") if data.get(key)) or ("любимые" if data.get("mine") else "")
+        if keep is not None:
+            pool = [i for i in pool if f"{i['dhash']:016x}" in keep]
         order = sorted((v[0] for v in self.scores.values()), reverse=True)
-        # тег выбран человеком: показываем все его новые фото, лучшие первыми
+        # сайт или тег выбран человеком: показываем все его новые фото, лучшие первыми
         line = (order[len(order) * BEST_GRID_TOP // 100]
                 if learned and len(order) >= 200 and not data.get("all") and not want else 0.0)
         more = bool(pool)
@@ -7653,18 +7694,19 @@ class Panel:
             chance = odds(self.model, item["score"]) if learned else None
             out.append({"id": self.grid_serial, "score": round(float(item["score"]), 1),
                         "chance": round(chance * 100) if chance is not None else None})
+        origin = self.origins(f"{self.best_items[x['id']]['dhash']:016x}" for x in out)
+        for row in out:
+            row["from"] = origin[f"{self.best_items[row['id']]['dhash']:016x}"]
         note = ("" if learned else "Рейтинг ещё не посчитан, поэтому фото пока идут вперемешку." if self.model else
                 "Модель ещё не обучена, поэтому фото идут вперемешку. Скачанные станут первыми лайками.")
-        mine = self.liked_tags()
-        tags = [{"name": t, "mine": t in mine, "n": len(p)} for t, p in tagged.items() if p or t == want]
         if repeats:
-            return {"items": [], "more": True, "tags": tags, "tag": want,
+            return {"items": [], "more": True, "sieve": buttons,
                     "msg": "Новое закончилось. Остались кадры из тех же съёмок, что вы уже видели, и фото послабее. "
                            "Нажмите «🔎 Искать сейчас», чтобы найти свежие."}
         if want and not out:
-            return {"items": [], "more": False, "tags": tags, "tag": want,
-                    "msg": f"Новые фото с тегом «{want}» закончились. Выберите другой тег или «Все»."}
-        return {"items": out, "more": more and not out and not data.get("all"), "tags": tags, "tag": want, "msg": note if out else
+            return {"items": [], "more": False, "sieve": buttons,
+                    "msg": f"Новые фото закончились: {want}. Выберите другое или «Все»."}
+        return {"items": out, "more": more and not out and not data.get("all"), "sieve": buttons, "msg": note if out else
                 f"Достойных 9–10 больше нет: лучшие {BEST_GRID_TOP}% просмотрены. Найдите новые («🔎 Искать сейчас») или посмотрите остальные." if more else
                 "Новых лучших фото пока нет: дождитесь подсчёта рейтинга или следующего сбора."}
 
@@ -8124,21 +8166,27 @@ class Panel:
         """С какого балла фото считается удачной находкой: тот же порог, что у отбора до скачивания."""
         return self.smart_settings()["gate"] or 6
 
-    def fresh_list(self, at):
-        """Новые фото, которые модель считает удачными: свежие дни сверху, внутри дня лучшие первыми."""
+    def fresh_list(self, at, data=None):
+        """Новые фото, которые модель считает удачными: свежие дни сверху, внутри дня лучшие первыми.
+
+        data: фильтр с экрана (site, tag, mine) и all: показывать и слабые."""
+        data = data or {}
         store, line, settings = self.app.store, self.fresh_line(), self.smart_settings()
         rated = rated_hashes(store)
         if not at:
             known, service = {f"{h:016x}" for h in rated}, tuple(excluded_prefixes(self.app))
             good, self.fresh_weak, self.fresh_waiting = [], 0, 0
-            for path, hsh, mtime in store.db.execute(
-                    "SELECT path,dhash,mtime FROM photos WHERE feats IS NOT NULL AND ver=?", (FEATURE_VERSION,)):
-                if hsh in known or path.startswith(service):
+            rows = [row for row in store.db.execute(
+                "SELECT path,dhash,mtime FROM photos WHERE feats IS NOT NULL AND ver=?", (FEATURE_VERSION,))
+                if row[1] not in known and not row[0].startswith(service)]
+            keep, self.fresh_sieve = self.sieve(data, {row[1] for row in rows})
+            for path, hsh, mtime in rows:
+                if keep is not None and hsh not in keep:
                     continue
                 guess = self.scores.get(path)
                 if guess is None:                 # только что скачано: сначала пусть посмотрит нейросеть
                     self.fresh_waiting += 1
-                elif guess[0] < line:
+                elif guess[0] < line and not data.get("all"):
                     self.fresh_weak += 1
                 else:
                     good.append((-int(mtime // 86400), -guess[0], path))
@@ -8150,14 +8198,16 @@ class Panel:
             if item:
                 out.append(self.recent_add(item))
         note = ""
-        if not out:
+        if not out and (data.get("site") or data.get("tag") or data.get("mine")):
+            note = "С этим фильтром ничего не осталось." + ("" if data.get("all") else " Поставьте «Показать все» или выберите другое.")
+        elif not out:
             note = f"Новых фото с баллом от {line} сейчас нет. " + (
                 "Сбор идёт, загляните сюда чуть позже." if self.harvest_running() else
                 "Новых ещё проверяет нейросеть, подождите немного." if self.fresh_waiting else
                 "Нажмите «🔎 Искать сейчас»." if settings["links"] or self.tag_list else
                 "Вставьте ссылки в «Ссылки» и нажмите «🔎 Искать сейчас».")
         return {"items": out, "next": at if at < len(self.fresh_queue) else None, "weak": self.fresh_weak,
-                "waiting": self.fresh_waiting, "floor": line, "note": note}
+                "waiting": self.fresh_waiting, "floor": line, "note": note, "sieve": self.fresh_sieve}
 
     def photo_item(self, path, near=None):
         """Фото из базы для сетки или None: файла нет, либо это копия уже оценённого или показанного."""
@@ -8235,6 +8285,19 @@ class Panel:
             self.app.store.put("refused_done", (done + [item["refused"]["f"]])[-20000:])
 
     def recent_photos(self, data):
+        """Список фото для экрана и под каждым: сайт и теги."""
+        page = self.recent_page(data)
+        codes = {row["id"]: f"{item['dhash']:016x}" for row in page["items"]
+                 if (item := self.recent_items.get(row["id"])) and item.get("dhash") is not None}
+        origin = self.origins(codes.values())
+        for row in page["items"]:
+            if row["id"] in codes:
+                row["from"] = origin[codes[row["id"]]]
+            elif (self.recent_items.get(row["id"]) or {}).get("refused"):
+                row["from"] = {"site": site_host(self.recent_items[row["id"]]["refused"].get("page")), "tags": []}
+        return page
+
+    def recent_page(self, data):
         """Недавно появившиеся фото, новые первыми: балл модели и ваша оценка, которую можно поставить или исправить."""
         at = data.get("from") if isinstance(data.get("from"), int) and data["from"] > 0 else 0
         db, service = self.app.store.db, tuple(excluded_prefixes(self.app))
@@ -8245,29 +8308,33 @@ class Panel:
         if kind in ("auto", "topdir"):
             return self.kept_list(kind, at)
         if self.model and self.scores and kind in ("low", "", None):
-            return self.low_list(at, str(data.get("band") or "")) if kind == "low" else self.fresh_list(at)
+            return self.low_list(at, str(data.get("band") or "")) if kind == "low" else self.fresh_list(at, data)
         if kind == "low":
             return {"items": [], "next": None, "weak": 0, "waiting": 0, "floor": floor, "bands": [],
                     "note": "Нужен рейтинг: сначала обучите модель."}
         if kind in ("top", "doubt"):
             note, settings = "", self.smart_settings()
             saved, out = set(self.app.store.get("top_saved") or []), []
-            mode = self.sure_mode() if kind == "top" else None
-            for item in self.top_items(kind == "doubt"):
-                item["sure"] = bool(mode)
+            mode, every = self.sure_mode() if kind == "top" else None, bool(data.get("all"))
+            picked = [data.get(key) for key in ("site", "tag", "mine") if data.get(key)]
+            for item in itertools.islice(self.top_flow, TOP_SHOW) if at else self.top_items(kind == "doubt", data):
+                item["sure"] = bool(mode) and not every      # «показать все» к проверке режима не относится
                 self.grid_serial += 1
                 self.recent_items[self.grid_serial] = item
                 out.append({"id": self.grid_serial, "score": round(item["score"], 1), "mine": "",
                             "saved": f"{item['dhash']:016x}" in saved})
-            if not out and mode and self.scores:
+            if not out and picked and self.scores:
+                note = "С этим фильтром ничего не осталось." + (
+                    " Поставьте «Показать все» или выберите другое." if kind == "top" and not every else "")
+            elif not out and mode and self.scores:
                 note = (f"🎯 Режим 95%: почти верных фото сейчас нет, проходят только верхние {mode['share']:.1%}. Найдите новые "
                         "(«🔎 Искать сейчас») или выключите режим кнопкой выше.")
             elif not out and self.model and self.scores:
                 note = ("Спорных фото сейчас нет." if kind == "doubt" else
                         f"В этой пачке 9–10 не найдено: ни у одного фото шанс понравиться не дотягивает до {settings['strict']}%. "
                         "Найдите новые («🔎 Искать сейчас») или сдвиньте строгость влево.")
-            return {"items": out, "next": None, "weak": 0, "waiting": 0, "floor": floor, "note": note,
-                    "strict": settings["strict"], "variety": settings["variety"],
+            return {"items": out, "next": at + TOP_SHOW if (picked or every) and len(out) == TOP_SHOW and kind == "top" else None,
+                    "weak": 0, "waiting": 0, "floor": floor, "note": note, "sieve": self.top_sieve, "strict": settings["strict"], "variety": settings["variety"],
                     "sure": {**rule, "on": bool(mode), "now": self.top_total} if kind == "top" and (
                         rule := mode or sure_rule(self.app.store, self.model)) else None}
         shown, out, weak, waiting, more = {i["dhash"] for i in self.recent_items.values()}, [], 0, 0, True
@@ -8967,7 +9034,7 @@ class Panel:
                     "прогнозы ориентировочные, это не «объективная красота».")
         return {"mode": mode, "stats": stats, "msg": msg, "item": item, "train": info, "warn": warn,
                 "vision": self.vision_info(), "health": self.health_info(),
-                "tagstats": ({"text": tag_text(self.tag_info())}
+                "tagstats": ({"text": "\n".join(x for x in (tag_text(self.tag_info()), self.site_text()) if x)}
                              if (self.tag_info() or {}).get("tagged_photos") else None),
                 "autotrain": self.autotrain_info(),
                 "coach": self.coach(info),
@@ -9098,15 +9165,109 @@ class Panel:
         """💖 на странице тега в просмотре сайта."""
         return {"msg": self.toggle_tag(str(data.get("name", ""))[:60], str(data.get("url", ""))[:500]), **self.fav_tags()}
 
+    def site_rates(self):
+        """Вкус к сайтам: ({сайт: (доля 🔥 и 👍 со сглаживанием, оценено, понравилось)}, обычная доля или None)."""
+        if time.time() - self._site_cache[0] > 30:
+            db, cells = self.app.store.db, {}
+            mine = dict(db.execute("SELECT dhash,score FROM ratings WHERE dhash IS NOT NULL ORDER BY ts"))
+            for hsh, site in db.execute("SELECT dhash,site FROM photo_from"):
+                if hsh in mine:
+                    cell = cells.setdefault(site, [0, 0])
+                    cell[0] += 1
+                    cell[1] += mine[hsh] >= STRONG_PLUS
+            total = sum(n for n, _good in cells.values())
+            base = sum(good for _n, good in cells.values()) / total if total else None
+            self._site_cache = (time.time(), {site: ((good + 10 * base) / (n + 10), n, good)
+                                              for site, (n, good) in cells.items()}, base)
+        return self._site_cache[1:]
+
+    def site_text(self):
+        """Строка «где вам нравится чаще» для блока тегов."""
+        rates, base = self.site_rates()
+        known = sorted(((rate, n, good, site) for site, (rate, n, good) in rates.items() if n >= SITE_MIN), reverse=True)
+        return ("🌐 Сайты, сколько понравилось: " + ", ".join(
+            f"{site} {good / n:.0%} ({good}/{n})" for _rate, n, good, site in known[:10]) + ".") if known else ""
+
+    def fav_sites(self):
+        """{сайт: отмечен ли вами 💖}: отмеченные и те, где вам нравится заметно чаще обычного."""
+        rates, base = self.site_rates()
+        taste = {site for site, (rate, n, _good) in rates.items() if n >= SITE_MIN and rate > base + 0.03}
+        mine = set(self.app.store.get("liked_sites") or [])
+        return {site: site in mine for site in mine | taste}
+
+    def site_fav(self, data):
+        """💖 сайту: его фото попадают в «Любимые», сбор берёт с него больше."""
+        site, mine = str(data.get("site") or "")[:100], set(self.app.store.get("liked_sites") or [])
+        if not site:
+            return {"msg": "Сначала выберите сайт."}
+        mine ^= {site}
+        self.app.store.put("liked_sites", sorted(mine))
+        return {"msg": f"💖 Сайт {site} в любимых: сбор будет брать с него больше." if site in mine else f"Сайт {site} убран из любимых."}
+
+    def sieve(self, data, pool):
+        """Фильтр «сайт + тег + любимые»: (отпечатки, которые оставить, или None, кнопки для экрана).
+
+        pool: отпечатки всех фото, из которых выбираем. Числа на кнопках сайтов учитывают выбранный тег и наоборот."""
+        site, tag, mine = str(data.get("site") or "")[:100], str(data.get("tag") or "")[:100], bool(data.get("mine"))
+        key = (site, tag, mine, len(pool), tuple(self.app.store.get("liked_sites") or ()), tuple(sorted(self.liked_tags())))
+        if self._sieve_cache[0] == key and time.time() - self._sieve_cache[1] < 60:
+            return self._sieve_cache[2]
+        db, sites, tags = self.app.store.db, {}, {}
+        for table, found in (("SELECT site,dhash FROM photo_from", sites), ("SELECT tag,dhash FROM photo_tags", tags)):
+            for name, hsh in db.execute(table):
+                if hsh in pool:
+                    found.setdefault(name, set()).add(hsh)
+        loved_sites, loved_tags = self.fav_sites(), {t["name"]: t["mine"] for t in self.fav_tags()["tags"]}
+        loved = set().union(*(sites.get(name, ()) for name in loved_sites), *(tags.get(name, ()) for name in loved_tags))
+        by_site, by_tag = sites.get(site, set()) if site else None, tags.get(tag, set()) if tag else None
+        keep = None
+        for part in (by_site, by_tag, loved if mine else None):
+            if part is not None:
+                keep = part if keep is None else keep & part
+
+        def rows(found, likes, rates, chosen, other, most):
+            out = []
+            for name in found.keys() | ({chosen} - {""}):
+                photos = found.get(name, set())
+                for part in (other, loved if mine else None):
+                    photos = photos if part is None else photos & part
+                if photos or name == chosen:
+                    out.append({"name": name, "n": len(photos), "mine": bool(likes.get(name)), "like": name in likes,
+                                "rate": round(rates[name][0] * 100) if name in rates else None})
+            out.sort(key=lambda r: (r["name"] != chosen, not r["mine"], not r["like"], -r["n"], r["name"]))
+            return out[:most]
+        known = {name: cell for name, cell in self.site_rates()[0].items() if cell[1] >= SITE_MIN}
+        buttons = {"sites": rows(sites, loved_sites, known, site, by_tag, 30),
+                   "tags": rows(tags, loved_tags, (self.tag_info() or {}).get("rates", {}), tag, by_site, 40),
+                   "site": site, "tag": tag, "mine": mine}
+        self._sieve_cache = (key, time.time(), (keep, buttons))
+        return keep, buttons
+
+    def origins(self, codes):
+        """Откуда фото: {отпечаток: {site, tags: до трёх, любимые первыми}}."""
+        codes, db = list(dict.fromkeys(codes)), self.app.store.db
+        marks, out = ",".join("?" * len(codes)), {code: {"site": "", "tags": []} for code in codes}
+        for hsh, site in db.execute(f"SELECT dhash,site FROM photo_from WHERE dhash IN ({marks})", codes):
+            out[hsh]["site"] = site
+        likes, found = {t["name"]: t["mine"] for t in self.fav_tags()["tags"]}, {}
+        for hsh, tag in db.execute(f"SELECT dhash,tag FROM photo_tags WHERE dhash IN ({marks})", codes):
+            found.setdefault(hsh, []).append(tag)
+        for hsh, tags in found.items():
+            tags.sort(key=lambda t: (t not in likes, not likes.get(t), t))
+            out[hsh]["tags"] = [{"name": t, "like": t in likes} for t in tags[:3]]
+        return out
+
     def photo_tag_line(self, dhash):
         """Теги текущего фото; рядом — ваша доля лайков на этом теге, если она уже известна."""
         try:
             tags = [r[0] for r in self.app.store.db.execute(
                 "SELECT tag FROM photo_tags WHERE dhash=?", (f"{dhash:016x}",))]
+            site = self.app.store.db.execute("SELECT site FROM photo_from WHERE dhash=?", (f"{dhash:016x}",)).fetchone()
         except (sqlite3.Error, TypeError, ValueError):
             return ""
+        site = f"🌐 {site[0]}" if site else ""
         if not tags:
-            return ""
+            return site
         stats = self.tag_info() or {}
         rates = stats.get("rates", {})
         base = stats.get("base")
@@ -9117,7 +9278,7 @@ class Panel:
                 shown.append(f"{mark}{tag} {rates[tag][0]:.0%}")
             else:
                 shown.append(tag)
-        return "теги: " + ", ".join(shown)
+        return (site + " · " if site else "") + "теги: " + ", ".join(shown)
 
     def ready_check(self, data):
         """«Проверка готовности»: всё ли работает на этом телефоне и что сделать, если нет. Отбор проверяется по-настоящему,
@@ -10091,6 +10252,10 @@ class SiteBrowser:
             item = {"path": key[0], "key": file_key(key[1], key[2], key[0]), "blob": pack(feats),
                     "dhash": int(hsh, 16), "w": w, "h": height, "score": 5.0, "doubt": 0.0}
             tag = self.h.clean_tag(self.h.slug_tag(tile["page"])) if self.h.is_single_tag(tile["page"]) else tile.get("tag", "")
+            site = site_host(tile["page"])
+            if site:
+                with app.store.db:
+                    app.store.db.execute("INSERT OR IGNORE INTO photo_from VALUES(?,?)", (hsh, site))
             if tag:                               # лайк сразу учитывается во вкусе к тегу
                 with app.store.db:
                     app.store.db.execute("INSERT OR IGNORE INTO photo_tags VALUES(?,?)", (hsh, tag))
@@ -10219,7 +10384,7 @@ def serve(app, args):
                        "/folder": panel.folder,
                        "/grid": panel.grid, "/gridsave": panel.grid_save, "/gridundo": panel.grid_undo,
                        "/best": panel.best_grid, "/bestsave": panel.best_download, "/grab": panel.grab,
-                       "/smart": panel.smart_config, "/ready": panel.ready_check, "/versus": panel.versus_step, "/mirror": panel.mirror_step, "/recent": panel.recent_photos, "/sweep": panel.sweep_list, "/sweepgo": panel.sweep_go, "/recentrate": panel.recent_rate, "/topsave": panel.top_save, "/kept": panel.kept_edit, "/saved": panel.saved_photos, "/recheck": panel.recheck, "/flip": panel.flip,
+                       "/smart": panel.smart_config, "/ready": panel.ready_check, "/versus": panel.versus_step, "/mirror": panel.mirror_step, "/sitefav": panel.site_fav, "/recent": panel.recent_photos, "/sweep": panel.sweep_list, "/sweepgo": panel.sweep_go, "/recentrate": panel.recent_rate, "/topsave": panel.top_save, "/kept": panel.kept_edit, "/saved": panel.saved_photos, "/recheck": panel.recheck, "/flip": panel.flip,
                        "/favtags": panel.fav_tags, "/tagfav": panel.tag_fav}
             outside = {"/site": site.show, "/sitemore": site.more, "/sitelike": site.like, "/sitestate": site.states, "/lowgrab": site.low}   # сеть: без общего замка
             actions.update(outside)

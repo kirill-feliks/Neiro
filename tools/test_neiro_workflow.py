@@ -2216,6 +2216,37 @@ class PhotoTagsPanelTests(unittest.TestCase):
         self.assertEqual(tags, {"sun", "beach", "blonde"})
         self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM photo_tags").fetchone()[0], 3)
 
+    def test_site_of_a_photo_is_remembered_even_without_tags(self):
+        folder = self.app.source / "Harvest" / "site"
+        folder.mkdir(parents=True)
+        rows = [{"file": "a.jpg", "page": "https://www.Site.com/g/1", "start": "https://www.site.com/tag/x"},
+                {"file": "b.jpg", "page": "https://other.org/g/2"}, {"file": "late.jpg", "page": "https://site.com/g/3"}]
+        (folder / "harvest_manifest.jsonl").write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+        add = lambda name, code: self.store.db.execute("INSERT INTO photos(path,dhash) VALUES(?,?)", (str(folder / name), code))
+        with self.store.db:
+            add("a.jpg", "00000000000000aa")
+            add("b.jpg", "00000000000000bb")
+        APP.import_tags(self.app, quiet=True)
+        found = lambda: dict(self.store.db.execute("SELECT dhash,site FROM photo_from"))
+        self.assertEqual(found(), {"00000000000000aa": "site.com", "00000000000000bb": "other.org"})
+        with self.store.db:
+            add("late.jpg", "00000000000000cc")
+        APP.import_tags(self.app, quiet=True)                                # файл тот же, но фото проиндексировано позже
+        self.assertEqual(found()["00000000000000cc"], "site.com")
+        with mock.patch.object(APP.json, "loads", side_effect=AssertionError("файл не менялся")):
+            self.assertEqual(APP.import_tags(SimpleNamespace(source=self.app.source, store=SimpleNamespace(
+                db=self.store.db, get=lambda key: {str(folder): [(folder / "harvest_manifest.jsonl").stat().st_size, 3]},
+                put=lambda *a: None)), quiet=True), 0)
+
+    def test_site_of_a_moved_or_deleted_photo_is_taken_from_the_file_name(self):
+        with self.store.db:
+            self.store.db.executemany("INSERT INTO photos(path,dhash) VALUES(?,?)", [
+                ("/s/NEIRO_Best/Авто/9.8_www.site.com_00012_0a1b2c3d.jpg", "00000000000000a1"), ("/s/Camera/IMG_20240101_123456.jpg", "00000000000000a2")])
+            self.store.db.execute("INSERT INTO ratings(fkey,dhash,path,score,ts) VALUES('x','00000000000000a3','/s/other.org_100000_ffffffff.webp',1,1)")
+        APP.import_tags(self.app, quiet=True)
+        self.assertEqual(dict(self.store.db.execute("SELECT dhash,site FROM photo_from")),
+                         {"00000000000000a1": "site.com", "00000000000000a3": "other.org"})
+
     def test_few_ratings_give_an_honest_reason_not_numbers(self):
         self.add(1, ["sun"], 9.0)
         stats = APP.tag_stats(self.app)
@@ -4206,14 +4237,88 @@ class SmartModeTests(unittest.TestCase):
         hashes = [f"{self.panel.best_items[i]['dhash']:016x}" for i in every[:3]]
         with db:
             db.executemany("INSERT INTO photo_tags VALUES(?,'beach')", [(h,) for h in hashes])
-        self.assertEqual(self.panel.best_grid({})["tags"], [])       # обычный тег не навязываем
+        self.panel._sieve_cache = (None, 0.0, None)
+        button = {"name": "beach", "mine": False, "like": False, "rate": None, "n": 3}
+        self.assertEqual(self.panel.best_grid({})["sieve"]["tags"], [button])
         self.panel.toggle_tag("Beach")
-        self.assertEqual(self.panel.best_grid({})["tags"], [{"name": "beach", "mine": True, "n": 3}])
+        self.assertEqual(self.panel.best_grid({})["sieve"]["tags"], [{**button, "mine": True, "like": True}])
         page = self.panel.best_grid({"tag": "beach"})
         self.assertEqual({f"{self.panel.best_items[x['id']]['dhash']:016x}" for x in page["items"]}, set(hashes))
         last = self.panel.best_grid({"tag": "beach", "shown": [x["id"] for x in page["items"]]})
         self.assertEqual(last["items"], [])
         self.assertIn("закончились", last["msg"])
+
+    def places(self):
+        """Новые фото делим по двум сайтам и двум тегам: {отпечаток: (сайт, тег)}."""
+        db = self.app.store.db
+        fresh = sorted({f"{i['dhash']:016x}" for i in APP.candidates(self.app)})
+        where = {h: (("a.com", "b.com")[n % 2], ("sun", "sea", "sun")[n % 3]) for n, h in enumerate(fresh)}
+        with db:
+            db.executemany("INSERT INTO photo_from VALUES(?,?)", [(h, w[0]) for h, w in where.items()])
+            db.executemany("INSERT INTO photo_tags VALUES(?,?)", [(h, w[1]) for h, w in where.items()])
+        return where
+
+    def test_top_new_and_disputed_photos_can_be_filtered_by_site_tag_and_favourites(self):
+        self.fake_start("scores")
+        where, codes = self.places(), lambda page: {f"{self.panel.recent_items[x['id']]['dhash']:016x}" for x in page["items"]}
+        self.panel.smart_settings({"strict": 0, "variety": 0})
+        with mock.patch.multiple(APP, MIN_BEST_QUALITY=-1, TOP_SHOW=500):
+            for kind in ("top", "", "doubt"):
+                every = codes(self.panel.recent_photos({"kind": kind, "all": True}))
+                self.assertTrue(every, kind)
+                page = self.panel.recent_photos({"kind": kind, "all": True, "site": "a.com", "tag": "sun"})
+                self.assertEqual(codes(page), {h for h in every if where[h] == ("a.com", "sun")}, kind)
+                self.assertTrue(all(x["from"] == {"site": "a.com", "tags": [{"name": "sun", "like": False}]} for x in page["items"]))
+                counts = {x["name"]: x["n"] for x in page["sieve"]["sites"]}
+                self.assertEqual(counts, {name: sum(w == (name, "sun") for w in where.values()) for name in ("a.com", "b.com")})
+            self.assertEqual(self.panel.recent_photos({"kind": "top", "mine": True})["items"], [])     # любимых ещё нет
+            self.assertIn("в любимых", self.panel.site_fav({"site": "b.com"})["msg"])
+            self.panel.toggle_tag("sea")
+            page = self.panel.recent_photos({"kind": "top", "all": True, "mine": True})
+            self.assertEqual(codes(page), {h for h, w in where.items() if w[0] == "b.com" or w[1] == "sea"} & codes(
+                self.panel.recent_photos({"kind": "top", "all": True})))
+            self.assertEqual([(x["name"], x["mine"]) for x in self.panel.recent_photos({"kind": "top"})["sieve"]["sites"]],
+                             [("b.com", True), ("a.com", False)])
+            self.assertIn("убран", self.panel.site_fav({"site": "b.com"})["msg"])
+            best = self.panel.best_grid({"site": "a.com"})["items"]
+            self.assertTrue(best and all(x["from"]["site"] == "a.com" for x in best))
+
+    def test_show_all_ignores_strictness_goes_on_page_by_page_and_does_not_fool_the_sure_mode(self):
+        self.fake_start("scores")
+        self.places()
+        line = max(v[0] for v in self.panel.scores.values()) + 1        # черта, которую не проходит никто
+        rule = {"score": line, "good": 0.96, "share": 0.01, "liked": 0, "seen": 0}
+        self.panel.smart_settings({"sure": 1, "variety": 0})
+        with mock.patch.multiple(APP, MIN_BEST_QUALITY=-1, TOP_SHOW=5), mock.patch.object(APP, "sure_rule", return_value=rule):
+            empty = self.panel.recent_photos({"kind": "top", "site": "a.com"})
+            self.assertEqual(empty["items"], [])
+            self.assertIn("Показать все", empty["note"])
+            seen, at = [], 0
+            while at is not None:
+                page = self.panel.recent_photos({"kind": "top", "all": True, "site": "a.com", "from": at})
+                seen += [(x["score"], self.panel.recent_items[x["id"]]["path"]) for x in page["items"]]
+                at = page["next"]
+            self.assertGreater(len(seen), 5)
+            self.assertEqual(len({path for _score, path in seen}), len(seen))
+            self.assertEqual([score for score, _path in seen], sorted((score for score, _path in seen), reverse=True))
+            self.panel.recent_rate({"id": page["items"][-1]["id"] if page["items"] else max(self.panel.recent_items), "answer": "bad"})
+        self.assertFalse(self.app.store.get("sure_picked"))             # это не выбор режима, а ваш просмотр
+
+    def test_sites_you_like_more_often_become_favourites_and_get_a_bigger_share(self):
+        db = self.app.store.db
+        with db:
+            for n in range(60):
+                site, liked = ("good.com", n % 4 != 0) if n < 30 else ("dull.com", n % 10 == 0)
+                db.execute("INSERT INTO photo_from VALUES(?,?)", (f"{900000 + n:016x}", site))
+                db.execute("INSERT INTO ratings(fkey,dhash,path,score,ts) VALUES(?,?,?,?,?)",
+                           (f"s{n}", f"{900000 + n:016x}", f"/s/{n}.jpg", 9.0 if liked else 6.0, time.time()))      # 👌 это не «нравится»
+        self.assertEqual(self.panel.fav_sites(), {"good.com": False})
+        self.assertIn("good.com 73% (22/30), dull.com 10% (3/30)", self.panel.site_text())
+        urls = ["https://www.one.com/tag/x", "https://two.com/tag/x"]
+        shares = lambda: self.panel.source_shares(urls, 100)[0]
+        self.assertEqual(shares()[urls[0]], shares()[urls[1]])
+        self.panel.site_fav({"site": "one.com"})
+        self.assertGreater(shares()[urls[0]], shares()[urls[1]])
 
     def test_often_liked_tags_follow_the_favourites(self):
         rates = {"sun": (0.6, 10, 6), "cat": (0.8, 10, 8), "dull": (0.1, 10, 1), "mine": (0.2, 10, 2)}
