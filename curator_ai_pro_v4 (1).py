@@ -100,7 +100,8 @@ IMPORT_BATCH = 300             # сколько фото из выбранной
 PHONE_VEC_SECONDS = 600        # векторы на телефоне: одна порция, потом очередь отдаётся обучению
 MODEL_REV = 7                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
 SMART_TICK = 15                # «Умный режим»: как часто решать, что делать дальше, сек
-SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0, "bulk": 1}   # настройки поиска
+SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0, "bulk": 1, "night": 1}   # настройки поиска
+NIGHT_HOURS = range(0, 4)       # в эти часы автопилот сам начинает ночную учёбу, если телефоном час не пользовались
 SMART_TAG_REST = 3 * 86400     # недавно собранный тег отдыхает, пока есть другие
 TASTY_LINE = 8.0               # «вкусное»: 👍 и 🔥, но не 👌
 SURE = 0.95                    # «🎯 Режим 95%»: сколько из показанных должно понравиться
@@ -2715,7 +2716,7 @@ def check_lines(metrics):
         tail = (f" На фото с вектором {c['seen']:.0%}, без него {c['unseen']:.0%}."
                 if c.get("seen") is not None and c.get("unseen") is not None else "")
         lines.append(f"Нейросеть ещё не видела {c['no_vec']} из {c['n']} оценённых фото.{tail} "
-                     "Включите «🧠 Умный режим»: он досмотрит, сколько нужно для обучения.")
+                     "Включите «Автопилот»: он досмотрит, сколько нужно для обучения.")
     return lines
 
 
@@ -3197,7 +3198,7 @@ def vision_status(app):
     elif out["rated_total"] and out["rated_embedded"] < out["rated_total"] * 0.8:
         out["verdict"] = (f"Зрение включено, но проанализировано {out['rated_embedded']} из "
                           f"{out['rated_total']} ваших оценённых фото.")
-        out["next"] = "Откройте «⚙ Дополнительно» → «👁 Построить визуальный индекс» (долго, идёт в фоне)."
+        out["next"] = "Откройте «Ещё» → «Ручные инструменты» → «Визуальный индекс» (долго, идёт в фоне)."
     elif ranker is None:
         out["verdict"] = "Фото проанализированы, визуальная модель ещё не обучалась."
         out["next"] = "Нужно хотя бы по 12 лайков и дизлайков среди проанализированных фото."
@@ -3693,7 +3694,7 @@ def model_health(app, window=150):
         advice.append("Рост остановился: это потолок нынешних признаков. Больше циклов на тех же фото не поможет, "
                       "нужны новые фото из других источников.")
     if trend == "down":
-        advice.append("Точность упала: возможно, в оценки попали противоречия. Запустите «🩺 Проверить данные».")
+        advice.append("Точность упала: возможно, в оценки попали противоречия. Запустите «Проверить данные».")
     ranker = store.get("vision_ranker")
     if ranker and not ranker.get("enabled"):
         advice.append("Визуальная модель выключена (не лучше случайного): ею заниматься не нужно.")
@@ -5153,14 +5154,14 @@ def dashboard(app):
 
 # ───────────────────────── Графический отчёт (HTML) ─────────────────────
 CSS = """
-*{box-sizing:border-box}body{margin:0;padding:16px;background:#0b0f19;color:#e8ecf5;
+*{box-sizing:border-box}body{margin:0;padding:16px;background:#1a1917;color:#f4efe6;
 font:15px/1.45 system-ui,sans-serif}main{max-width:760px;margin:auto}
-h1{font-size:22px;margin:4px 0}h2{font-size:14px;margin:0 0 12px;color:#93a0bb}
-section{background:#141a29;border:1px solid #232c42;border-radius:14px;padding:16px;margin:12px 0}
-.kpi{display:grid;grid-template-columns:1fr 1fr;gap:10px}.kpi div{background:#141a29;
-border:1px solid #232c42;border-radius:14px;padding:12px}.kpi b{display:block;font-size:28px}
-small,.kpi span{color:#93a0bb}svg{width:100%;height:auto;display:block}
-text{fill:#93a0bb;font:11px system-ui,sans-serif}
+h1{font-size:22px;margin:4px 0}h2{font-size:14px;margin:0 0 12px;color:#b3aa9c}
+section{background:#24221f;border:1px solid #3f3b35;border-radius:14px;padding:16px;margin:12px 0}
+.kpi{display:grid;grid-template-columns:1fr 1fr;gap:10px}.kpi div{background:#24221f;
+border:1px solid #3f3b35;border-radius:14px;padding:12px}.kpi b{display:block;font-size:28px}
+small,.kpi span{color:#b3aa9c}svg{width:100%;height:auto;display:block}
+text{fill:#b3aa9c;font:11px system-ui,sans-serif}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
 figure{margin:0}img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:10px}
 figcaption{text-align:center;font-size:13px}figcaption small{font-size:10px;word-break:break-all}
@@ -5191,8 +5192,8 @@ def svg_line(values):
     path = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
     x, y = pts[-1]
     return (f'<svg viewBox="0 0 340 125"><polyline points="{path}" fill="none" '
-            f'stroke="#5b8cff" stroke-width="3"/><circle cx="{x}" cy="{y}" r="5" '
-            f'fill="#5b8cff"/><text x="{x}" y="{y - 10}" text-anchor="end">'
+            f'stroke="#f0a63a" stroke-width="3"/><circle cx="{x}" cy="{y}" r="5" '
+            f'fill="#f0a63a"/><text x="{x}" y="{y - 10}" text-anchor="end">'
             f'Ранжирование {values[-1]}%</text></svg>')
 
 
@@ -5213,9 +5214,9 @@ def deciders(data):
     else:                                         # фото судит одна из них: главная, если она его видела
         big, phone = (share("emb"), 0.0) if share("emb") else (0.0, share("emb2"))
     rest = 1 - big - phone
-    out = [("сильная", big, "#ff8fd0"), ("на телефоне", phone, "#ff6b81")]
+    out = [("сильная", big, "#e9a79b"), ("на телефоне", phone, "#d9776a")]
     out += [(name, rest * part, color) for name, part, color in
-            zip(("цвет", "малая сеть", "соседи", "деревья"), data["blend"], ("#5b8cff", "#b18cff", "#35d49a", "#ffc857"))]
+            zip(("цвет", "малая сеть", "соседи", "деревья"), data["blend"], ("#f0a63a", "#cdbfa6", "#8fbf7f", "#f0a63a"))]
     return [(name, round(100 * part), color) for name, part, color in out if part >= 0.005]
 
 
@@ -5234,7 +5235,7 @@ def svg_network(data):
 
     def line(x1, y1, x2, y2, value, scale):
         k = abs(value) / scale
-        color = "#35d49a" if value > 0 else "#ff6b81"
+        color = "#8fbf7f" if value > 0 else "#d9776a"
         return (f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="{color}" '
                 f'stroke-width="{0.3 + 2.2 * k:.2f}" opacity="{0.15 + 0.75 * k:.2f}"/>')
 
@@ -5242,11 +5243,11 @@ def svg_network(data):
            for h in range(len(w)) for a, i in enumerate(show)]
     out += [line(225, hy[h], 305, 146, v[h], top_v) for h in range(len(w))]
     for a, i in enumerate(show):
-        out.append(f'<circle cx="130" cy="{iy[a]}" r="6" fill="#5b8cff"/>'
+        out.append(f'<circle cx="130" cy="{iy[a]}" r="6" fill="#f0a63a"/>'
                    f'<text x="118" y="{iy[a] + 4}" text-anchor="end">'
                    f'{short_name(data["top"][i])}</text>')
-    out += [f'<circle cx="225" cy="{y}" r="7" fill="#b18cff"/>' for y in hy]
-    out.append('<circle cx="305" cy="146" r="13" fill="#ffc857"/>'
+    out += [f'<circle cx="225" cy="{y}" r="7" fill="#cdbfa6"/>' for y in hy]
+    out.append('<circle cx="305" cy="146" r="13" fill="#f0a63a"/>'
                '<text x="305" y="176" text-anchor="middle">вкус</text>')
     return f'<svg viewBox="0 0 340 292">{"".join(out)}</svg>'
 
@@ -5387,30 +5388,30 @@ def report(app, open_it=True, web=False):
          (f"<small>{seeing}% решают большие нейросети («сильная» и «на телефоне»). Они смотрят на само фото: позу, ракурс, "
           "фигуру, внешность, одежду, обстановку. Остальные учитывают цвет, свет и композицию.</small>" if seeing else
           "<small>⚠ Большая нейросеть пока не участвует: модель видит только цвет, свет и композицию, а позу и ракурс нет. "
-          "Включите «🌙 Ночную учёбу»: она посмотрит ваши оценённые фото.</small>")),
+          "Включите «Ночную учёбу»: она посмотрит ваши оценённые фото.</small>")),
         ("Малая сеть: цвет и свет", svg_network(data) +
          f"<small>Это помощник, не главная нейросеть: его доля в решении {small}%. Больших нейросетей здесь не видно, "
          "у них сотни признаков без названий. Зелёная связь повышает сигнал, красная понижает.</small>"),
         ("История качества ранжирования (только полные обучения)",
          svg_line([round(p["pairs"] * 100) for p in history])),
         ("Оценок по дням", svg_bars([n for _d, n in days], [d for d, _n in days],
-                                    ["#5b8cff"] * max(1, len(days)))
+                                    ["#f0a63a"] * max(1, len(days)))
          if days else "<small>Пока нет оценок за последние 14 дней.</small>"),
-        ("Ваши оценки", svg_bars(counts, range(11), ["#ff6b81"] * 4 +
-                                 ["#ffc857"] * 4 + ["#35d49a"] * 3)),
+        ("Ваши оценки", svg_bars(counts, range(11), ["#d9776a"] * 4 +
+                                 ["#f0a63a"] * 4 + ["#8fbf7f"] * 3)),
         ("Прогноз по неоценённым фото",
-         svg_bars(forecast, range(10), ["#5b8cff"] * 10)),
+         svg_bars(forecast, range(10), ["#f0a63a"] * 10)),
         ("Лучшие находки: топ-48 по рейтингу модели (без уже оценённых)",
          (f'<div class="grid">{"".join(cards)}</div>'
           "<small>Порядок — это рейтинг модели: №1 самое вероятное попадание в ваш вкус. Прогноз сжат к середине "
           "шкалы (10/10 модель почти не ставит), поэтому смотрите на «лучше, чем N% фото». "
-          "Нажмите на фото, чтобы открыть крупно. Оценить и сохранить эти фото: в панели «🏆 Топ-48».</small>")
+          "Нажмите на фото, чтобы открыть крупно. Оценить и сохранить эти фото: в панели «Топ-48».</small>")
          if cards else "<small>Пока нечего показать: дождитесь прогнозов "
-                       "(«🚀 Автопилот») или оцените больше фото.</small>"),
+                       "(«Автопилот») или оцените больше фото.</small>"),
     ]
     page = ('<!doctype html><html lang="ru"><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<title>Curator</title><style>{CSS}</style><main><h1>Curator AI</h1>'
+            f'<title>NEIRO: графики</title><style>{CSS}</style><main><h1>NEIRO</h1>'
             f'<small>обновлено {time.strftime("%d.%m.%Y %H:%M:%S")} · '
             f'папка: {html.escape(app.focus) or "все"}</small>'
             '<section class="kpi" style="background:none;border:0;padding:0">'
@@ -5626,9 +5627,9 @@ def take_best(app, model, count):
         sure_note(store, done)
     if not done and rule and not problem:
         return (f"🎯 Режим 95%: среди {len(items)} новых фото почти верных сейчас нет (проходят верхние {rule['share']:.1%}). "
-                "Нажмите «🔎 Искать сейчас» или выключите режим в «🏆 Топ-48».")
+                "Нажмите «Искать сейчас» или выключите режим в «Топ-48».")
     if not done:
-        return problem.strip() or "Новых достойных фото нет: всё лучшее вы уже оценили или отобрали. Нажмите «🔎 Искать сейчас»."
+        return problem.strip() or "Новых достойных фото нет: всё лучшее вы уже оценили или отобрали. Нажмите «Искать сейчас»."
     text = (f"🏆 Отобрал {len(done)} лучших из {len(items)} новых фото всех папок. "
             + ", ".join(f"{level}/10: {n}" for level, n in sorted(levels.items(), reverse=True))
             + f". Папка {BEST_DIR_NAME}/{AUTO_DIR}.")
@@ -6076,230 +6077,215 @@ def browse_rows(app, mode, pos, limit=60):
 
 # ───────────────────────────── Веб-панель ───────────────────────────────
 PANEL = """<!doctype html><html lang="ru"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Curator AI Pro v3 — персональный отбор</title><style>
-*{box-sizing:border-box}body{margin:0;padding:12px;background:#0b0f19;color:#e8ecf5;
-font:15px system-ui,sans-serif}main{max-width:600px;margin:auto}
-button{background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:12px;
-padding:13px 4px;font-size:15px}button.on{background:#5b8cff;border-color:#5b8cff}
-.help{display:inline-block;margin-left:3px;padding:0 2px;border-radius:50%;
-color:#aebbd4;font-size:9px;line-height:1;font-weight:700;opacity:.55;cursor:pointer;vertical-align:middle}
-.row{display:grid;gap:8px;margin:8px 0;grid-template-columns:repeat(2,1fr)}
-.num{grid-template-columns:repeat(6,1fr)}.one{grid-template-columns:1fr}
-select{background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:12px;
-padding:13px;font-size:15px;width:100%}
-.threshold{padding:10px 12px;background:#141a29;border:1px solid #2b3652;border-radius:12px}
-.threshold label{font-weight:600}.threshold input{width:100%;accent-color:#5b8cff}
-.threshold small{color:#93a0bb}.yes{background:#14533c}.no{background:#5c2030}
-img{width:100%;height:52vh;object-fit:contain;background:#141a29;border-radius:14px}
-details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #2b3652;border-radius:12px;color:#aebbd4}
-.card{padding:10px 12px;background:#141a29;border:1px solid #2b3652;border-radius:12px;margin:8px 0}
-.kpi{background:#1b2336;border-radius:8px;padding:4px 8px}.kpi b{color:#fff}
-#job{color:#ffc857;margin:6px 2px}#info,#msg{color:#93a0bb;margin:6px 2px;min-height:20px}a{color:#5b8cff}
-.gridbox{display:none;position:fixed;inset:0;background:#0b0f19;z-index:50;overflow:auto;padding:10px}
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#1a1917"><title>NEIRO: отбор фото по вкусу</title><style>
+:root{color-scheme:dark;--bg:#1a1917;--card:#24221f;--up:#312e2a;--line:#3f3b35;--ink:#f4efe6;--mute:#b3aa9c;--lamp:#f0a63a;--dark:#231a0c;--leaf:#8fbf7f;--moss:#2f4a35;--rose:#5a2a26}
+*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif;-webkit-tap-highlight-color:transparent}
+main{max-width:600px;margin:auto;padding:14px 14px calc(96px + env(safe-area-inset-bottom))}
+h1{font-size:15px;letter-spacing:.14em;margin:0;font-weight:700}h2{font-size:17px;line-height:1.3;margin:0 0 4px;font-weight:650}
+p{margin:0 0 10px;color:var(--mute);font-size:14px}small{color:var(--mute);font-size:13px}
+#top{display:flex;align-items:baseline;gap:10px;margin:2px 2px 14px}#top_state{color:var(--mute);font-size:13px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+button{min-height:46px;background:var(--up);color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:10px 12px;font:600 15px/1.25 system-ui,sans-serif}
+button:active{filter:brightness(1.18)}button:disabled{opacity:.45}
+:focus-visible{outline:2px solid var(--lamp);outline-offset:2px}
+button.on{background:var(--lamp);border-color:var(--lamp);color:var(--dark)}
+button.main{width:100%;background:var(--lamp);border-color:var(--lamp);color:var(--dark);min-height:50px;font-size:16px}
+.yes{background:var(--moss);border-color:#46684c}.no{background:var(--rose);border-color:#7d3d37}
+.help{display:inline-block;margin-left:5px;color:var(--mute);font-size:13px;font-weight:400}
+.row{display:grid;gap:8px;margin:8px 0;grid-template-columns:repeat(2,minmax(0,1fr))}.num{grid-template-columns:repeat(6,1fr)}.one{grid-template-columns:1fr}
+.row label{font-size:14px;line-height:1.3;color:var(--mute);display:flex;flex-direction:column;justify-content:flex-end}
+select,input[type=number],textarea,.sin{width:100%;min-height:46px;margin-top:3px;background:var(--up);color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:10px 12px;font:16px/1.35 system-ui,sans-serif}
+textarea{display:block;margin:0 0 8px;resize:vertical}input[type=checkbox]{width:20px;height:20px;min-height:0;margin:0;accent-color:var(--lamp);flex:none}input[type=range]{width:100%;accent-color:var(--lamp)}
+.tick{display:flex;gap:10px;align-items:center;min-height:44px;font-size:15px}
+.card{background:var(--card);border-radius:16px;padding:14px;margin:0 0 12px}.card>:last-child{margin-bottom:0}.card:has(>details:last-child){padding-bottom:4px}.card:has(>details:only-child){padding-top:4px}.pre:empty{display:none}
+section[hidden]{display:none}
+details>summary{display:flex;align-items:center;min-height:44px;color:var(--mute);font-size:14px;cursor:pointer;list-style:none}details>summary::-webkit-details-marker{display:none}
+details>summary::after{content:"";margin-left:auto;width:8px;height:8px;border:solid var(--mute);border-width:0 2px 2px 0;transform:rotate(45deg) translate(-2px,-2px)}details[open]>summary::after{transform:rotate(-135deg) translate(-2px,-2px)}
+.pre{white-space:pre-line;font-size:14px;color:#ded6c9;overflow-wrap:anywhere}
+.lamp{width:100%;display:flex;align-items:center;gap:14px;text-align:left;padding:16px;border-radius:18px;margin:0 0 12px;background:var(--card);border-color:var(--card)}
+.lamp span{flex:1;min-width:0}.lamp b{display:block;font-size:21px}.lamp small{display:block;font-weight:400;font-size:14px;line-height:1.35;margin-top:2px}
+.lamp i{flex:none;width:58px;height:34px;border-radius:17px;background:var(--up);border:1px solid var(--line);position:relative}.lamp i::after{content:"";position:absolute;left:3px;top:3px;width:26px;height:26px;border-radius:50%;background:var(--mute);transition:transform .18s}
+.lamp[aria-checked=true]{background:#3a2c14;border-color:#6b4d1b}.lamp[aria-checked=true] i{background:var(--lamp);border-color:var(--lamp)}.lamp[aria-checked=true] i::after{transform:translateX(24px);background:var(--dark)}.lamp[aria-checked=true] small{color:#e5d3b3}
+.nums{display:flex;gap:10px;margin:0 0 8px}.nums div{flex:1;min-width:0}.nums dd{margin:0;font-size:27px;line-height:1.15;font-weight:650;font-variant-numeric:tabular-nums}.nums dt{color:var(--mute);font-size:13px;line-height:1.25}.nums div{display:flex;flex-direction:column-reverse;justify-content:flex-end}
+#h_bar{background:var(--up);border-radius:4px;height:6px;margin:0 0 10px;overflow:hidden}#h_bar div{width:0;height:6px;background:var(--lamp)}
+.list{background:var(--card);border-radius:16px;overflow:hidden;margin:0 0 12px}
+.item{display:block;width:100%;text-align:left;background:none;border:0;border-radius:0;padding:12px 38px 12px 14px;position:relative;min-height:60px}.item+.item{border-top:1px solid var(--line)}
+.item b{display:block;font-size:16px;font-weight:600}.item small{display:block;font-weight:400;line-height:1.35}
+.item::after{content:"";position:absolute;right:17px;top:50%;width:8px;height:8px;border:solid var(--mute);border-width:2px 2px 0 0;transform:translateY(-50%) rotate(45deg)}
+#nav{position:fixed;left:0;right:0;bottom:0;z-index:20;background:var(--card);border-top:1px solid var(--line);padding:4px 4px calc(4px + env(safe-area-inset-bottom))}
+#nav div{display:grid;grid-template-columns:repeat(5,1fr);max-width:600px;margin:auto}
+#nav button{background:none;border:0;padding:6px 0 4px;min-height:52px;color:var(--mute);font-size:12px;font-weight:600;display:flex;flex-direction:column;align-items:center;gap:3px}
+#nav svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}#nav button[aria-current]{color:var(--lamp)}
+#toast{position:fixed;left:12px;right:12px;bottom:calc(74px + env(safe-area-inset-bottom));z-index:80;max-width:576px;margin:auto;background:#f4efe6;color:#231f19;border-radius:12px;padding:12px 14px;font-size:15px;max-height:40vh;overflow:auto;box-shadow:0 6px 24px #0008}
+#toast[hidden]{display:none}
+#pic{width:100%;height:52vh;object-fit:contain;background:var(--card);border-radius:14px}#info{font-size:14px;margin:6px 2px}#nums button{padding:6px 0}
+.threshold label{display:block;font-size:14px}.kpi{background:var(--up);border-radius:8px;padding:4px 8px;font-size:13px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+.gridbox{display:none;position:fixed;inset:0;background:#1a1917;z-index:50;overflow:auto;padding:10px}
 .gridbox .g{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
-.gridbox .g div{position:relative;border:3px solid transparent;border-radius:10px;overflow:hidden;background:#141a29}
-.gridbox .g div.on{border-color:#35d49a}.gridbox .g img{width:100%;height:30vh;object-fit:cover;border-radius:0;display:block}
+.gridbox .g div{position:relative;border:3px solid transparent;border-radius:10px;overflow:hidden;background:#24221f}
+.gridbox .g div.on{border-color:#8fbf7f}.gridbox .g img{width:100%;height:30vh;object-fit:cover;border-radius:0;display:block}
 #bgrid .g div.on::after{content:"✅"!important}#cgrid .g div.on::after{content:"✏️"!important}.gridbox .g div.on::after{content:"❤";position:absolute;right:6px;top:4px;font-size:22px}
-.gridbox .bar{position:sticky;bottom:0;background:#0b0f19;padding:8px 0;display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.gridbox .bar{position:sticky;bottom:0;background:#1a1917;padding:8px 0;display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .tabs{display:flex;gap:6px;overflow:auto;padding:2px 0}.tabs button{padding:8px 12px;white-space:nowrap;font-size:13px}
-#sgrid .g b{position:absolute;right:0;bottom:0;padding:8px 12px;font-size:24px;line-height:1;background:#0b0f19aa;border-radius:12px 0 0 0;cursor:pointer}
-#sgrid .g u{position:absolute;left:4px;top:4px;text-decoration:none;font-size:16px;background:#0b0f19aa;border-radius:8px;padding:2px 5px}
-.tabs:empty{display:none}.tabs button.sel{background:#175c3b}
-#wgrid.alone #w_refs{display:none}#wgrid.alone #w_now{height:60vh}#grid .g div.mid{border-color:#ffc857}#grid .g div.mid::after{content:"👌";position:absolute;right:6px;top:4px;font-size:22px}
-#wgrid.over img,#wgrid.over #w_refs,#wgrid.over [data-w]{display:none}#wgrid.over #w_info{font-size:18px;line-height:1.5;color:#e8eefc!important;margin:24px 8px!important}#w_now{width:100%;height:42vh;object-fit:contain}#w_refs{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:6px 0}
-#w_refs div{position:relative}#w_refs img{width:100%;height:22vh;object-fit:contain}#w_refs i{position:absolute;left:4px;top:4px;background:#0b0f19cc;border-radius:8px;padding:2px 6px;font-style:normal;font-size:13px}
+#sgrid .g b{position:absolute;right:0;bottom:0;padding:8px 12px;font-size:24px;line-height:1;background:#1a1917aa;border-radius:12px 0 0 0;cursor:pointer}
+#sgrid .g u{position:absolute;left:4px;top:4px;text-decoration:none;font-size:16px;background:#1a1917aa;border-radius:8px;padding:2px 5px}
+.tabs:empty{display:none}.tabs button.sel{background:#2f4a35}
+#wgrid.alone #w_refs{display:none}#wgrid.alone #w_now{height:60vh}#grid .g div.mid{border-color:#f0a63a}#grid .g div.mid::after{content:"👌";position:absolute;right:6px;top:4px;font-size:22px}
+#wgrid.over img,#wgrid.over #w_refs,#wgrid.over [data-w]{display:none}#wgrid.over #w_info{font-size:18px;line-height:1.5;color:#f4efe6!important;margin:24px 8px!important}#w_now{width:100%;height:42vh;object-fit:contain}#w_refs{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:6px 0}
+#w_refs div{position:relative}#w_refs img{width:100%;height:22vh;object-fit:contain}#w_refs i{position:absolute;left:4px;top:4px;background:#1a1917cc;border-radius:8px;padding:2px 6px;font-style:normal;font-size:13px}
 #k_cells div:not(.on){opacity:.45}#kgrid .g div.on::after{content:"🗑"!important}
 #f_cells{grid-template-columns:1fr 1fr}#f_cells p{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;margin:0}#f_cells p b{text-align:center;padding:9px 0;font-size:20px;opacity:.4;cursor:pointer}
 #f_cells>div.gone{opacity:.35;transition:opacity .4s}
 #f_sieve label,#b_sieve label{display:inline-block;font-size:14px;margin:6px 14px 4px 2px}#f_sieve .love,#b_sieve .love{padding:6px 10px;font-size:13px;margin:4px 6px 4px 0}
-.gridbox .g small{display:flex;flex-wrap:wrap;gap:4px;padding:4px 3px;font-size:12px;color:#93a0bb;white-space:nowrap}.gridbox .g small u{text-decoration:none;background:#1f2940;border-radius:7px;padding:4px 7px;overflow:hidden;text-overflow:ellipsis;max-width:100%;box-sizing:border-box}.gridbox .g small u.from{flex:0 0 100%;background:none;padding:2px 4px}#b_cells small u:nth-child(n+3){display:none}#b_cells div i{top:5px;bottom:auto}.gridbox .g small u.love{color:#ffb3c7}
-#f_cells p b.me{opacity:1;background:#175c3b;border-radius:8px}#f_cells div i{top:5px;bottom:auto}
+.gridbox .g small{display:flex;flex-wrap:wrap;gap:4px;padding:4px 3px;font-size:12px;color:#b3aa9c;white-space:nowrap}.gridbox .g small u{text-decoration:none;background:#312e2a;border-radius:7px;padding:4px 7px;overflow:hidden;text-overflow:ellipsis;max-width:100%;box-sizing:border-box}.gridbox .g small u.from{flex:0 0 100%;background:none;padding:2px 4px}#b_cells small u:nth-child(n+3){display:none}#b_cells div i{top:5px;bottom:auto}.gridbox .g small u.love{color:#e9a79b}
+#f_cells p b.me{opacity:1;background:#2f4a35;border-radius:8px}#f_cells div i{top:5px;bottom:auto}
 #zoom{display:none;position:fixed;inset:0;background:#000e;z-index:60}#zoom img{width:100%;height:100%;object-fit:contain}
-#sgrid .g u.got{top:36px;font-size:13px;background:#175c3b;color:#fff}#sgrid .g div[data-state=have]{opacity:.65}#sgrid .g div.on::after{content:none!important}
-.sin{width:100%;background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:12px;padding:12px;font-size:15px}
-.gridbox .g div i{position:absolute;left:5px;bottom:5px;font:600 12px system-ui;background:#0b0f19cc;padding:2px 6px;border-radius:8px}
+#sgrid .g u.got{top:36px;font-size:13px;background:#2f4a35;color:#fff}#sgrid .g div[data-state=have]{opacity:.65}#sgrid .g div.on::after{content:none!important}
+.sin{width:100%;background:#312e2a;color:#f4efe6;border:1px solid #3f3b35;border-radius:12px;padding:12px;font-size:15px}
+.gridbox .g div i{position:absolute;left:5px;bottom:5px;font:600 12px system-ui;background:#1a1917cc;padding:2px 6px;border-radius:8px}
 </style><main>
-<div class="row one"><b>ИСТОЧНИК</b>
-<div id="source_label" style="color:#93a0bb">загрузка…</div></div>
-<div class="row one"><select id="focus"></select></div>
-<div class="card"><button id="p_btn" style="width:100%;margin-bottom:8px">🤖 Автопилот</button>
-<div id="h_now" style="display:none;background:#101a2c;border:1px solid #2b3652;border-radius:10px;padding:8px 10px;margin-bottom:8px;font-size:14px">
-<div id="h_bar" style="background:#1b2336;border-radius:6px;height:8px;margin:2px 0 6px"><div style="width:0;height:8px;border-radius:6px;background:#35d49a"></div></div>
-<div id="h_now_t" style="white-space:pre-line"></div>
-<details id="h_past" style="margin-top:4px;color:#93a0bb;font-size:13px"><summary>🕘 Прошлые сборы</summary><div style="white-space:pre-line"></div></details></div>
-<div class="row"><button id="n_btn">🌙 Ночная учёба</button>
-<select id="n_hour" aria-label="До какого часа"><option value="0">проверка, 20 минут</option><option value="5">до 5:00</option><option value="6">до 6:00</option><option value="7" selected>до 7:00</option><option value="8">до 8:00</option><option value="9">до 9:00</option><option value="10">до 10:00</option></select></div>
-<div id="n_text" style="font-size:14px;color:#9be7a5;margin:6px 2px;white-space:pre-line"></div>
-<button id="smart_btn" style="width:100%">🧠 Умный режим</button>
-<div id="smart_text" style="font-size:13px;color:#9be7a5;margin:6px 2px;white-space:pre-line"></div>
-<textarea class="sin" id="s_links" rows="3" style="margin-top:8px" placeholder="Ссылки, по одной в строке. Можно вместе:&#10;https://сайт/ (весь сайт)&#10;https://сайт/tag/ (все теги)&#10;https://сайт/tag/название (один тег)&#10;Пусто: сам выберу теги по вашему вкусу"></textarea>
-<button id="v_open" class="yes" style="width:100%;margin-top:8px">🌐 Смотреть сайт и лайкать</button>
-<button id="q_open" style="width:100%;margin-top:8px">🔍 Проверить сайты: можно ли с них качать</button>
-<div id="q_box" style="display:none;font-size:14px;margin:8px 2px"></div>
-<div class="row"><button id="s_go" class="yes">🔎 Искать сейчас</button><button id="s_stop">⏹ Стоп</button></div>
-<details><summary>⚙ Настройки поиска</summary>
+<header id="top"><h1>NEIRO</h1><div id="top_state">загрузка…</div></header>
+<section id="tab_home">
+<button id="p_btn" class="lamp" role="switch" aria-checked="false"><span><b>Автопилот</b><small id="p_sub">загрузка…</small></span><i></i></button>
+<div class="card" id="h_now" style="display:none">
+<dl class="nums"><div><dt>фото в минуту</dt><dd id="h_rate">0</dd></div><div><dt>за сегодня</dt><dd id="h_day">0</dd></div><div><dt>из них 8–10</dt><dd id="h_good">0</dd></div></dl>
+<div id="h_bar"><div></div></div><div id="h_line" class="pre"></div>
+<details id="h_why"><summary>Подробности и что мешает скорости</summary><div id="h_now_t" class="pre"></div></details>
+<details id="h_past"><summary>Прошлые сборы</summary><div class="pre"></div></details></div>
+<div class="card" id="x_card" style="display:none"><h2 id="x_title"></h2><p id="x_text"></p><button id="x_go" class="main"></button></div>
+<div class="card"><dl class="nums" style="margin:0"><div><dt>угадывает ваш вкус</dt><dd id="x_guess">—</dd></div><div><dt>ваших оценок сегодня</dt><dd id="x_today">0</dd></div></dl>
+<div id="x_learned" class="pre" style="margin-top:8px"></div></div>
+<div class="card"><h2>Ночная учёба</h2>
+<label class="tick"><input type="checkbox" id="s_night"> Каждую ночь сама, пока телефон свободен</label>
+<div id="n_text" class="pre"></div>
+<details><summary>Запустить сейчас</summary><div class="row"><button id="n_btn">Начать учёбу</button>
+<select id="n_hour" aria-label="До какого часа"><option value="0">проверка, 20 минут</option><option value="5">до 5:00</option><option value="6">до 6:00</option><option value="7" selected>до 7:00</option><option value="8">до 8:00</option><option value="9">до 9:00</option><option value="10">до 10:00</option></select></div></details></div>
+<div id="procs" class="pre" style="margin:0 2px 4px"></div><div id="job" class="pre" style="margin:0 2px"></div>
+</section>
+<section id="tab_rate" hidden>
+<div class="card"><h2>Урок</h2><p>40 фото: 30 лучших по мнению модели и 10 непохожих на всё, что вы оценивали. В конце видно, сколько она угадала.</p><button id="l_open" class="main">Начать урок</button></div>
+<div class="list">
+<button id="live_open" class="item"><b>Качается сейчас</b><small>Самые свежие сверху, можно сразу исправлять</small></button>
+<button id="t_open" class="item"><b>Топ-48</b><small>Лучшее из неоценённого: оценить и сохранить</small></button>
+<button id="f_open" class="item"><b>Новые фото</b><small>Всё скачанное, с отбором по баллам и тегам</small></button>
+<button id="low_open" class="item"><b>Пропущенный топ</b><small>Поискать хорошее среди 1–5 баллов</small></button>
+<button id="w_open" class="item"><b>Сравнение</b><small>Новое фото рядом с вашим лайком и дизлайком</small></button>
+</div><div class="list">
+<button id="c_open" class="item"><b>Перепроверить мои оценки</b><small>Случайные нажатия сбивают модель сильнее всего</small></button>
+<button id="y_open" class="item"><b>Проверить себя</b><small>40 ваших фото ещё раз: выше этого числа модель не поднимется</small></button>
+</div></section>
+<section id="tab_photos" hidden>
+<div class="card"><h2>Лучшие фото</h2><p>Нажали на фото, и оно сохранилось.</p><button id="best_pick" class="main">Выбрать и скачать</button></div>
+<div class="card"><h2>Отобрать в папку</h2><p>Модель сама возьмёт лучшие новые. Автопилот делает это раз в день.</p>
+<div class="row"><label>Сколько штук<input id="s_take" type="number" min="1" max="500"></label><button id="take_go" style="align-self:end">Отобрать</button></div>
+<label class="tick"><input type="checkbox" id="s_sure"> Только самые верные, пусть и меньше</label></div>
+<div class="list">
+<button id="auto_open" class="item"><b>Папка автопилота</b><small>Посмотреть отобранное и поправить</small></button>
+<button id="d_open" class="item"><b>Скачанные</b><small>То, что вы сохранили сами</small></button>
+<button id="m_open" class="item"><b>Мои оценки</b><small>Найти и изменить любую</small></button>
+<button id="k_open" class="item"><b>Уборка папки</b><small>Убрать лишнее, оставить топ</small></button>
+</div></section>
+<section id="tab_sites" hidden>
+<div class="card"><h2>Где искать</h2><p>Сайты, разделы или теги, по одной ссылке в строке. Пусто: выберу сама по вашим любимым тегам.</p>
+<textarea class="sin" id="s_links" rows="3" placeholder="Ссылки, по одной в строке. Можно вместе:&#10;https://сайт/ (весь сайт)&#10;https://сайт/tag/ (все теги)&#10;https://сайт/tag/название (один тег)&#10;Пусто: сам выберу теги по вашему вкусу"></textarea>
+<div class="row"><button id="s_go" class="on">Искать сейчас</button><button id="s_stop">Остановить</button></div>
+<div id="smart_text" class="pre"></div><div id="h_state" class="pre"></div></div>
+<div class="list"><button id="v_open" class="item"><b>Смотреть сайт и лайкать</b><small>Понравилось: фото сразу скачается</small></button>
+<button id="q_open" class="item"><b>Проверить сайты</b><small>Можно ли с них качать и есть ли там новое</small></button></div>
+<div id="q_box" class="card" style="display:none"></div>
+<div class="card"><details><summary>Настройки поиска</summary>
 <div class="row"><label>Скорость<select id="s_speed"><option value="polite">🐢 Вежливо</option><option value="fast">🚀 Быстро</option><option value="max">⚡ Максимум</option></select></label>
 <label>Фото с каждой ссылки<input class="sin" id="s_count" type="number" min="1" max="50000"></label>
 <label>Тегов за поиск<input class="sin" id="s_tags" type="number" min="1" max="60"></label>
-<label>Пауза автопоиска, часов (автопилот качает подряд, а ждёт, только когда новое кончилось)<input class="sin" id="s_hours" type="number" min="1" max="168"></label>
-<label>Всего фото за поиск (0: не ограничивать)<input class="sin" id="s_total" type="number" min="0" max="50000"></label>
-<label>Скачивать только фото с баллом от (0: качать всё)<input class="sin" id="s_gate" type="number" min="0" max="9"></label>
-<label>Мусор: убирать новые фото с баллом ниже (0: не убирать)<input class="sin" id="s_floor" type="number" min="0" max="7"></label></div>
-<label style="display:flex;gap:8px;align-items:center;margin:6px 0"><input class="sin" type="checkbox" id="s_bulk" style="width:auto"> Брать понравившиеся съёмки целиком: в 2–4 раза быстрее, но слабых кадров больше</label>
-<button id="big_btn" data-act="big-install" style="width:100%;margin:6px 0">💪 Установить сильную нейросеть (скачает 1,2 ГБ, займёт 0,3 ГБ)</button>
-<small>«Максимум» качает быстрее, но сайт может временно заблокировать ваш IP. Настройки сохраняются сами.</small></details>
-<button id="best_pick" class="yes" style="width:100%;margin-top:8px">⬇ Лучшие фото: нажал и скачал</button>
-<button id="l_open" class="yes" style="width:100%;margin-top:8px">🎓 Урок: 40 фото, на которых модель учится лучше всего</button>
-<button id="y_open" style="width:100%;margin-top:8px">🪞 Проверить себя: где мой потолок (40 фото)</button>
-<button id="w_open" style="width:100%;margin-top:8px">⚖ Сравнение: точный балл новым фото</button>
-<div class="row" style="margin-bottom:0"><button id="take_go" class="yes">🏆 Отобрать лучшие фото</button><label style="font-size:13px">сколько штук (и автопилоту на день)<input class="sin" id="s_take" type="number" min="1" max="500"></label></div>
-<label style="display:block;font-size:13px;margin:6px 2px 0"><input type="checkbox" id="s_sure"> 🎯 Режим 95%: только самые верные, пусть и меньше, чем просили</label>
-<button id="t_open" class="yes" style="width:100%;margin-top:8px">🏆 Топ-48: оценить и сохранить</button>
-<button id="live_open" style="width:100%;margin-top:8px">📥 Качается сейчас: смотреть и оценивать</button>
-<button id="f_open" style="width:100%;margin-top:8px">🆕 Новые фото: посмотреть и оценить</button>
-<button id="low_open" style="width:100%;margin-top:8px">🔍 Пропущенный топ: поискать среди 1–5 баллов</button>
-<button id="m_open" style="width:100%;margin-top:8px">✏️ Мои оценки: посмотреть и исправить</button>
-<button id="auto_open" style="width:100%;margin-top:8px">📁 Папка автопилота: посмотреть и поправить</button>
-<button id="k_open" style="width:100%;margin-top:8px">🧹 Уборка папки: убрать лишнее, оставить топ</button>
-<button id="d_open" style="width:100%;margin-top:8px">📥 Скачанные фото</button>
-<button id="r_open" style="width:100%;margin-top:8px">✅ Проверка: всё ли готово и работает</button>
-<div id="r_box" style="display:none;margin:8px 2px;color:#c9d3ea;font-size:14px"></div>
-<button id="c_open" style="width:100%;margin-top:8px">🔍 Перепроверить мои оценки (делает умнее)</button></div>
-<div class="row one"><button id="auto_mode" class="yes">🔁 Авто-цикл: вы оцениваете, остальное сама</button></div>
-<div class="row one"><button id="autotrain_btn">🤖 Автообучение…</button></div>
-<div class="row one"><button id="grid_btn">🔲 Быстрая сетка: тап по тем, что нравятся</button></div>
-<div class="row one"><button data-act="colab-pack">☁ Архив для Colab: посчитать все фото быстро</button></div>
-<div class="row one"><button data-act="emb-import">🧠 Подключить векторы фото (файл из Colab)</button></div>
-<div class="row"><button id="teach">🎓 Оценивать</button>
-<button id="best_mode">⭐ Лучшие фото</button></div>
-<div class="row one threshold">
-<label for="min_score">Порог для «Лучших» и поиска по лайкам: <output id="min_score_value">8.0</output>/10</label>
+<label>Пауза, когда новое кончилось, часов<input class="sin" id="s_hours" type="number" min="1" max="168"></label>
+<label>Всего за поиск (0: без предела)<input class="sin" id="s_total" type="number" min="0" max="50000"></label>
+<label>Скачивать с баллом от (0: всё)<input class="sin" id="s_gate" type="number" min="0" max="9"></label>
+<label>Убирать с баллом ниже (0: ничего)<input class="sin" id="s_floor" type="number" min="0" max="7"></label></div>
+<label class="tick"><input type="checkbox" id="s_bulk"> Брать понравившиеся съёмки целиком: в 2–4 раза быстрее, но слабых кадров больше</label>
+<button id="big_btn" data-act="big-install" style="width:100%;margin:6px 0">Установить сильную нейросеть (1,2 ГБ, займёт 0,3 ГБ)</button>
+<small>«Максимум» качает быстрее, но сайт может временно заблокировать ваш IP. Настройки сохраняются сами.</small></details></div>
+<div class="card"><details><summary>Выбрать теги списком</summary>
+<button id="h_find" style="width:100%">Найти теги по ссылкам</button>
+<div id="h_tagbox" style="display:none;margin:6px 0">
+<div class="row"><button id="h_tag_all">Все</button><button id="h_tag_none">Снять</button><button id="h_tag_top">Топ-20</button><button id="h_tag_taste">❤ По вкусу</button><button id="h_tag_mine">💖 Мои</button></div>
+<small>Нажмите 🤍 рядом с тегом, чтобы добавить его в любимые: они запоминаются и в следующий раз выбираются кнопкой «💖 Мои».</small>
+<div id="h_taglist" style="max-height:240px;overflow:auto;border:1px solid #3f3b35;border-radius:10px;padding:6px;font-size:14px"></div>
+<div class="row"><button id="h_go_tags" class="yes">🌐 Собрать выбранные</button></div>
+<small id="h_tag_n"></small></div></details></div>
+<div id="tags_box" class="pre card"></div>
+</section>
+<section id="tab_more" hidden>
+<div class="list"><button id="r_open" class="item"><b>Проверка</b><small>Всё ли готово и работает</small></button>
+<button id="report" class="item"><b>Графики и лучшие находки</b><small>Отдельная страница, строится несколько секунд</small></button></div>
+<div id="r_box" class="card" style="display:none"></div>
+<div class="card" id="progress"><h2>Как растёт модель</h2><div id="kpi" style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0"></div>
+<svg id="ch_acc" viewBox="0 0 300 90" width="100%" role="img" aria-label="Точность по обучениям"></svg><svg id="ch_day" viewBox="0 0 300 70" width="100%" role="img" aria-label="Оценок по дням"></svg>
+<div id="train_box" class="pre"></div><div id="warn" class="pre"></div></div>
+<div id="health_box" class="pre card"></div>
+<div class="card"><button id="autotrain_btn" style="width:100%">Автообучение…</button>
+<details><summary>Векторы из Colab</summary><div class="row one"><button data-act="colab-pack">Собрать архив для Colab</button><button data-act="emb-import">Подключить файл из Colab</button></div></details></div>
+<div class="card"><details id="old"><summary>Ручные инструменты</summary>
+<select id="focus" aria-label="Папка"></select><div id="source_label" class="pre" style="margin:6px 2px"></div>
+<div class="row one"><button id="grid_btn">Быстрая сетка: тап по тем, что нравятся</button></div>
+<div class="row"><button id="teach">Оценивать по одному</button><button id="best_mode">Лучшие по одному</button>
+<button id="v_all">Все фото</button><button id="v_liked">Понравившиеся</button><button id="v_disliked">Отклонённые</button><button id="fix">Проверить спорные</button></div>
+<img id="pic" alt="Фото для оценки" style="display:none"><div id="info"></div>
+<div class="row"><button id="dislike_btn" class="no" data-s="1">👎 Дизлайк (1)</button><button id="like_btn" class="yes" data-s="9">❤️ Лайк (9)</button></div>
+<div class="row num" id="nums"></div>
+<div class="row"><button id="prev_btn">Назад</button><button id="next_btn">Дальше</button><button data-s="skip">Пропустить</button><button id="undo">Отменить</button></div>
+<div class="row one"><button id="grab_btn" class="yes">Скачать это фото</button></div>
+<div class="threshold"><label for="min_score">Порог для «Лучших по одному» и поиска по лайкам: <output id="min_score_value">8.0</output></label>
 <input id="min_score" type="range" min="0" max="10" step="0.5" value="8">
-<label style="display:block;margin-top:6px"><input type="checkbox" id="best_auto" checked>
- Авто: показывать лучшие из оставшихся (порог не нужен)</label>
-<label style="display:block;margin-top:6px">Жёсткий отбор в «Лучших»:
-<select id="best_top" style="width:auto;padding:6px"><option value="0">выкл (весь рейтинг)</option>
-<option value="1">только топ 1%</option><option value="2">только топ 2%</option>
-<option value="5">только топ 5%</option><option value="10">только топ 10%</option></select></label>
-<small>Модель редко ставит высокие числа, поэтому «Авто» надёжнее. Порог работает, только если «Авто» выключено.</small>
-</div>
-<div id="grid" class="gridbox"><div id="grid_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="grid_cells"></div>
+<label class="tick"><input type="checkbox" id="best_auto" checked> Без порога: просто лучшие из оставшихся</label>
+<label>Жёсткий отбор<select id="best_top"><option value="0">весь рейтинг</option><option value="1">топ 1%</option><option value="2">топ 2%</option><option value="5">топ 5%</option><option value="10">топ 10%</option></select></label>
+<select id="best_scope" aria-label="Откуда лучшие"><option value="folder">Лучшие: из выбранной папки</option><option value="gallery">Лучшие: из всей галереи</option></select></div>
+<h2 style="margin-top:16px">Учить на папках</h2>
+<select id="train_from" aria-label="Папка для обучения"></select>
+<div class="row"><input id="train_number" type="number" min="1" step="1" placeholder="Номер папки"><button id="select_number">Выбрать номер</button>
+<button id="as_like">Эта папка: лайки</button><button id="as_dislike">Эта папка: дизлайки</button><button id="liked_search">Искать по моим лайкам</button><button data-act="import">Учить на Liked и Disliked</button></div>
+<h2 style="margin-top:16px">Запустить вручную</h2><p>Всё это автопилот делает сам.</p>
+<div class="row"><button data-act="scan">Найти новые фото</button><button data-act="train">Обучить</button><button data-act="self">Самообучение</button><button data-act="diag">Проверить данные</button>
+<button data-act="vision">Визуальный индекс</button><button data-act="new-round">Новый круг</button></div>
+<div id="stats" class="pre"></div><div id="vision_box" class="pre"></div></details></div>
+</section>
+<div id="grid" class="gridbox"><div id="grid_info" style="color:#b3aa9c;margin:4px 2px"></div><div class="g" id="grid_cells"></div>
 <div class="bar"><button id="grid_undo">↩ Отменить пачку</button><button id="grid_close">✖ Закрыть</button>
 <button id="grid_ok" class="yes" style="grid-column:1/3">✔ Готово: не отмеченные = 👎 · следующая пачка</button></div></div>
-<div id="bgrid" class="gridbox"><div id="b_sieve"></div><div id="b_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="b_cells"></div>
+<div id="bgrid" class="gridbox"><div id="b_sieve"></div><div id="b_info" style="color:#b3aa9c;margin:4px 2px"></div><div class="g" id="b_cells"></div>
 <div class="bar"><label style="grid-column:1/3;font-size:13px"><input type="checkbox" id="b_bad"> Нескачанные = 👎 (вкус учится быстрее)</label>
 <button id="b_all">⬇ Скачать все</button><button id="b_close">✖ Закрыть</button>
 <button id="b_ok" class="yes" style="grid-column:1/3">Дальше</button></div></div>
 <div id="kgrid" class="gridbox"><div class="row"><select id="k_folder" class="sin"></select>
 <select id="k_kind" class="sin"><option value="junk">Убрать мусор</option><option value="top">Оставить только топ</option></select></div>
-<div id="k_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="k_cells"></div>
+<div id="k_info" style="color:#b3aa9c;margin:4px 2px"></div><div class="g" id="k_cells"></div>
 <div class="bar"><button id="k_go" class="yes" style="grid-column:1/3">🧹 Убрать отмеченные</button><button id="k_undo">↩ Вернуть последнее</button><button id="k_close">✖ Закрыть</button></div></div>
-<div id="fgrid" class="gridbox"><div id="f_bands" style="display:none;gap:6px;overflow:auto;margin:2px 0 6px;font-size:14px"></div><div id="f_sieve"></div><div id="f_tune" class="row" style="display:none;align-items:center;gap:8px;color:#93a0bb;margin:6px 2px"><span id="f_strict_t"></span><input id="f_strict" type="range" min="0" max="95" step="5" style="flex:1"><label><input id="f_variety" type="checkbox"> без похожих</label></div><button id="f_sure" style="display:none;width:100%"></button><div id="f_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="f_cells"></div>
+<div id="fgrid" class="gridbox"><div id="f_bands" style="display:none;gap:6px;overflow:auto;margin:2px 0 6px;font-size:14px"></div><div id="f_sieve"></div><div id="f_tune" class="row" style="display:none;align-items:center;gap:8px;color:#b3aa9c;margin:6px 2px"><span id="f_strict_t"></span><input id="f_strict" type="range" min="0" max="95" step="5" style="flex:1"><label><input id="f_variety" type="checkbox"> без похожих</label></div><button id="f_sure" style="display:none;width:100%"></button><div id="f_info" style="color:#b3aa9c;margin:4px 2px"></div><div class="g" id="f_cells"></div>
 <div class="bar"><button id="f_more" class="yes" style="grid-column:1/3;display:none"></button><button id="f_save" class="yes" style="grid-column:1/3;display:none">💾 Сохранить топ в папку (кроме 👎)</button><button id="f_rest" class="yes" style="grid-column:1/3;display:none">👍 Остальные на экране хорошие</button><select id="f_kind" class="sin"><option value="top">🏆 Топ-48</option><option value="doubt">🎯 Спорные: учат сильнее всего</option><option value="live">📥 Качается сейчас</option><option value="">🆕 Новые удачные</option><option value="low">🔍 Пропущенный топ: 1–5 баллов</option><option value="picked">🏆 Последний отбор</option><option value="auto">📁 Папка автопилота</option><option value="topdir">📁 Папка «Топ»</option><option value="swept">🗑 Отсев: что убрал сам</option><option value="mine">✏️ Мои оценки: исправить</option></select><button id="f_close">✖ Закрыть</button></div></div>
-<div id="dgrid" class="gridbox"><div id="d_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="d_cells"></div>
+<div id="dgrid" class="gridbox"><div id="d_info" style="color:#b3aa9c;margin:4px 2px"></div><div class="g" id="d_cells"></div>
 <div class="bar"><button id="d_close" style="grid-column:1/3">✖ Закрыть</button></div></div>
-<div id="wgrid" class="gridbox"><div id="w_info" style="color:#93a0bb;margin:4px 2px"></div>
+<div id="wgrid" class="gridbox"><div id="w_info" style="color:#b3aa9c;margin:4px 2px"></div>
 <img id="w_now" alt="Новое фото"><div id="w_refs"><div><img id="w_like" alt="Ваш лайк"><i id="w_likes"></i></div><div><img id="w_bad" alt="Ваш дизлайк"><i id="w_bads"></i></div></div>
 <div class="bar"><button data-w="wow" class="yes">🔥 Лучше лайка</button><button data-w="like" class="yes">👍 Как лайк</button>
 <button data-w="mid">👌 Между ними</button><button data-w="bad">👎 Как дизлайк</button>
 <button data-w="skip">⏭ Пропустить</button><button data-w="undo" id="w_undo">↩ Отменить</button>
 <button id="w_close" style="grid-column:1/3">✖ Закрыть</button></div></div>
 <div id="zoom"><img alt=""></div>
-<div id="cgrid" class="gridbox"><div id="c_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="c_cells"></div>
+<div id="cgrid" class="gridbox"><div id="c_info" style="color:#b3aa9c;margin:4px 2px"></div><div class="g" id="c_cells"></div>
 <div class="bar"><button id="c_close">✖ Закрыть</button><button id="c_next" class="yes">Остальное верно ➡</button></div></div>
-<div id="sgrid" class="gridbox"><div id="v_fav" class="tabs"></div><div id="v_tabs" class="tabs"></div><div id="v_info" style="color:#93a0bb;margin:4px 2px"></div>
+<div id="sgrid" class="gridbox"><div id="v_fav" class="tabs"></div><div id="v_tabs" class="tabs"></div><div id="v_info" style="color:#b3aa9c;margin:4px 2px"></div>
 <div id="v_tags" class="tabs"></div><div class="g" id="v_cells"></div>
 <div class="bar"><button id="v_back">⬅ Назад</button><button id="v_close">✖ Закрыть</button>
 <button id="v_next" class="yes" style="grid-column:1/3">Следующая страница ➡</button></div></div>
-<div id="job"></div><div id="msg"></div>
-<img id="pic" alt="Фото появится здесь" style="display:none"><div id="info">Загрузка фотографии…</div>
-<div id="liked_path" style="color:#93a0bb;font-size:12px;margin:6px 2px"></div>
-<div class="row"><button id="dislike_btn" class="no" data-s="1">👎 Дизлайк (1)</button>
-<button id="like_btn" class="yes" data-s="9">❤️ Лайк (9)</button></div>
-<div class="row num" id="nums"></div>
-<div id="hint">В режиме «Лучшие фото» можно поставить свою оценку — она станет главным обучающим сигналом.</div>
-<div class="row"><button id="prev_btn">⬅ Назад</button>
-<button id="next_btn">Дальше ➡</button></div>
-<div class="row one"><button id="grab_btn" class="yes">⬇ Скачать это фото</button></div>
-<div class="row"><button data-s="skip">Пропустить</button>
-<button id="undo">↩ Отменить</button></div>
-<div class="card" id="progress">
-<div class="card" id="harvest_card"><b>🌐 Сбор фото с сайтов</b>
-<textarea id="h_links" rows="6" placeholder="Вставьте сколько угодно ссылок, по одной в строке: сайты, категории, теги, модели. Разные сайты качаются одновременно."
- style="width:100%;margin:6px 0;background:#1b2336;color:#e8ecf5;border:1px solid #2b3652;border-radius:10px;padding:8px;font-size:14px"></textarea>
-<div class="row"><input id="h_count" type="number" min="1" max="50000" value="1000" title="Сколько фото оставить с каждой ссылки">
-<select id="h_speed" style="padding:8px;border-radius:10px;background:#1b2336;color:#e8ecf5;border:1px solid #2b3652">
-<option value="polite">🐢 Вежливо</option><option value="fast" selected>🚀 Быстро</option><option value="max">⚡ Максимум</option></select></div>
-<small>Слева: сколько фото с каждой ссылки. «Максимум» качает в несколько потоков; сайт может временно заблокировать ваш IP. Если сайт просит притормозить, парсер притормозит сам.</small>
-<label style="display:block;margin:4px 0"><input type="checkbox" id="h_after" checked> После сбора: найти новые фото, посчитать рейтинг и подготовить архив для Colab</label>
-<div class="row one"><button id="h_start" class="yes">🌐 Собрать по всем ссылкам</button></div>
-<div class="row"><input id="h_tags" type="number" min="0" max="5000" value="0" title="Сколько тегов обойти (0 = все)">
-<input id="h_per" type="number" min="0" max="1000" value="0" title="Сколько галерей брать с каждого тега (0 = все)"></div>
-<small>Слева: сколько тегов обойти, справа: сколько галерей с каждого тега. 0 = все (для ссылок со списком тегов, например /tag/).</small>
-<div class="row"><button id="h_find">🔎 Найти теги</button></div>
-<div id="h_tagbox" style="display:none;margin:6px 0">
-<div class="row"><button id="h_tag_all">Все</button><button id="h_tag_none">Снять</button><button id="h_tag_top">Топ-20</button><button id="h_tag_taste">❤ По вкусу</button><button id="h_tag_mine">💖 Мои</button></div>
-<small>Нажмите 🤍 рядом с тегом, чтобы добавить его в любимые: они запоминаются и в следующий раз выбираются кнопкой «💖 Мои».</small>
-<div id="h_taglist" style="max-height:240px;overflow:auto;border:1px solid #2b3652;border-radius:10px;padding:6px;font-size:14px"></div>
-<div class="row"><button id="h_go_tags" class="yes">🌐 Собрать выбранные</button></div>
-<small id="h_tag_n"></small></div>
-<details style="margin:6px 0"><summary>🔁 Круг по любимым тегам (почти автомат)</summary>
-<small>Берёт следующие любимые теги 💖 (если их нет — теги по вашему вкусу), качает новые фото, считает рейтинг и собирает архив для Colab. Colab и «Обучить» вы делаете сами, после этого лучшие новые фото копируются в NEIRO_Best (ваша ручная папка best не трогается).</small>
-<div class="row"><input id="c_tags" type="number" min="1" max="60" value="10" title="Сколько тегов за круг">
-<input id="c_count" type="number" min="1" max="5000" value="300" title="Сколько новых фото с каждого тега">
-<input id="c_copy" type="number" min="1" max="500" value="100" title="Сколько лучших новых фото скопировать в NEIRO_Best"></div>
-<small>Слева: тегов за круг · по центру: фото с тега · справа: сколько лучших скопировать.</small>
-<div class="row one"><button id="c_go" class="yes">🔁 Запустить круг</button></div>
-<div class="row one"><button id="c_copy_btn">🏆 Отобрать лучшие новые (сейчас)</button></div>
-<div id="c_state" style="font-size:13px;color:#9be7a5;min-height:16px;white-space:pre-line"></div></details>
-<div id="h_state" style="font-size:13px;color:#ffc857;min-height:16px"></div>
-<div class="row"><button id="h_stop">⏹ Остановить сбор</button></div>
-<small>Берёт самые крупные и качественные кадры, без логотипов и дублей (и без фото, которые уже есть в вашей галерее). Потом откройте папку Harvest/… вверху и нажмите «⭐ Лучшие фото».</small></div>
-<div id="auto_card" style="margin-bottom:8px;display:none"></div>
-<div id="coach" style="margin-bottom:8px"></div>
-<div id="procs" style="font-size:13px;color:#ffc857;margin-bottom:6px">Процессов нет</div>
-<div id="kpi" style="display:flex;gap:8px;flex-wrap:wrap;font-size:13px"></div>
-<svg id="ch_acc" viewBox="0 0 300 90" width="100%" style="margin-top:8px"></svg>
-<svg id="ch_day" viewBox="0 0 300 70" width="100%"></svg>
-</div>
-<div id="stats">загрузка…</div>
-<div id="train_box" style="color:#93a0bb;font-size:13px;margin:4px 2px;white-space:pre-line"></div>
-<div id="tags_box" style="color:#c9d3ea;font-size:13px;margin:6px 2px;white-space:pre-line"></div>
-<div id="health_box" style="color:#c9d3ea;font-size:13px;margin:6px 2px;white-space:pre-line"></div>
-<div id="vision_box" style="color:#93a0bb;font-size:12px;margin:4px 2px;white-space:pre-line"></div>
-<div id="warn" style="color:#ffc857;font-size:13px;margin:4px 2px"></div>
-<div class="row one"><button data-act="autopilot" class="yes">🚀 Автопилот: скан → учёба → прогнозы</button></div>
-<div class="row"><input id="best_count" type="number" min="1" max="500" value="50"
-title="Сколько фото сохранить">
-<button data-act="save-best">💾 Сохранить лучшие в NEIRO_Best</button></div>
-<details><summary>⚙ Дополнительно</summary>
-<div class="row"><button id="show_photos">📂 Показать фотографии</button>
-<button id="v_all">🗂 Все фото</button></div>
-<div class="row"><button id="v_liked">❤️ Понравившиеся</button>
-<button id="v_disliked">👎 Отклонённые</button></div>
-<div class="row one"><select id="best_scope">
-<option value="folder">Лучшие: из выбранной папки</option>
-<option value="gallery">Лучшие: из всей галереи</option></select></div>
-<div class="row"><button id="liked_search">❤️ Искать по моим лайкам</button>
-<button id="fix">🛠 Проверить спорные</button></div>
-<div class="row one"><button data-act="new-round">🔁 Новый круг (вернуть показанные)</button></div>
-<div class="row"><button data-act="scan">🔄 Найти новые фото и папки</button>
-<button data-act="import">❤️ Учить на папках</button>
-<button data-act="vision">👁 Построить визуальный индекс</button>
-<button data-act="diag">🩺 Проверить данные</button>
-<button data-act="self">🤖 Самообучение</button>
-<button data-act="train">🧠 Обучить</button>
-<button data-act="pick">⭐ Отобрать лучшие</button>
-</div>
-<div class="row one"><select id="train_from"></select></div>
-<div class="row"><input id="train_number" type="number" min="1" step="1"
-placeholder="Номер папки, например 2">
-<button id="select_number">Выбрать номер</button></div>
-<div class="row"><button id="as_like">❤️ Выбранная папка — лайки</button>
-<button id="as_dislike">👎 Выбранная папка — дизлайки</button></div>
-</details>
-<p><a id="report" href="#">📊 Открыть графики</a></p></main><script>
+<nav id="nav" aria-label="Разделы"><div>
+<button id="nav_home" aria-current="page"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z"/></svg>Главная</button>
+<button id="nav_rate"><svg viewBox="0 0 24 24"><path d="M12 20s-7.5-4.6-7.5-10A4.3 4.3 0 0 1 12 7.200a4.300 4.300 0 0 1 7.500 2.800c0 5.400-7.500 10-7.500 10z"/></svg>Оценки</button>
+<button id="nav_photos"><svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M4 16l4.500-4.500 4 4 2.500-2.500 5 4.500M15 9.500h.01"/></svg>Фото</button>
+<button id="nav_sites"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c2.500 2.300 3.500 5 3.500 8s-1 5.700-3.500 8c-2.500-2.300-3.500-5-3.500-8s1-5.700 3.500-8z"/></svg>Сайты</button>
+<button id="nav_more"><svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h14"/></svg>Ещё</button></div></nav>
+<div id="toast" role="status" hidden><div id="msg"></div></div>
+</main><script>
 const T=new URLSearchParams(location.search).get('t');
 const $=id=>document.getElementById(id);
 let mode='teach',cur=null,working=false,minScore=8,lastState='';
@@ -6313,32 +6299,27 @@ const helpText=b=>{
  if(b.id==='liked_search')return 'Отдельный поиск: использует только выбранную папку лайков и твои дополнительные лайки. Старые дизлайки и оценки не участвуют. Обрабатывает галерею партиями до 300 новых фото за запуск.';
  if(mode==='liked'&&b.dataset.s!==undefined)return 'В режиме поиска по лайкам: оценка 6–10 добавит фото в положительный профиль. Оценка 0–5 лишь скроет фото из этой очереди и НЕ станет дизлайком для обучения.';
  if(b.id==='fix')return 'Проверить спорные: показывает кадры, в которых модель менее уверена. Твои оценки особенно полезны здесь.';
- if(b.id==='y_open')return 'Проверить себя: показывает 40 ваших уже оценённых фото без прошлой оценки. Итог: на сколько процентов вы сами совпадаете с собой. Выше этого числа не поднимется ни одна модель. Где ответы разошлись, оценкой становится середина.';
  if(b.id==='f_sure')return 'Показывает и откладывает только самую верхушку, где вам нравились 95% фото (или сколько получается у вас). Фото станет меньше, зато почти без промахов. Действует на топ, «Лучшие фото», «Отобрать лучшие» и автопилот. Режим проверяет себя по вашим оценкам: при промахах сужает отбор сам.';
- if(b.id==='show_photos')return 'Показать фотографии: открывает настоящие фото выбранной папки (или всей галереи) по порядку.';
  if(b.id==='v_all')return 'Все фото: просмотр всех фото выбранного источника с кнопками «Назад» и «Дальше». Можно ставить и менять оценки.';
  if(b.id==='v_liked')return 'Понравившиеся: фото с вашей оценкой 7.5 и выше.';
  if(b.id==='v_disliked')return 'Отклонённые: фото с вашей оценкой 3.5 и ниже.';
  if(b.id==='prev_btn')return 'Назад: предыдущее фото (в режимах просмотра).';
  if(b.id==='next_btn')return 'Дальше: следующее фото без оценки.';
- if(b.dataset.act==='save-best')return 'Сохранить лучшие: КОПИРУЕТ лучшие фото выбранной области в папку NEIRO_Best. Оригиналы не меняются и не переносятся; повторных копий не делает.';
  if(b.id==='undo')return 'Отменить: возвращает последнее действие в текущей сессии.';
  if(b.id==='select_number')return 'Выбрать номер: выбирает папку из списка по её номеру.';
  if(b.id==='as_like')return 'Эталон лайков: импортирует выбранную папку как понравившиеся фото и строит по ней визуальный профиль вкуса.';
  if(b.id==='as_dislike')return 'Дизлайки: импортирует выбранную папку как нежелательные примеры. Они помогают отличать подходящие фото от неподходящих.';
- if(b.dataset.act==='autopilot')return 'Автопилот: по очереди сканирует новые фото, учится на ваших Liked/Disliked, обучает модель и считает прогноз для всей галереи. Потом откройте «Лучшие фото». Оценки и оригиналы не удаляются.';
  if(b.dataset.act==='scan')return 'Найти новые фото и папки: быстро досканирует галерею (например, после парсера) и обновит список папок.';
  if(b.dataset.act==='import')return 'Учить на папках: импортирует настроенные папки лайков и дизлайков. Для старта используй выбранную папку Liked.';
  if(b.dataset.act==='diag')return 'Проверка данных: ищет противоречия в оценках и проверяет, здоровы ли визуальные признаки. Ничего не меняет, около минуты.';
  if(b.dataset.act==='vision')return 'Визуальный индекс: строит MobileCLIP-признаки для оценённых фото. Уже готовые векторы берутся из кэша.';
  if(b.dataset.act==='self')return 'Самообучение: осторожно улучшает модель по её уверенным прогнозам. Не заменяет твои оценки.';
  if(b.dataset.act==='train')return 'Обучить: переобучает персональную модель на сохранённых оценках. Для разделения классов нужны и лайки, и дизлайки.';
- if(b.dataset.act==='pick')return 'Отобрать лучшие: копирует выбранные кадры в отдельную папку review. Оригиналы остаются на месте.';
  if(b.dataset.s==='skip')return 'Пропустить: не ставит оценку и убирает фото из текущей очереди.';
  if(b.dataset.s!==undefined)return 'Оценка '+b.dataset.s+'/10: сообщает модели, насколько тебе нравится этот кадр. Крайние оценки сильнее влияют на обучение.';
  return 'Нажми, чтобы выполнить действие.';
 };
-document.querySelectorAll('button').forEach(b=>{
+document.querySelectorAll('#old button').forEach(b=>{   // остальные кнопки подписаны прямо на экране
  // У узких кнопок оценок 0–10 нет значка: касание по центру попадало в «ⓘ»
  // и вместо оценки открывало подсказку.
  if(b.closest('#nums'))return;
@@ -6347,7 +6328,7 @@ document.querySelectorAll('button').forEach(b=>{
  h.addEventListener('click',e=>{e.stopPropagation();alert(helpText(b))});
  b.appendChild(h);
 });
-$('report').onclick=e=>{e.preventDefault();$('msg').textContent='Строю графики…';
+$('report').onclick=()=>{$('msg').textContent='Строю графики…';
  location.href='/report?t='+T+'&x='+Date.now()};
 function fill(el,first,list,value,counts,preferred){const keep=value||el.value||preferred||'';el.textContent='';
  el.add(new Option(first,''));list.forEach((n,i)=>{
@@ -6374,23 +6355,46 @@ function call(path,body){
  requestQueue=task.catch(()=>{});
  return task.finally(()=>{pendingRequests=Math.max(0,pendingRequests-1)});
 }
+const put=(id,text)=>{const e=$(id);if(e.textContent!==text)e.textContent=text};
+const TABS=['home','rate','photos','sites','more'];
+function openTab(name){for(const t of TABS){$('tab_'+t).hidden=t!==name;t===name?$('nav_'+t).setAttribute('aria-current','page'):$('nav_'+t).removeAttribute('aria-current')}
+ scrollTo(0,0);try{sessionStorage.setItem('neiro_tab',name)}catch(e){}}
+for(const t of TABS)$('nav_'+t).onclick=()=>openTab(t);
+try{const t=sessionStorage.getItem('neiro_tab');if(TABS.includes(t))openTab(t)}catch(e){}
+// Ответ на нажатие всплывает над меню на любом экране и уходит сам; касание убирает его сразу.
+let toastTimer=0;
+new MutationObserver(()=>{clearTimeout(toastTimer);const text=$('msg').textContent;$('toast').hidden=!text;
+ if(text)toastTimer=setTimeout(()=>{$('toast').hidden=true},3000+text.length*60)}).observe($('msg'),{childList:true,characterData:true,subtree:true});
+$('toast').onclick=()=>{$('toast').hidden=true};
+function homeShow(d){
+ if(d.smart){const on=d.smart.pilot;$('p_btn').setAttribute('aria-checked',on?'true':'false');
+  put('p_sub',on?'Включён: ищет, качает, отбирает и учится':d.smart.on?'Ищет и учится, но не отбирает. Нажмите, чтобы включить целиком':'Выключен. Нажмите, и всё пойдёт само');
+  if(!$('s_night').dataset.busy)$('s_night').checked=!!d.smart.settings.night;smartShow(d.smart)}
+ const c=d.harvest&&d.harvest.card;
+ if(c){$('h_now').style.display=c.text?'':'none';const [line,...rest]=c.text.split('\\n');put('h_line',line.replace(/ · \\d+ фото в минуту/,''));put('h_now_t',rest.join('\\n').trim());
+  put('h_rate',c.nums.rate===null?'—':String(c.nums.rate));put('h_day',String(c.nums.day));put('h_good',c.nums.seen?String(c.nums.good):'—');
+  $('h_bar').style.display=c.share===null?'none':'';$('h_bar').firstChild.style.width=Math.round(100*(c.share||0))+'%';
+  $('h_why').style.display=rest.length?'':'none';$('h_past').style.display=c.past.length?'':'none';$('h_past').lastChild.textContent=c.past.join('\\n')}
+ const h=d.home;
+ if(h){$('x_card').style.display='';put('x_title',h.next.title);put('x_text',h.next.text);put('x_go',h.next.button);$('x_go').dataset.open=h.next.open;
+  put('x_guess',h.guess?Math.round(h.guess*100)+'%':'—');put('x_today',String(h.today));put('x_learned',h.learned||'')}
+ const rate=c&&c.nums.rate;
+ put('top_state',d.night&&d.night.on?'идёт ночная учёба':d.harvest&&d.harvest.running?'качаю'+(rate?', '+rate+' в минуту':''):d.running?d.running:d.smart&&d.smart.on?'жду новых фото':'автопилот выключен')}
+$('x_go').onclick=()=>$($('x_go').dataset.open).click();
+$('s_night').onchange=async()=>{const box=$('s_night'),on=box.checked;box.dataset.busy=1;try{await api('/smart',{night:on?1:0})}catch(e){box.checked=!on;$('msg').textContent='Ошибка связи. Повторите.'}finally{delete box.dataset.busy}};
 async function poll(){
+ if(document.hidden){setTimeout(poll,4000);return}        // экран не смотрят: телефон не дёргаем
  if(!statusBusy){statusBusy=true;
   try{const d=await api('/status',{tags_rev:tagsRev});if(d.tags){renderTags(d.tags)}if(typeof d.tags_rev==='number')tagsRev=d.tags_rev;
-   $('h_state').textContent=d.harvest&&d.harvest.text?(d.harvest.running?'🌐 ':'')+d.harvest.text:'';
-   if(d.harvest&&d.harvest.card){const c=d.harvest.card;$('h_now').style.display=c.text?'block':'none';$('h_now_t').textContent=c.text;$('h_bar').style.display=c.share===null?'none':'block';
-    $('h_bar').firstChild.style.width=Math.round(100*(c.share||0))+'%';$('h_past').style.display=c.past.length?'block':'none';$('h_past').lastChild.textContent=c.past.join('\\n')}
-   $('c_state').textContent=d.circle||'';
-   if(d.night){$('n_btn').textContent=d.night.on?'🌙 Остановить ночь':'🌙 Ночная учёба';$('n_btn').className=d.night.on?'yes on':'';$('n_hour').disabled=d.night.on;$('n_text').textContent=d.night.text}
-   if(d.smart){$('p_btn').textContent='🤖 Автопилот: '+(d.smart.pilot?'ВКЛ':'ВЫКЛ, нажмите');$('p_btn').className=d.smart.pilot?'yes on':''}
-   if(d.smart){$('smart_btn').textContent='🧠 Умный режим: '+(d.smart.on?'ВКЛ':'ВЫКЛ, нажмите');$('smart_btn').className=d.smart.on?'yes on':'';smartShow(d.smart)}
-   $('big_btn').style.display=d.big?'none':''; 
+   put('h_state',d.harvest&&d.harvest.text||'');homeShow(d);
+   if(d.night){put('n_btn',d.night.on?'Остановить':'Начать учёбу');$('n_btn').className=d.night.on?'on':'';$('n_hour').disabled=d.night.on;put('n_text',d.night.text)}
+   $('big_btn').style.display=d.big?'none':'';
    takeShow(d);
-   $('procs').textContent=d.running?('⏳ Сейчас: '+d.running+(d.waiting&&d.waiting.length?' · дальше по очереди: '+d.waiting.join(', '):'')):'Процессов нет — всё свободно';
-   if(d.job)$('job').textContent='⏳ '+(d.state||'Работаю')+': '+d.job+' — можно продолжать оценивать фото; новые задачи встанут в очередь';
-   else if(working){$('job').textContent=(d.state=='Ошибка'?'⚠️ ':'✅ ')+d.done;if(!cur)call('/next',{mode})}
+   put('procs',d.running?'Сейчас: '+d.running+(d.waiting&&d.waiting.length?'. Дальше: '+d.waiting.join(', '):''):'');
+   if(d.job)put('job',(d.state||'Работаю')+': '+d.job);
+   else if(working){put('job',(d.state=='Ошибка'?'⚠️ ':'')+d.done);if(!cur)call('/next',{mode})}
    working=!!d.job
-  }catch(e){$('job').textContent='⚠️ Нет связи, пробую снова…'}
+  }catch(e){put('top_state','нет связи с Termux, пробую снова…')}
   finally{statusBusy=false}
  }
  setTimeout(poll,1500)
@@ -6401,28 +6405,25 @@ function drawProgress(t){
  const mk=(tag,at)=>{const e=document.createElementNS(ns,tag);for(const k in at)e.setAttribute(k,at[k]);return e};
  const full=(t.history||[]).filter(p=>!p.quick);
  const last=full.length?full[full.length-1]:(t.history&&t.history.length?t.history[t.history.length-1]:null);
- const today=(t.daily||[]).length?t.daily[t.daily.length-1][1]:0;
  $('kpi').innerHTML='';
- for(const [k,v] of [['Оценок',t.total],['За последний день',today],['👍',t.pos],['👎',t.neg],
-   ['Ранжирование (полное обучение)',last?Math.round(last.pairs*100)+'%':'—'],
-   ['Среднее по последним '+Math.min(full.length,3),full.length?Math.round(100*full.slice(-3).reduce((a,p)=>a+p.pairs,0)/Math.min(full.length,3))+'%':'—']]){
+ for(const [k,v] of [['Оценок',t.total],['👍',t.pos],['👎',t.neg],['Точность',last?Math.round(last.pairs*100)+'%':'—']]){
   const e=document.createElement('span');e.className='kpi';e.innerHTML=k+': <b>'+v+'</b>';$('kpi').appendChild(e)}
  const a=$('ch_acc');a.textContent='';
- a.appendChild(mk('text',{x:2,y:11,fill:'#93a0bb','font-size':10})).textContent='Ранжирование, % — только полные обучения (пунктир = 70%)';
+ a.appendChild(mk('text',{x:2,y:11,fill:'#b3aa9c','font-size':10})).textContent='Точность после полных обучений, %';
  const h=full,all=t.history||[];
  const y=v=>80-(Math.min(Math.max(v,40),100)-40)/60*62;
- a.appendChild(mk('line',{x1:0,x2:300,y1:y(70),y2:y(70),stroke:'#5b8cff','stroke-dasharray':'4 3','stroke-width':1}));
- if(h.length>=2){const step=290/(h.length-1);
-  a.appendChild(mk('polyline',{fill:'none',stroke:'#14c38e','stroke-width':2,
+ if(h.length>=2)for(const v of [50,70,90]){a.appendChild(mk('line',{x1:0,x2:282,y1:y(v),y2:y(v),stroke:'#3f3b35','stroke-width':1}));a.appendChild(mk('text',{x:285,y:y(v)+3,fill:'#b3aa9c','font-size':8})).textContent=v}
+ if(h.length>=2){const step=270/(h.length-1);
+  a.appendChild(mk('polyline',{fill:'none',stroke:'#8fbf7f','stroke-width':2,
    points:h.map((p,i)=>(5+i*step)+','+y(p.pairs*100)).join(' ')}));
-  h.forEach((p,i)=>a.appendChild(mk('circle',{cx:5+i*step,cy:y(p.pairs*100),r:2.5,fill:'#14c38e'})))}
- else a.appendChild(mk('text',{x:60,y:50,fill:'#93a0bb','font-size':11})).textContent='График появится после 2 полных обучений («🧠 Обучить» в ⚙)';
+  h.forEach((p,i)=>a.appendChild(mk('circle',{cx:5+i*step,cy:y(p.pairs*100),r:2.5,fill:'#8fbf7f'})))}
+ else a.appendChild(mk('text',{x:60,y:50,fill:'#b3aa9c','font-size':11})).textContent='Появится после двух полных обучений';
  const dd=$('ch_day');dd.textContent='';
- dd.appendChild(mk('text',{x:2,y:10,fill:'#93a0bb','font-size':10})).textContent='Оценок по дням';
+ dd.appendChild(mk('text',{x:2,y:10,fill:'#b3aa9c','font-size':10})).textContent='Оценок по дням';
  const days=t.daily||[],mx=Math.max(1,...days.map(x=>x[1])),w=290/Math.max(days.length,1);
  days.forEach((x,i)=>{const hh=x[1]/mx*40;
-  dd.appendChild(mk('rect',{x:5+i*w+1,y:60-hh,width:Math.max(w-3,2),height:hh,fill:'#5b8cff'}));
-  dd.appendChild(mk('text',{x:5+i*w+1,y:69,fill:'#93a0bb','font-size':7})).textContent=x[0]})}
+  dd.appendChild(mk('rect',{x:5+i*w+1,y:60-hh,width:Math.min(Math.max(w-3,2),22),height:hh,fill:'#f0a63a'}));
+  if(days.length<9||i%2===days.length%2)dd.appendChild(mk('text',{x:5+i*w+1,y:69,fill:'#b3aa9c','font-size':8})).textContent=x[0]})}
 
 function show(d){
  if(d.source){let x='📍 '+d.source.label+' — найдено фото: '+d.source.count+(d.reviewed?' · просмотрено: '+d.reviewed:'');
@@ -6430,20 +6431,7 @@ function show(d){
   const sv=Object.entries(d.source.service||{});
   if(sv.length&&!d.source.special)x+='\\nℹ служебные папки не показываются: '+sv.map(([k,v])=>k+' ('+v+')').join(', ');
   $('source_label').textContent=x;$('source_label').style.whiteSpace='pre-line'}
- if(d.auto)mode='auto';else if(d.mode)mode=d.mode;
- $('auto_mode').className=d.auto?'yes on':'yes';
- if(d.auto){const a=d.auto,p=Math.round(100*Math.min(a.done,a.of)/Math.max(a.of,1));
-  $('auto_card').style.display='block';
-  $('auto_card').innerHTML='<b>🔁 Авто-цикл №'+a.cycle+'</b> · '+(a.training?'⏳ идёт обучение… продолжайте оценивать':'этап: '+(a.stage==='teach'?'оценка':'проверка лучших'))+
-   '<div style="background:#1b2336;border-radius:6px;height:8px;margin:4px 0"><div style="width:'+p+'%;height:8px;border-radius:6px;background:#5b8cff"></div></div>'+
-   '<small>'+a.done+' / '+a.of+'</small>'+
-   '<div style="font-size:13px;margin-top:4px">Уровень: <b>'+a.level+'</b>'+(a.smart!==null?' · ранжирование (среднее 3): <b>'+a.smart+'%</b>':'')+
-   (a.hit!==null?' · лучшие попадают: <b>'+a.hit+'%</b> (из последних '+a.hit_n+')':'')+'</div>'}
- else $('auto_card').style.display='none';
- if(d.coach){const c=d.coach,p=Math.round(100*Math.min(c.done,c.of)/Math.max(c.of,1));
-  $('coach').innerHTML='<b>'+c.title+'</b><div style="font-size:13px;color:#aebbd4;margin:3px 0">'+c.text+
-   '</div><div style="background:#1b2336;border-radius:6px;height:8px"><div style="width:'+p+'%;height:8px;border-radius:6px;background:#14c38e"></div></div>'+
-   '<small>'+c.done+' / '+c.of+'</small>'}
+ if(d.mode)mode=d.mode;
  if(d.best_scope)$('best_scope').value=d.best_scope;
  if(typeof d.best_auto==='boolean'){$('best_auto').checked=d.best_auto}
  if(Number.isFinite(Number(d.best_top)))$('best_top').value=String(d.best_top)
@@ -6451,12 +6439,12 @@ function show(d){
  if(d.train){const t=d.train;let x='Оценок: '+t.total+' (👍 '+t.pos+' · 👎 '+t.neg+')';
   if(t.ts)x+='\\nПоследнее обучение: '+t.ts+(t.quick?' (быстрое)':'')+' · на '+t.n+' оценках · угадывает да/нет '+Math.round(t.acc*100)+'% · ранжирование '+Math.round(t.pairs*100)+'%';
   else x+='\\nМодель ещё не обучена';
-  if(t.new_since>0)x+='\\n⚠ Новых оценок после обучения: '+t.new_since+' — нажмите «Обучить»';
+  if(t.new_since>0)x+='\\nНовых оценок после обучения: '+t.new_since;
   $('train_box').textContent=x;drawProgress(t)}
  $('warn').textContent=d.warn||'';
- if(d.autotrain){const ab=$('autotrain_btn');ab.textContent=d.autotrain.text;ab.className=d.autotrain.on?'yes on':''}
- if(d.health&&d.health.text){$('health_box').textContent='🧭 Что с моделью\\n'+d.health.text}
- $('tags_box').textContent=(d.tagstats&&d.tagstats.text)?'🏷 Теги: что вам нравится\\n'+d.tagstats.text:''; 
+ if(d.autotrain){const ab=$('autotrain_btn');ab.textContent=d.autotrain.text;ab.className=d.autotrain.on?'yes':''}
+ if(d.health&&d.health.text){$('health_box').textContent='Что с моделью\\n'+d.health.text}
+ $('tags_box').textContent=(d.tagstats&&d.tagstats.text)?'Теги, которые вам нравятся\\n'+d.tagstats.text:'';$('tags_box').style.display=$('tags_box').textContent?'':'none';
  if(d.vision){const v=d.vision;$('vision_box').textContent='👁 '+v.verdict+(v.next?'\\n→ '+v.next:'')+(v.diag?'\\n\\n🩺 '+v.diag:'')}
  for(const id of ['v_all','v_liked','v_disliked'])$(id).className=mode==id?'on':'';
  if(d.folders){fill($('focus'),'🔎 Искать во всех папках',d.focus_folders||d.folders,
@@ -6467,8 +6455,7 @@ function show(d){
    g.label='Служебные — не оцениваются (для обучения)';
    d.special_folders.forEach(([n,c])=>{const o=new Option(n+' — '+c+' фото',n);g.appendChild(o)});
    $('focus').appendChild(g)}
-  fill($('train_from'),'Выберите папку для обучения',d.folders,$('train_from').value,d.folder_counts,d.liked_folder_name);
-  $('liked_path').textContent='Папка лайков: '+(d.liked_folder_path||'')}
+  fill($('train_from'),'Выберите папку для обучения',d.folders,$('train_from').value,d.folder_counts,d.liked_folder_name)}
  if(Number.isFinite(Number(d.min_score))){minScore=Number(d.min_score);$('min_score').value=String(minScore);$('min_score_value').textContent=minScore.toFixed(1)}
  $('msg').textContent=d.msg||'';$('stats').textContent=d.stats;cur=d.item;
  $('teach').className=mode=='teach'?'on':'';$('fix').className=mode=='fix'?'on':'';
@@ -6476,11 +6463,8 @@ function show(d){
  $('liked_search').className=mode=='liked'?'on':'';
  $('dislike_btn').childNodes[0].nodeValue=mode=='liked'?'👎 Дизлайк (учить)':'👎 Дизлайк (1)';
  $('like_btn').childNodes[0].nodeValue=mode=='liked'?'❤️ Добавить в лайки':'❤️ Лайк (9)';
- $('hint').textContent=mode=='liked'
-  ? 'Лайк и дизлайк сохраняются в SQLite и копируются в папки Liked/Disliked. Пропуск не влияет на обучение.'
-  : 'Оценки 1–10 сохраняются как обучающие сигналы; крайние оценки копируются в Liked/Disliked.';
  $('grab_btn').style.display=cur?'':'none';$('grab_btn').textContent='⬇ Скачать это фото';
- if(cur){
+ if(cur&&$('old').open){
   $('pic').style.display='block';$('info').textContent=cur.text;
   $('pic').onload=()=>{$('pic').style.display='block';badInRow=0};
   $('pic').onerror=()=>{$('pic').style.display='none';badInRow++;
@@ -6488,7 +6472,8 @@ function show(d){
    if(badInRow<=5){$('info').textContent='Не удалось показать фото ('+(cur?cur.text:'')+') — показываю следующее…';const gone=cur;setTimeout(()=>{if(cur===gone)call('/nav',{mode,dir:1})},500)}
    else $('info').textContent='Несколько фото подряд не открылись. Проверьте доступ Termux к хранилищу (termux-setup-storage) и нажмите «Дальше».'};
   $('pic').src='/img?t='+T+'&id='+cur.id+'&v='+Date.now();
- } else{$('pic').removeAttribute('src');$('pic').style.display='none';$('info').textContent='Фото для оценки нет.'}}
+ } else{$('pic').removeAttribute('src');$('pic').style.display='none';$('info').textContent=cur?'':'Фото для оценки нет.'}}
+$('old').ontoggle=()=>{if($('old').open)call('/next',{mode})};   // крупное фото грузим, только когда на него смотрят
 $('focus').onchange=()=>{if(mode==='liked')mode='teach';
  // Список перерисовывается ответами сервера; без этого поздний ответ мог вернуть старую папку.
  call('/folder',{mode,name:$('focus').value}).then(()=>{if(d_focus_last!==undefined)$('focus').value=d_focus_last})};
@@ -6628,7 +6613,7 @@ async function lowGrab(x,k,d,mark){const info=t=>{$('f_info').textContent=t};
   if(s[0]!=='wait'){info(s[1]||'Готово.');if(s[0]==='bad'){mark('')}else freshLeave(d,k);return}if(s[1])info(s[1])}}
 function freshLeave(d,mine){clearTimeout(d.leave);d.classList.toggle('gone',!!mine&&!freshStays()||mine==='bad'&&freshKind!=='mine');if(!mine||freshStays())return;
  d.leave=setTimeout(()=>{const kind=freshKind;d.remove();if($('fgrid').style.display==='none'||document.querySelector('#f_cells>div'))return;
-  if(kind==='top'||kind==='doubt'){freshNext=0;freshGo(false,true)}else if(freshNext!==null)freshGo(false);else $('f_info').textContent='Здесь всё оценено. Изменить оценку можно в «✏️ Мои оценки».'},2500)}
+  if(kind==='top'||kind==='doubt'){freshNext=0;freshGo(false,true)}else if(freshNext!==null)freshGo(false);else $('f_info').textContent='Здесь всё оценено. Изменить оценку можно в «Мои оценки».'},2500)}
 async function freshGo(first,keep){if(freshBusy||freshNext===null)return;freshBusy=true;try{const r=await api('/recent',{from:freshNext,kind:freshKind,band:freshBand,order:orderOf[freshKind]||'',keep:!!keep,...(freshSieve()?freshF:{})});freshNext=r.next;if(first){$('f_cells').textContent='';freshWeak=0;freshIds=[]}freshIds.push(...r.items.map(x=>x.id));if(keep)$('f_info').textContent=r.items.length?(freshKind==='doubt'?'Следующие спорные.':'Следующие лучшие.'):freshKind==='doubt'?'Спорные закончились.':'Топ весь оценён. Нажмите «Сохранить», а новые появятся после поиска.';freshWeak=r.weak;if(first||keep)freshBands(r);if(first){sieveDraw($('f_sieve'),freshSieve()?r.sieve:null,freshF,()=>freshOpen(freshKind,true),t=>{$('f_info').textContent=t});if(freshF.all)$('f_save').style.display='none'}
   r.items.forEach(x=>{const d=document.createElement('div'),im=document.createElement('img'),i=document.createElement('i'),p=document.createElement('p');im.loading='lazy';im.src='/img?t='+T+'&id='+x.id+'&s=360';
    im.onclick=()=>{$('zoom').firstChild.src='/img?t='+T+'&id='+x.id;$('zoom').style.display='block'};if(x.saved)d.dataset.saved=1;d.dataset.id=x.id;i.textContent=(x.saved?'💾 ':'')+(x.kind==='refused'?(x.whole?'📂 галерея, не скачана · ':'не скачано · '):x.kind==='swept'?'🗑 отсев · ':'')+(x.score!==null?'модель: '+x.score:x.mine?'оценено вами':freshKind==='live'?'взято съёмкой':'ещё без балла')+(x.ago===undefined?'':' · '+(x.ago<1?'только что':x.ago<60?x.ago+' мин назад':Math.round(x.ago/60)+' ч назад'));
@@ -6639,8 +6624,8 @@ async function freshGo(first,keep){if(freshBusy||freshNext===null)return;freshBu
   if(first)$('f_info').textContent=r.items.length?'Свежие сверху. 🔥 лучше лайка, 👍 нравится, 👌 нормально, 👎 нет. Оценённое исчезает через 2 секунды; ещё раз по той же кнопке: отменить.':r.note||(freshKind?'Отсев пуст.':'Новых фото пока нет.');
   if(first&&freshKind==='mine')$('f_info').textContent=r.items.length?'Ваши оценки, последние сверху. Нажмите другую, чтобы исправить; ещё раз по ней: вернуть как было. 👎 убирает копию из папок отобранного.':r.note;
   if(first&&freshKind==='low'&&r.items.length)$('f_info').textContent='Модель дала им мало, но ошибается и она. Лучшие сверху. 🔥 или 👍: «не скачано» скачается само, модель запомнит ошибку. 👎: согласны с ней.';
-  if(first&&(freshKind==='auto'||freshKind==='topdir')){$('f_rest').style.display=r.items.length?'block':'none';if(r.items.length)$('f_info').textContent='На телефоне в папке '+r.folder+' фото: '+r.total+'. Здесь показаны те, что без вашей оценки: '+(r.total-r.rated)+(r.rated?'. Уже оценены '+r.rated+': они остаются в папке, а в панели лежат в «✏️ Мои оценки»':'')+(r.gone?'. Убраны из папки '+r.gone+' (👎 и «убрать»): эти файлы в «_Отсев NEIRO/'+r.folder+'»':'')+'. «Убрать»: только из папки, на вкус не влияет. 👎: убрать и запомнить, что не нравится. 🔥 👍: оставить и научить модель.'}
-  if(first&&freshKind==='top')$('f_info').textContent=r.items.length?(r.note||(freshBand?'Все неоценённые фото с такими баллами, строгость здесь не действует. ❤ на кнопке: сколько таких вам понравилось на деле. Нажмите «🏆 Топ-48», чтобы вернуться.':'Лучшее из всей галереи, что вы ещё не оценили. Оценённые уходят в «✏️ Мои оценки», за ними придут следующие.')):r.note||'Топа пока нет: нужен рейтинг. Нажмите «🧠 Обучить» или дождитесь умного режима.';
+  if(first&&(freshKind==='auto'||freshKind==='topdir')){$('f_rest').style.display=r.items.length?'block':'none';if(r.items.length)$('f_info').textContent='На телефоне в папке '+r.folder+' фото: '+r.total+'. Здесь показаны те, что без вашей оценки: '+(r.total-r.rated)+(r.rated?'. Уже оценены '+r.rated+': они остаются в папке, а в панели лежат в «Мои оценки»':'')+(r.gone?'. Убраны из папки '+r.gone+' (👎 и «убрать»): эти файлы в «_Отсев NEIRO/'+r.folder+'»':'')+'. «Убрать»: только из папки, на вкус не влияет. 👎: убрать и запомнить, что не нравится. 🔥 👍: оставить и научить модель.'}
+  if(first&&freshKind==='top')$('f_info').textContent=r.items.length?(r.note||(freshBand?'Все неоценённые фото с такими баллами, строгость здесь не действует. ❤ на кнопке: сколько таких вам понравилось на деле. Нажмите «Топ-48», чтобы вернуться.':'Лучшее из всей галереи, что вы ещё не оценили. Оценённые уходят в «Мои оценки», за ними придут следующие.')):r.note||'Топа пока нет: нужен рейтинг. Нажмите «Обучить» или дождитесь умного режима.';
   if(first&&freshKind==='picked')$('f_info').textContent=r.items.length?'Последний отбор, лучшие сверху. Файлы лежат в папке NEIRO_Best/Авто. Ваши 🔥 👍 👎 учат модель, 👎 уберёт фото из папки.':'Здесь пусто: нажмите «🏆 Отобрать лучшие фото».';
   if(first&&freshKind==='doubt')$('f_info').textContent=r.items.length?'Модель сомневается: шанс около 50%. Одна оценка здесь учит больше, чем в топе.':r.note||'Нужен рейтинг: сначала обучите модель.';
   if(r.strict!==undefined){$('f_strict').value=r.strict;$('f_variety').checked=!!r.variety;strictText();
@@ -6648,7 +6633,7 @@ async function freshGo(first,keep){if(freshBusy||freshNext===null)return;freshBu
   if(first&&freshKind==='swept'&&r.items.length)$('f_info').textContent='Это я убрал сам. Если фото хорошее, поставьте оценку: оно вернётся на место, а я запомню.';
   if(first&&freshKind==='live'){freshLive=r.live||0;if(r.items.length)$('f_info').textContent='Последние скачанные сверху, новые появляются сами. «Взято съёмкой»: нейросеть этот кадр ещё не смотрела. Ваши оценки сразу идут в учёбу, а сборщик начнёт выбирать по ним сам, без перезапуска.'}
   if(first&&!freshKind&&r.waiting)$('f_info').textContent+=' Ещё проверяю новых: '+r.waiting+'.';
-  if(!freshKind&&freshWeak){let w=$('f_weak');if(!w){w=document.createElement('div');w.id='f_weak';$('f_info').after(w)}w.style.cssText='color:#8fb4ff;margin:6px 2px;text-decoration:underline';w.textContent='Ещё '+freshWeak+' с баллом ниже '+r.floor+' ➜ искать среди них топ';w.onclick=()=>freshOpen('low')}else if($('f_weak'))$('f_weak').textContent='';
+  if(!freshKind&&freshWeak){let w=$('f_weak');if(!w){w=document.createElement('div');w.id='f_weak';$('f_info').after(w)}w.style.cssText='color:#f0a63a;margin:6px 2px;text-decoration:underline';w.textContent='Ещё '+freshWeak+' с баллом ниже '+r.floor+' ➜ искать среди них топ';w.onclick=()=>freshOpen('low')}else if($('f_weak'))$('f_weak').textContent='';
   if(!r.items.length&&freshNext!==null)setTimeout(()=>freshGo(false),50)}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{freshBusy=false}}
 let freshLive=0;
 setInterval(async()=>{if(freshKind!=='live'||$('fgrid').style.display!=='block'||freshBusy||!freshLive||document.hidden)return;
@@ -6675,7 +6660,7 @@ const readyMarks={ok:'✅',warn:'⚠️',bad:'❌',wait:'⏳'};let readyRun=0;
 async function readyGo(start){const run=start?++readyRun:readyRun,box=$('r_box');try{const r=await api('/ready',{start});if(run!==readyRun)return;box.textContent='';
   const h=document.createElement('b');h.textContent=r.title||r.msg||'';box.appendChild(h);
   for(const x of r.rows||[]){const d=document.createElement('div');d.style.margin='6px 0';d.textContent=readyMarks[x.mark]+' '+x.name+': '+x.text;
-   if(x.todo){const t=document.createElement('div');t.style.color='#93a0bb';t.textContent='→ '+x.todo;d.appendChild(t)}box.appendChild(d)}
+   if(x.todo){const t=document.createElement('div');t.style.color='#b3aa9c';t.textContent='→ '+x.todo;d.appendChild(t)}box.appendChild(d)}
   if(r.wait)setTimeout(()=>{if(run===readyRun&&box.style.display!=='none')readyGo(false)},2000)}catch(e){box.textContent='Ошибка связи. Повторите.'}}
 $('r_open').onclick=()=>{const b=$('r_box');if(b.style.display!=='none'){b.style.display='none';return}b.style.display='block';b.textContent='Проверяю…';readyGo(true)};
 let probeRun=0;
@@ -6734,11 +6719,10 @@ $('b_all').onclick=()=>bestGo('/bestsave',{chosen:bestShown,shown:bestShown});
 $('b_ok').onclick=()=>{if(bestMore)bestF.all=true;const bad=$('b_bad').checked;bestGo(bad?'/bestsave':'/best',{shown:bestShown,rest_bad:bad})};
 $('grab_btn').onclick=()=>{if(!cur)return;const c=cur;grabIt(c.id,r=>{$('msg').textContent=r.msg;
  if(cur===c&&r.on!==null)$('grab_btn').textContent=r.on?'✅ Скачано (нажмите, чтобы отменить)':'⬇ Скачать это фото'})};
-$('p_btn').onclick=async()=>{await smartSend(false);call('/act',{mode,act:'pilot-toggle',links:$('h_links').value})};
-$('n_btn').onclick=()=>call('/act',{mode,act:'night-toggle',hour:$('n_hour').value,links:$('h_links').value});
-$('smart_btn').onclick=()=>call('/act',{mode,act:'smart-toggle',links:$('h_links').value});
+$('p_btn').onclick=async()=>{await smartSend(false);call('/act',{mode,act:'pilot-toggle',links:$('s_links').value})};
+$('n_btn').onclick=()=>call('/act',{mode,act:'night-toggle',hour:$('n_hour').value,links:$('s_links').value});
 $('autotrain_btn').onclick=()=>call('/act',{mode,act:'autotrain-toggle'});
-$('h_find').onclick=()=>call('/act',{mode,act:'tags-find',links:$('h_links').value});
+$('h_find').onclick=()=>call('/act',{mode,act:'tags-find',links:$('s_links').value});
 $('h_tag_all').onclick=()=>{tagChecks().forEach(c=>c.checked=true);tagCount()};
 $('h_tag_none').onclick=()=>{tagChecks().forEach(c=>c.checked=false);tagCount()};
 $('h_tag_top').onclick=()=>{tagChecks().forEach((c,i)=>c.checked=i<20);tagCount()};
@@ -6750,11 +6734,7 @@ $('h_tag_mine').onclick=()=>{const boxes=tagChecks();boxes.forEach(c=>c.checked=
  else tagCount()};
 $('h_go_tags').onclick=()=>{const idx=tagChecks().filter(c=>c.checked).map(c=>Number(c.dataset.i));
  if(!idx.length){$('h_tag_n').textContent='Отметьте хотя бы один тег.';return}
- call('/act',{mode,act:'harvest',tag_idx:idx,exact:true,count:Number($('h_count').value),per_tag:Number($('h_per').value),speed:$('h_speed').value,after:$('h_after').checked})};
-$('h_start').onclick=()=>call('/act',{mode,act:'harvest',links:$('h_links').value,count:Number($('h_count').value),tags:Number($('h_tags').value),per_tag:Number($('h_per').value),speed:$('h_speed').value,after:$('h_after').checked});
-$('h_stop').onclick=()=>call('/act',{mode,act:'harvest-stop'});
-$('c_go').onclick=()=>call('/act',{mode,act:'circle',tags:Number($('c_tags').value),count:Number($('c_count').value),copy:Number($('c_copy').value),speed:$('h_speed').value});
-$('c_copy_btn').onclick=()=>takeGo($('c_copy').value);
+ call('/act',{mode,act:'harvest',tag_idx:idx,exact:true,count:Number($('s_count').value),per_tag:0,speed:$('s_speed').value,after:true})};
 $('best_top').onchange=()=>call('/next',{mode:'best',best_top:Number($('best_top').value)});
 $('best_auto').onchange=()=>call('/next',{mode:'best',best_auto:$('best_auto').checked});
 $('best_scope').onchange=()=>call('/next',{mode:'best',best_scope:$('best_scope').value});
@@ -6777,16 +6757,15 @@ for(const [id,label,word] of [['as_like','like','лайки'],['as_dislike','dis
   if(confirm('Добавить до 300 случайных фото из '+name+' как '+word+'? Кнопку можно нажимать снова: каждый раз добавится следующая порция.'))
    call('/act',{mode,act:'folder',name,label}).then(()=>working=true)};
 document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
- if(b.id.startsWith('as_')||b.id==='h_start'||b.id==='h_stop')return;
- if(b.id=='auto_mode'){mode='auto';call('/next',{mode})}
- else if(b.id=='teach'||b.id=='fix'||b.id=='best_mode'||['v_all','v_liked','v_disliked'].includes(b.id)||b.id=='show_photos'){
-  mode=b.id=='best_mode'?'best':(b.id=='show_photos'?'v_all':b.id);call('/next',{mode})}
+ if(b.id.startsWith('as_')||b.id.startsWith('nav_'))return;
+ if(b.id=='teach'||b.id=='fix'||b.id=='best_mode'||['v_all','v_liked','v_disliked'].includes(b.id)){
+  mode=b.id=='best_mode'?'best':b.id;call('/next',{mode})}
  else if(b.id=='prev_btn')call('/nav',{mode,dir:-1});
  else if(b.id=='next_btn')call('/nav',{mode,dir:1});
  else if(b.id=='undo')call('/undo',{mode});
  else if(b.dataset.act==='new-round')call('/act',{mode,act:'new-round'});
  else if(b.dataset.act){$('job').textContent='⏳ Запускаю…';
-  call('/act',{mode,act:b.dataset.act,scope:$('best_scope').value,count:Number($('best_count').value)}).then(()=>working=true)}
+  call('/act',{mode,act:b.dataset.act,scope:$('best_scope').value}).then(()=>working=true)}
  else if(b.dataset.s!==undefined&&cur)call('/rate',{mode,id:cur.id,score:b.dataset.s})});
 $('min_score').value=String(minScore);
 $('min_score_value').textContent=minScore.toFixed(1);
@@ -6826,7 +6805,7 @@ class Panel:
         self.top_total, self.top_flow = 0, iter(())        # сколько фото прошло в «Топ» при последнем показе и ещё не показанные
         self._twins = (set(), set(), set())       # (учтённые оценки, копии оценённых, проверенные отпечатки)
         self._site_cache, self._sieve_cache, self._good_cache = (0.0, {}, None), (None, 0.0, None), (None, 0.0, 0)
-        self._files_cache = (None, 0.0, 0)
+        self._files_cache, self._home_cache = (None, 0.0, 0), (0.0, {})
         score_data = app.store.get("scores") or {}
         self.scores = (score_data.get("s", {}) if self.model and
                        score_data.get("stamp") == self.model.d.get("stamp")
@@ -7277,7 +7256,7 @@ class Panel:
         if self.harvest_running():
             return "Сбор уже идёт. Дождитесь окончания или нажмите «Остановить»."
         if not self.tag_list:
-            return "Сначала нажмите «🔎 Найти теги» (список тегов сайта), потом отметьте любимые 🤍 и запустите круг."
+            return "Сначала нажмите «Найти теги по ссылкам» (список тегов сайта), потом отметьте любимые 🤍 и запустите круг."
         try:
             norm = _harvest_module().clean_tag
         except Exception:
@@ -7322,7 +7301,7 @@ class Panel:
         if state == "colab":
             step = ("векторы подключены, нажмите «Обучить»: после него лучшее скопируется само"
                     if data.get("vectors") else
-                    "загрузите архив в Google Диск → Colab → скачайте npz → «🧠 Подключить векторы» → «Обучить»")
+                    "загрузите архив в Google Диск → Colab → скачайте npz → «Подключить файл из Colab» → «Обучить»")
             return "🔁 Круг: сбор готов. Дальше: " + step + "."
         if state == "copying":
             return f"🔁 Круг: копирую лучшие новые фото в {BEST_DIR_NAME}…"
@@ -7364,7 +7343,7 @@ class Panel:
         if not self.tag_list and not self.harvest_running() and "http" in str(data.get("links", "")):
             self.tags_find(data)                  # ссылку дали, а тегов ещё нет: находим сами
         self.smart_tick()
-        return ("Умный режим включён. Ставьте лайки; когда захотите, нажмите «⬇ Лучшие фото: нажал и скачал». "
+        return ("Умный режим включён. Ставьте лайки; когда захотите, нажмите «Лучшие фото». "
                 "Держите телефон на зарядке и Wi-Fi, Termux не закрывайте.")
 
     # ── «Автопилот»: умный режим + раз в день лучшие новые фото сами ложатся в отдельную папку ──
@@ -7589,10 +7568,10 @@ class Panel:
                 "rated": self.kept_rated, "gone": self.kept_gone, "bands": self.kept_bands,
                 "first": f"Без оценки · {self.kept_total - self.kept_rated}", "orders": ["low", "best"],
                 "note": "" if total else "С такими баллами здесь ничего нет." if self.kept_total > self.kept_rated else
-                f"Здесь всё оценено: {self.kept_rated} фото. Изменить оценку можно в «✏️ Мои оценки»." if self.kept_total else
+                f"Здесь всё оценено: {self.kept_rated} фото. Изменить оценку можно в «Мои оценки»." if self.kept_total else
                 "Папка пока пустая. " + (
                     "Автопилот раз в день откладывает сюда лучшие новые фото." if kind == "auto" else
-                    "Нажмите «🏆 Топ-48» → «💾 Сохранить топ»."), "folder": f"{BEST_DIR_NAME}/{AUTO_DIR if kind == 'auto' else 'Топ'}"}
+                    "Нажмите «Топ-48» → «💾 Сохранить топ»."), "folder": f"{BEST_DIR_NAME}/{AUTO_DIR if kind == 'auto' else 'Топ'}"}
 
     def put_aside(self, item):
         """Убрать копию из папки отобранного (файл переезжает в «_Отсев NEIRO») или вернуть её обратно."""
@@ -7653,7 +7632,7 @@ class Panel:
         if data:
             for key, low, high in (("count", 1, 50000), ("tags", 1, 60), ("hours", 1, 168),
                                    ("total", 0, 50000), ("take", 1, 500), ("floor", 0, 7), ("gate", 0, 9),
-                                   ("strict", 0, 95), ("variety", 0, 1), ("sure", 0, 1), ("bulk", 0, 1)):
+                                   ("strict", 0, 95), ("variety", 0, 1), ("sure", 0, 1), ("bulk", 0, 1), ("night", 0, 1)):
                 try:
                     saved[key] = max(low, min(int(data[key]), high))
                 except (KeyError, TypeError, ValueError):
@@ -7665,13 +7644,44 @@ class Panel:
             self.smart_set(settings=saved)
         return saved
 
+    def home_info(self):
+        """Главный экран: насколько угадывает, сколько вы оценили сегодня и какой один шаг сейчас полезнее всего."""
+        if time.time() - self._home_cache[0] > 5:
+            now = time.time()
+            metrics = (self.model.d.get("metrics") or {}) if self.model else {}
+            guess = (metrics.get("check") or {}).get("strict") or metrics.get("pairs")
+            midnight = time.mktime((*time.localtime(now)[:3], 0, 0, 0, 0, 0, -1))
+            today = self.app.store.db.execute("SELECT COUNT(*) FROM ratings WHERE ts>=? AND origin!='import'", (midnight,)).fetchone()[0]
+            self._home_cache = (now, {"guess": guess, "today": today, "next": self.next_step(now)})
+        return {**self._home_cache[1], "learned": self.learned_line()}
+
+    def next_step(self, now):
+        """Один следующий шаг для человека: заголовок, пояснение, надпись и какую кнопку нажать."""
+        step = lambda title, text, button, opens: {"title": title, "text": text, "button": button, "open": opens}
+        db, state = self.app.store.db, self.smart_get()
+        total, likes, bad = db.execute("SELECT COUNT(*),COALESCE(SUM(score>=?),0),COALESCE(SUM(score<=?),0) FROM ratings",
+                                       (STRONG_PLUS, STRONG_MINUS)).fetchone()
+        if total < 30 or likes < 5 or bad < 5:
+            return step("Поставьте первые оценки", f"Нужно хотя бы 30, и лайки, и дизлайки. Сейчас {total}.", "Оценить фото", "grid_btn")
+        if not (self.smart_on and state.get("pilot")):
+            return step("Включите автопилот", "Дальше модель сама ищет, качает, отбирает и учится. Вам остаётся ставить оценки.", "Включить", "p_btn")
+        if "http" not in self.smart_settings()["links"] and not self.tag_list and not self.favourite_links():
+            return step("Добавьте сайты", "Вставьте ссылки на сайты или теги: без них искать негде.", "Открыть «Сайты»", "nav_sites")
+        lessons = self.app.store.get("lessons") or []
+        if not lessons or now - lessons[-1].get("ts", 0) > 12 * 3600:
+            return step("Пройдите урок", "40 фото: 30 лучших по мнению модели и 10 непохожих на всё, что вы оценивали. В конце видно, сколько она угадала.", "Начать урок", "l_open")
+        seen, good = self.fresh_good(now - 2 * 86400)
+        if good >= 12:
+            return step("Проверьте новый топ", f"За два дня нашлось фото с баллом 8 и выше: {good}. Уберите промахи, и похожие сразу потеряют балл.", "Открыть топ", "t_open")
+        return step("Поправьте свежие фото", "То, что качается прямо сейчас. Каждая правка тут же меняет баллы похожих фото.", "Смотреть", "live_open")
+
     def smart_config(self, data):
         """Сохранить настройки; с go=true ещё и начать поиск прямо сейчас (умный режим включать не нужно)."""
         self.smart_settings(data)
         msg = "Настройки сохранены."
         if data.get("go"):
             if self.harvest_running():
-                msg = "Поиск уже идёт. Дождитесь окончания или нажмите «⏹ Стоп»."
+                msg = "Поиск уже идёт. Дождитесь окончания или нажмите «Остановить»."
             else:
                 self.smart_harvest(time.time())
                 msg = self.smart_note
@@ -7767,6 +7777,8 @@ class Panel:
     def smart_tick(self):
         """Выбрать следующий шаг. Тяжёлые задачи строго по одной; сбор идёт рядом, базу он не трогает."""
         now, state, store = time.time(), self.smart_get(), self.app.store
+        if self.night_due(now):
+            self.night_toggle({"hour": 7})
         if self.night_tick(now):
             return
         if not self.smart_on and not state.get("once"):
@@ -7846,7 +7858,7 @@ class Panel:
         elif not self.smart_on and self.harvest is None and not state.get("need_scores"):
             self.smart_set(once=False)            # разовый поиск закончен
             self.smart_note = " ".join(x for x in ("Поиск закончен.", self.harvest_last,
-                                                   "Рейтинг готов: нажмите «⬇ Лучшие фото: нажал и скачал».") if x)
+                                                   "Рейтинг готов: нажмите «Лучшие фото».") if x)
 
     # ── «Ночная учёба»: обе нейросети смотрят всё, что успеют, под утро полное обучение и отчёт ──
     def night(self):
@@ -7873,7 +7885,7 @@ class Panel:
             self.night_end(night)
             return "Ночная учёба остановлена. Всё посчитанное сохранено, текущая порция закончится сама."
         if not self.model:
-            return "Сначала обучите модель на своих оценках («⚙ Дополнительно» → «🧠 Обучить»)."
+            return "Сначала обучите модель на своих оценках («Ещё» → «Ручные инструменты» → «Обучить»)."
         trial = str(data.get("hour")) == "0"       # проверка: 10 минут просмотра и сразу обучение
         try:
             hour = max(0, min(int(data.get("hour", 7)), 23))
@@ -7891,6 +7903,8 @@ class Panel:
         store.put("night", {"stage": "look", "began": now, "until": until, "finish": 600 if trial else self.night_finish(),
                             "smart": self.smart_on, "auto": self.autotrain_on,
                             "quality": self.night_quality(), "ratings": self.ratings_count(), **self.night_counts()})
+        if not trial:
+            store.put("night_last", now)
         store.put("night_model", store.get("model"))    # сравнивать будем с тем, что было вечером
         store.put("phone_vec", None)              # пересчитать, сколько осталось, уже по ночным правилам
         store.put("big_vec", None)
@@ -7918,6 +7932,12 @@ class Panel:
         self.smart_on, self.autotrain_on = bool(night.get("smart")), bool(night.get("auto", True))
         self.app.store.put("smart_on", self.smart_on)
         self.app.store.put("autotrain_on", self.autotrain_on)
+
+    def night_due(self, now):
+        """Пора ли автопилоту самому начать ночную учёбу: ночь, телефоном час не пользовались, этой ночью ещё не учились."""
+        return (self.smart_on and bool(self.smart_get().get("pilot")) and bool(self.smart_settings()["night"]) and self.model is not None
+                and not self.night().get("stage") and time.localtime(now).tm_hour in NIGHT_HOURS
+                and now - self.last_user >= 3600 and now - (self.app.store.get("night_last") or 0) >= 12 * 3600)
 
     def night_tick(self, now):
         """True: ночь сама решила, что делать, обычному умному режиму пока ждать."""
@@ -7983,7 +8003,7 @@ class Panel:
                             if abs(new - old) < 0.01 else ""))
         elif stricter and new is not None:
             lines.append(f"Угадывает ваш вкус вслепую: {new:.1%}. С вечерним числом не сравниваю: проверка стала строже.")
-        lines.append("Теперь откройте «Оценивать»: урок и лучшие новые фото уже готовы.")
+        lines.append("Теперь откройте «Оценки»: урок и лучшие новые фото уже готовы.")
         self.night_end(night, "\n".join(x.strip() for x in lines))
         return False
 
@@ -8140,8 +8160,8 @@ class Panel:
             request.update(links="\n".join(self.favourite_links()[:settings["tags"]]), tags=settings["tags"], spread=True)
             where = "по вашим любимым местам"
         else:
-            self.smart_note = ("Чтобы я сам искал новые фото, вставьте ссылки в настройках поиска или один раз найдите "
-                               "теги: «🌐 Сбор фото с сайтов» → «🔎 Найти теги».")
+            self.smart_note = ("Чтобы я сам искал новые фото, вставьте ссылки в разделе «Сайты» или один раз найдите "
+                               "теги: «Сайты» → «Выбрать теги списком».")
             return
         if state.get("pilot") or settings["total"]:
             request["share_total"] = settings["total"] or None
@@ -8158,8 +8178,7 @@ class Panel:
         state, lines, settings = self.smart_get(), [], self.smart_settings()
         if not self.smart_on and not state.get("once"):
             return {"on": False, "settings": settings, "text": self.smart_note or
-                    "Включите один раз: сам ищет фото, смотрит их нейросетью, учится на ваших лайках "
-                    "и собирает лучшие. Или нажмите «🔎 Искать сейчас»."}
+                    "Включите автопилот на главной или нажмите «Искать сейчас», чтобы поискать один раз."}
         vectors = self.app.store.get("phone_vec") or {}
         if vectors.get("rated", 0) + vectors.get("rest", 0):
             left, speed = vectors["rated"] + vectors["rest"], vectors.get("speed") or 0
@@ -8275,12 +8294,12 @@ class Panel:
         if repeats:
             return {"items": [], "more": True, "sieve": buttons,
                     "msg": "Новое закончилось. Остались кадры из тех же съёмок, что вы уже видели, и фото послабее. "
-                           "Нажмите «🔎 Искать сейчас», чтобы найти свежие."}
+                           "Нажмите «Искать сейчас», чтобы найти свежие."}
         if want and not out:
             return {"items": [], "more": False, "sieve": buttons,
                     "msg": f"Новые фото закончились: {want}. Выберите другое или «Все»."}
         return {"items": out, "more": more and not out and not data.get("all"), "sieve": buttons, "msg": note if out else
-                f"Достойных 9–10 больше нет: лучшие {BEST_GRID_TOP}% просмотрены. Найдите новые («🔎 Искать сейчас») или посмотрите остальные." if more else
+                f"Достойных 9–10 больше нет: лучшие {BEST_GRID_TOP}% просмотрены. Найдите новые («Искать сейчас») или посмотрите остальные." if more else
                 "Новых лучших фото пока нет: дождитесь подсчёта рейтинга или следующего сбора."}
 
     def grab_item(self, item, score=9.0, origin="manual"):
@@ -8381,7 +8400,7 @@ class Panel:
         if not self.versus_queue and rows:
             return {"msg": self.lesson_finish(rows)}
         if not self.versus_queue:
-            return {"msg": "Новых фото нет: найдите их («🔎 Искать сейчас») или дождитесь рейтинга."}
+            return {"msg": "Новых фото нет: найдите их («Искать сейчас») или дождитесь рейтинга."}
         item = self.versus_queue.pop(0)
         near = self.versus_near(item)
         if not near:
@@ -8467,10 +8486,10 @@ class Panel:
         """Почему урок сейчас нельзя вести (или пусто)."""
         self.collect()
         if not self.model or not self.scores:
-            return "Сначала обучите модель («⚙ Дополнительно» → «🧠 Обучить»), потом начнутся уроки."
+            return "Сначала обучите модель («Ещё» → «Ручные инструменты» → «Обучить»), потом начнутся уроки."
         if (self.busy() and self.job_act == "train-quick") or ("train-quick", ()) in self.waiting:
             return ("Модель учится на вашем прошлом уроке. Обычно это минута-две; если телефон занят другой задачей, дольше. "
-                    "Потом нажмите «🎓 Урок» снова.")
+                    "Потом нажмите «Урок» снова.")
         return ""
 
     def lesson_note(self, item, score):
@@ -8701,7 +8720,7 @@ class Panel:
             swept = store.get("auto_swept") or []
             store.put("auto_swept", (swept + [[new, old, round(scores[old], 1)] for old, new in done])[-20000:])
             self.smart_set(floor_note=f"Отсеял слабых фото (ниже {floor}): {len(done)}, всего {len(swept) + len(done)}. "
-                                      "Проверить: «🆕 Новые фото», внизу «🗑 Отсев».")
+                                      "Проверить: «Новые фото», внизу «🗑 Отсев».")
         return len(done)
 
     def sweep_go(self, data):
@@ -8782,8 +8801,8 @@ class Panel:
             note = f"Новых фото с баллом от {line} сейчас нет. " + (
                 "Сбор идёт, загляните сюда чуть позже." if self.harvest_running() else
                 "Новых ещё проверяет нейросеть, подождите немного." if self.fresh_waiting else
-                "Нажмите «🔎 Искать сейчас»." if settings["links"] or self.tag_list else
-                "Вставьте ссылки в «Ссылки» и нажмите «🔎 Искать сейчас».")
+                "Нажмите «Искать сейчас»." if settings["links"] or self.tag_list else
+                "Вставьте ссылки в разделе «Сайты» и нажмите «Искать сейчас».")
         return {"items": out, "next": at if at < len(self.fresh_queue) else None, "weak": self.fresh_weak,
                 "waiting": self.fresh_waiting, "floor": line, "note": note, "sieve": self.fresh_sieve,
                 "bands": self.fresh_bands, "first": self.fresh_first, "orders": ["new", "best", "low"]}
@@ -8866,7 +8885,7 @@ class Panel:
         return {"items": out, "next": at if at < len(self.live_queue) else None, "weak": 0, "waiting": 0, "floor": 0,
                 "bands": self.live_bands, "first": f"За сутки · {self.live_total}", "orders": ["new", "best", "low"], "live": now,
                 "note": "" if out else "За это время новых фото нет. " + (
-                    "Сбор идёт, появятся сами." if self.harvest_running() else "Сбор сейчас стоит: включите автопилот или нажмите «🔎 Искать сейчас».")}
+                    "Сбор идёт, появятся сами." if self.harvest_running() else "Сбор сейчас стоит: включите автопилот или нажмите «Искать сейчас».")}
 
     def live_index(self, item):
         """Фото ещё не просканировано: посчитать признаки сейчас, чтобы оценка сразу пошла в учёбу."""
@@ -8993,17 +9012,17 @@ class Panel:
             if settings["variety"] and not at and hidden > 0 and 0 < len(out) < TOP_SHOW:
                 note = f"Показано {len(out)}, скрыто похожих кадров тех же съёмок: {hidden}. Чтобы увидеть и их, снимите «без похожих»."
             elif not out and data.get("band") and self.scores:
-                note = "Неоценённых фото с такими баллами здесь нет. Выберите другие баллы или «🏆 Топ-48»."
+                note = "Неоценённых фото с такими баллами здесь нет. Выберите другие баллы или «Топ-48»."
             elif not out and picked and self.scores:
                 note = "С этим фильтром ничего не осталось." + (
                     " Поставьте «Показать все» или выберите другое." if kind == "top" and not every else "")
             elif not out and mode and self.scores:
                 note = (f"🎯 Режим 95%: почти верных фото сейчас нет, проходят только верхние {mode['share']:.1%}. Найдите новые "
-                        "(«🔎 Искать сейчас») или выключите режим кнопкой выше.")
+                        "(«Искать сейчас») или выключите режим кнопкой выше.")
             elif not out and self.model and self.scores:
                 note = ("Спорных фото сейчас нет." if kind == "doubt" else
                         f"В этой пачке 9–10 не найдено: ни у одного фото шанс понравиться не дотягивает до {settings['strict']}%. "
-                        "Найдите новые («🔎 Искать сейчас») или сдвиньте строгость влево.")
+                        "Найдите новые («Искать сейчас») или сдвиньте строгость влево.")
             return {"items": out, "next": at + TOP_SHOW if (picked or every) and len(out) == TOP_SHOW and kind == "top" else None,
                     "weak": 0, "waiting": 0, "floor": floor, "note": note, "sieve": self.top_sieve, "strict": settings["strict"], "variety": settings["variety"],
                     **({"bands": self.top_bands, "first": "🏆 Топ-48", "orders": ["best", "low"]}
@@ -9126,7 +9145,7 @@ class Panel:
             if len(out) >= 12:
                 break
         return {"items": out, "msg": "" if out else
-                "Сомнительных оценок нет. Новые появятся после полного обучения («🧠 Обучить»)."}
+                "Сомнительных оценок нет. Новые появятся после полного обучения («Обучить»)."}
 
     def flip(self, data):
         """Исправить свою оценку на противоположную; второе нажатие возвращает прежнюю."""
@@ -9450,7 +9469,8 @@ class Panel:
                     + (f"\n{day}" if today else "\nСегодня ещё не качал."))
         else:
             text = ""
-        return {"text": text, "share": min(1.0, numbers["saved"] / numbers["target"]) if running and numbers.get("target") else None,
+        return {"text": text, "nums": {"rate": round(numbers["rate"]) if running and numbers else None, "day": done, "good": good, "seen": seen},
+                "share": min(1.0, numbers["saved"] / numbers["target"]) if running and numbers.get("target") else None,
                 "past": [f"{day_time(r['start'])}, {how_long(r['end'] - r['start'])}: скачано {r['saved']}"
                          + (f", отсеяно {r['refused']}" if r.get("refused") else "")
                          + (", оборвался" if r.get("cut") else f", {r['stopped']}" if r.get("stopped") else "")
@@ -9482,7 +9502,7 @@ class Panel:
         """Почему сбор не быстрее: на что уходит время, что встречается, какие сайты тормозят и что с этим делать."""
         live = numbers["live"]
         if live.get("full"):
-            return "\n\n⛔ В телефоне меньше 2 ГБ свободно: сбор остановлен. Освободите место: «🧹 Уборка папки» или удалите лишнее."
+            return "\n\n⛔ В телефоне меньше 2 ГБ свободно: сбор остановлен. Освободите место: «Уборка папки» или удалите лишнее."
         last = self.harvest_recent(live)
         if last is None:
             return ""
@@ -9713,7 +9733,7 @@ class Panel:
                 "running": names.get(self.job_act, self.job_act) if self.busy() else "",
                 "big": self.big_installed(), "waiting": waiting, "harvest": self.harvest_state(), "circle": self.circle_text(),
                 "smart": self.smart_info(), "night": self.night_info(), "taken": (self.app.store.get("take_done") or {}).get("ts", 0),
-                "tags_rev": self.tags_rev,
+                "tags_rev": self.tags_rev, "home": self.home_info(),
                 "tags": (self.tag_rows() if (data or {}).get("tags_rev") != self.tags_rev else None)}
 
     # ── очередь фото ──
@@ -9908,7 +9928,7 @@ class Panel:
                 # Раньше здесь молча начинался «новый круг», и уже показанные фото
                 # возвращались. Теперь фото не повторяются, пока вы сами не попросите.
                 msg = msg or ("Все подходящие фото уже показаны, повторов не будет. "
-                              "Нажмите «🔁 Новый круг», чтобы вернуть пропущенные, "
+                              "Нажмите «Новый круг», чтобы вернуть пропущенные, "
                               "или смените папку/порог.")
         while self.queue and not Path(self.queue[0]["path"]).is_file():
             self.queue.pop(0)                 # файл пропал: показываем следующий
@@ -9969,7 +9989,7 @@ class Panel:
                 if st.get("left") == 0:
                     msg = msg or (f"Все подходящие фото {where} уже показаны или оценены. "
                                   "Оцените неоценённые (🎓) — модель станет точнее — или нажмите "
-                                  "«🔁 Новый круг».")
+                                  "«Новый круг».")
                 elif st.get("max") is not None and not self.best_auto:
                     msg = msg or (f"Нет фото {where} с прогнозом от {self.min_score:.1f}/10. "
                                   f"У оставшихся максимум {st['max']:.1f}/10 "
@@ -10255,7 +10275,7 @@ class Panel:
         if not model:
             add("bad", "Модель", "ещё не обучена", "Оцените хотя бы 30 фото (и 👍, и 👎): первую модель панель обучит сама.")
         elif model.get("rev", 0) < MODEL_REV:
-            add("warn", "Модель", "обучена прошлой версией программы", "Нажмите «🧠 Обучить» или включите автопилот: он переучит сам.")
+            add("warn", "Модель", "обучена прошлой версией программы", "Нажмите «Обучить» или включите автопилот: он переучит сам.")
         else:
             pairs = metrics.get("pairs", 0)
             add("ok" if pairs >= FLOOR_PAIRS else "warn", "Модель", f"угадывает {pairs:.0%} пар, оценок {total}",
@@ -10265,7 +10285,7 @@ class Panel:
         if total >= 100:
             share = bad / total
             add("ok" if share >= 0.15 else "warn", "Дизлайки", f"{share:.0%} оценок",
-                "" if share >= 0.15 else "Мало 👎: модель плохо знает, что вам не нравится. Делайте «🎓 Урок» и «🎯 Спорные».")
+                "" if share >= 0.15 else "Мало 👎: модель плохо знает, что вам не нравится. Делайте «Урок» и «🎯 Спорные».")
         seen = one("SELECT COUNT(DISTINCT r.dhash) FROM ratings r WHERE r.dhash IN (SELECT dhash FROM phone_vectors WHERE length(vec)>0 "
                    "UNION SELECT dhash FROM whole_vectors WHERE length(vec)>0) "
                    "OR r.dhash IN (SELECT dhash FROM photo_vectors WHERE length(vec)>0)")
@@ -10276,10 +10296,10 @@ class Panel:
             add("ok" if model.get("emb") or model.get("emb2") else "warn", "Нейросеть",
                 f"посмотрела {seen} из {total} оценённых" + ("" if model.get("emb") or model.get("emb2") else ", в прогнозе пока не участвует"),
                 "" if model.get("emb") or model.get("emb2") else
-                ("Включите автопилот или «🌙 Ночная учёба»: досмотрит и переобучится." if seen < need else "Нажмите «🧠 Обучить»."))
+                ("Включите автопилот или «Ночная учёба»: досмотрит и переобучится." if seen < need else "Нажмите «Обучить»."))
         conf, wait = self.judge_conf(folder), False
         if not settings["gate"]:
-            add("warn", "Отбор до скачивания", "выключен", "В «⚙ Настройки поиска» поставьте «Скачивать только фото с баллом от»: 6.")
+            add("warn", "Отбор до скачивания", "выключен", "В «Настройки поиска» поставьте «Скачивать с баллом от»: 6.")
         elif conf is None:
             add("warn", "Отбор до скачивания", "пока не включится: модель слабая или нейросеть недоступна", "Сначала исправьте строки выше.")
         else:
@@ -10300,7 +10320,7 @@ class Panel:
                 add("bad", "Отбор до скачивания", test["error"], "Пришлите мне этот текст. Без отбора сборщик качает всё подряд.")
         links = settings["links"].count("http") or len(self.tag_list) or len(self.favourite_links())
         add("ok" if links else "bad", "Где искать", f"ссылок и тегов: {links}" if links else "ссылок нет",
-            "" if links else "Вставьте ссылки в «⚙ Настройки поиска».")
+            "" if links else "Вставьте ссылки в разделе «Сайты».")
         try:
             live = json.loads((folder / "harvest_live.json").read_text(encoding="utf-8"))
             sites = live.get("sites") or {}
@@ -10312,7 +10332,7 @@ class Panel:
             add("ok" if saved else "warn", "Последний сбор", f"новых фото: {saved}" + (f"; ничего не дали: {', '.join(empty[:5])}" if empty else ""),
                 "Замените эти ссылки другими тегами или сайтами." if empty and live.get("done") else "")
         on = self.smart_on and state.get("pilot")
-        add("ok" if on else "warn", "Автопилот", "включён" if on else "выключен", "" if on else "Нажмите «🤖 Автопилот».")
+        add("ok" if on else "warn", "Автопилот", "включён" if on else "выключен", "" if on else "Нажмите «Автопилот».")
         free = self.smart_free_gb()
         add("ok" if free >= SMART_FREE_GB else "bad", "Место", f"свободно {free:.0f} ГБ",
             "" if free >= SMART_FREE_GB else f"Нужно хотя бы {SMART_FREE_GB} ГБ: проверьте «🗑 Отсев» и удалите папку «{SWEEP_DIR}».")
@@ -10486,11 +10506,11 @@ class Panel:
         full = full_runs(self.app.store)
         if total < 30 or pos < 5 or neg < 5:
             return {"step": 1, "title": "Шаг 1 · Первые оценки",
-                    "text": f"Оцените ещё фото в «🎓 Оценивать» (сейчас {total}, нужно хотя бы 30, "
+                    "text": f"Оцените ещё фото в «Оценивать по одному» (сейчас {total}, нужно хотя бы 30, "
                             "и лайки, и дизлайки).", "done": min(total, 30), "of": 30}
         if not self.model:
             return {"step": 2, "title": "Шаг 2 · Первое обучение",
-                    "text": "Нажмите «🚀 Автопилот»: модель обучится на ваших оценках.", "done": 0, "of": 1}
+                    "text": "Нажмите «Автопилот»: модель обучится на ваших оценках.", "done": 0, "of": 1}
         if counts["teach"] < COACH_TEACH:
             return {"step": 3, "title": "Шаг 3 · Оценивайте (🎓)",
                     "text": "Оценивайте неоценённые фото: спорные для модели — самые полезные. "
@@ -10498,10 +10518,10 @@ class Panel:
                     "done": counts["teach"], "of": COACH_TEACH}
         if counts["best"] < COACH_BEST:
             return {"step": 4, "title": "Шаг 4 · Проверьте лучшие (⭐)",
-                    "text": "Откройте «⭐ Лучшие фото» и поправьте модель: ошибки ставьте 0–3, "
+                    "text": "Откройте «Лучшие фото» и поправьте модель: ошибки ставьте 0–3, "
                             "удачные 8–10.", "done": counts["best"], "of": COACH_BEST}
-        text = ("Цикл готов (оценки не сбрасываются, пока вы сами не нажмёте «🧠 Обучить»). Откройте «⚙ Дополнительно» → «🧠 Обучить» (полное, лучше на зарядке), "
-                "затем «🤖 Самообучение» (оно оставит изменения, только если улучшат проверку).")
+        text = ("Цикл готов (оценки не сбрасываются, пока вы сами не нажмёте «Обучить»). Откройте «Ещё» → «Ручные инструменты» → «Обучить» (полное, лучше на зарядке), "
+                "затем «Самообучение» (оно оставит изменения, только если улучшат проверку).")
         if len(full) >= 2:
             delta = round((full[-1]["pairs"] - full[-2]["pairs"]) * 100)
             text += (f" Последнее полное обучение: {delta:+d} п.п." if delta

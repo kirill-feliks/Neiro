@@ -2031,6 +2031,8 @@ class SafetyInfrastructureTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
         ids = re.findall(r'id="([^"]+)"', APP.PANEL)
         self.assertEqual(len(ids), len(set(ids)), "повторяющиеся id в панели")
+        made = set(re.findall(r"\.id='([a-z_]+)'", script)) | {"f_weak"}         # эти элементы создаёт сам скрипт
+        self.assertEqual(set(re.findall(r"\$\('([a-z_]+)'\)", script)) - set(ids) - made, set(), "скрипт ищет то, чего нет на странице")
 
 
 # ───────────────────────────── настоящий HTTP ──────────────────────────────
@@ -3194,6 +3196,9 @@ class SmartModeTests(unittest.TestCase):
         train_on_gallery(self.app, 14)
         self.args = SimpleNamespace(db=str(self.app.db_path), threshold=7.0, workers=2, liked_from=None, port=0)
         self.panel = APP.Panel(self.app, self.args)
+        patcher = mock.patch.object(APP, "NIGHT_HOURS", ())          # сама ночь не начнётся, в котором бы часу ни шли проверки
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.ran, self.harvests = [], []
         for name, fake in (("start", self.fake_start), ("harvest_running", lambda: False),
                            ("harvest_start", self.fake_harvest), ("smart_free_gb", lambda: 50.0)):
@@ -3262,7 +3267,7 @@ class SmartModeTests(unittest.TestCase):
 
     def test_low_disk_and_missing_tags_pause_harvest_with_a_reason(self):
         self.panel.smart_toggle({})
-        self.assertIn("Найти теги", self.panel.smart_info()["text"])
+        self.assertIn("Выбрать теги списком", self.panel.smart_info()["text"])
         self.panel.tag_list = [{"name": "a", "url": "https://a.example/tag/a"}]
         with mock.patch.object(self.panel, "smart_free_gb", return_value=1.0):
             self.spin(1)
@@ -3309,7 +3314,7 @@ class SmartModeTests(unittest.TestCase):
     def test_bad_settings_are_clamped_and_running_search_is_not_doubled(self):
         self.panel.smart_config({"count": "abc", "tags": 999, "hours": -4, "speed": "warp"})
         self.assertEqual(self.panel.smart_settings(),
-                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0, "bulk": 1})
+                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0, "bulk": 1, "night": 1})
         with mock.patch.object(self.panel, "harvest_running", return_value=True):
             self.assertIn("уже идёт", self.panel.smart_config({"go": True})["msg"])
         self.assertEqual(self.harvests, [])
@@ -3548,6 +3553,56 @@ class SmartModeTests(unittest.TestCase):
             self.spin(2)
         self.assertEqual((store.get("model")["stamp"], kept["stamp"]), (evening["stamp"],) * 2)
         self.assertIn("оставил вечернюю", self.panel.night_info()["text"])
+
+    def test_autopilot_starts_the_night_by_itself_while_the_phone_is_idle(self):
+        panel, store = self.panel, self.app.store
+        panel.start("scores")
+        now = time.time()
+        with mock.patch.object(APP, "NIGHT_HOURS", (time.localtime(now).tm_hour,)):
+            self.assertFalse(panel.night_due(now))                # автопилот выключен
+            panel.smart_on = True
+            panel.smart_set(pilot=True)
+            self.assertTrue(panel.night_due(now))
+            panel.last_user = now - 60
+            self.assertFalse(panel.night_due(now))                # телефоном пользуются
+            panel.last_user = 0
+            panel.smart_settings({"night": 0})
+            self.assertFalse(panel.night_due(now))
+            panel.smart_settings({"night": 1})
+            panel.smart_tick()
+            self.assertTrue(panel.night_info()["on"])
+            panel.night_toggle({})
+            self.assertFalse(panel.night_due(now + 60))           # остановили вручную: этой ночью больше не начинает
+        self.assertTrue(panel.smart_on)
+        self.assertFalse(panel.night_due(now + 86400))            # не те часы
+
+    def test_home_screen_offers_one_useful_step(self):
+        panel, store = self.panel, self.app.store
+
+        def step():
+            panel._home_cache = (0.0, {})
+            return panel.status()["home"]["next"]["open"]
+        with store.db:
+            kept = store.db.execute("SELECT * FROM ratings").fetchall()
+        self.assertEqual(step(), "grid_btn")                      # оценок меньше 30
+        with store.db as db:
+            for n in range(40):
+                db.execute("INSERT INTO ratings(fkey,dhash,path,score,feats,session,ts,pred,origin,ver) VALUES(?,?,?,?,?,1,?,5,'manual',?)",
+                           (f"x{n}", f"{n + 1:016x}", "", 9.0 if n % 2 else 1.0, b"", 100.0, APP.FEATURE_VERSION))
+        self.assertGreater(len(kept), 0)
+        self.assertEqual(step(), "p_btn")
+        panel.smart_on = True
+        panel.smart_set(pilot=True)
+        self.assertEqual(step(), "nav_sites")
+        panel.smart_settings({"links": "https://a.example/tag/x/"})
+        self.assertEqual(step(), "l_open")
+        store.put("lessons", [{"ts": time.time(), "top": [1, 2], "new": [0, 1]}])
+        self.assertEqual(step(), "live_open")
+        with mock.patch.object(panel, "fresh_good", return_value=(40, 15)):
+            self.assertEqual(step(), "t_open")
+            self.assertIn("15", panel.status()["home"]["next"]["text"])
+        ids = set(re.findall(r'id="([^"]+)"', APP.PANEL))
+        self.assertLessEqual({"grid_btn", "p_btn", "nav_sites", "l_open", "live_open", "t_open"}, ids)
 
     def test_night_does_not_go_back_to_a_model_checked_the_old_way(self):
         store = self.app.store
@@ -4262,7 +4317,7 @@ class SmartModeTests(unittest.TestCase):
 
     def test_top_card_counts_the_running_harvest_and_the_whole_day(self):
         panel, store = self.panel, self.app.store
-        self.assertEqual(panel.harvest_state()["card"], {"text": "", "share": None, "past": []})
+        self.assertEqual(panel.harvest_state()["card"], {"text": "", "nums": {"rate": None, "day": 0, "good": 0, "seen": 0}, "share": None, "past": []})
         for i in range(4):
             make_photo(self.root / "Harvest" / "a" / f"n{i}.jpg", 0.9, 7000 + i)
         self.fake_start("scan")
