@@ -3900,6 +3900,100 @@ class SmartModeTests(unittest.TestCase):
         panel.night_toggle({})
         self.assertFalse(finish(300))                                  # днём по расписанию
 
+    def finished(self, saved, started=None, **more):
+        """Сбор закончился с таким итогом, панель это заметила."""
+        live = {"started": started or time.time() - 600, "target": 300, "done": True,
+                "sites": {"a": {"saved": saved, "looked": 90, "refused": 30}}}
+        with self.running(live, **more):
+            pass
+        return self.panel.harvest_state()
+
+    def test_autopilot_harvests_one_after_another_while_there_is_something_new(self):
+        panel = self.panel
+        panel.smart_on = True
+        rests = lambda: round((panel.smart_get()["harvest_next"] - time.time()) / 60)
+        later = lambda: panel.smart_set(harvest_next=time.time() + 9 * 3600)
+        later()
+        self.finished(200)
+        self.assertEqual(rests(), 540)                                 # умный режим без автопилота: по расписанию
+        panel.smart_set(pilot=True)
+        plan = []
+        for saved in (200, 3, 150, 2, 1, 2, 200):
+            later()
+            self.finished(saved, time.time() - 600 - len(plan))
+            plan.append(rests())
+        self.assertEqual(plan, [5, 5, 5, 5, 540, 540, 5])              # новое кончилось: ждём, появилось: снова подряд
+        later()
+        self.finished(200, stopped="остановлен вами")
+        self.assertEqual((rests(), panel.smart_get()["dry"]), (540, APP.NIGHT_DRY))      # остановили кнопкой: сразу не начинаем
+        self.finished(200, time.time() - 90, stopped="остановлен перед утренним обучением")
+        self.assertEqual(rests(), 0)                                   # а ночь кончилась: качаем дальше
+        self.assertIn("скачано 200, отсеяно 30, остановлен перед утренним обучением", panel.harvest_state()["card"]["past"][0])
+        with self.running({}):
+            self.assertIn("выключите автопилот", panel.harvest_stop())
+
+    def test_restarted_panel_does_not_make_the_autopilot_wait_for_hours(self):
+        store = self.app.store
+        for dry, pilot, minutes in ((0, True, 5), (2, True, 540), (0, False, 540)):
+            store.put("smart_on", True)
+            store.put("smart", {"pilot": pilot, "dry": dry, "harvest_next": time.time() + 9 * 3600})
+            again = APP.Panel(self.app, self.panel.args)
+            self.assertEqual(round((again.smart_get()["harvest_next"] - time.time()) / 60), minutes)
+
+    def test_top_card_counts_the_running_harvest_and_the_whole_day(self):
+        panel, store = self.panel, self.app.store
+        self.assertEqual(panel.harvest_state()["card"], {"text": "", "share": None, "past": []})
+        for i in range(4):
+            make_photo(self.root / "Harvest" / "a" / f"n{i}.jpg", 0.9, 7000 + i)
+        self.fake_start("scan")
+        paths = [r[0] for r in store.db.execute("SELECT path FROM photos WHERE path LIKE '%/Harvest/%'")]
+        panel.scores = {**dict.fromkeys(paths, (6.0, 0.1)), paths[0]: (9.1, 0.1)}
+        with mock.patch.object(APP.time, "time", lambda at=time.mktime((2026, 5, 4, 18, 30, 0, 0, 0, -1)): at):
+            now = APP.time.time()
+            with store.db:
+                store.db.execute("UPDATE photos SET mtime=? WHERE path LIKE '%/Harvest/%'", (now - 60,))
+            store.put("harvest_log", [{"start": now - 86400 * 3, "end": now - 86400 * 3 + 600, "saved": 500},
+                                      {"start": now - 7200, "end": now - 3600, "saved": 40, "refused": 7}])
+            live = {"started": now - 600, "target": 200, "sites": {"a": {"saved": 30, "looked": 80, "refused": 50}, "b": {"saved": 20}}}
+            with self.running(live):
+                card = panel.harvest_state()["card"]
+                self.assertEqual(card["share"], 0.25)
+                self.assertEqual(card["text"], "⬇ Качаю: 50 из 200 · 5 фото в минуту · осталось ≈30 мин\n"
+                                               "Модель посмотрела 80, не понравилось 50.\n"
+                                               "Начал сегодня в 18:20. Сегодня скачано: 90, из них модель даёт 8/10 и выше: 1.")
+                self.assertEqual(card["past"], ["сегодня в 16:30, ≈1 ч: скачано 40, отсеяно 7", "01.05 в 18:30, ≈10 мин: скачано 500"])
+            panel.harvest["proc"].poll = lambda: 0
+            with mock.patch.object(panel, "start"):
+                state = panel.harvest_state()
+            self.assertEqual(state["card"]["text"], "Сейчас не качаю. Последний сбор: сегодня в 18:30, скачано 50.\n"
+                                                    "Сегодня скачано: 90, из них модель даёт 8/10 и выше: 1.")
+            self.assertIn("оборвался", state["card"]["past"][0])        # парсер не дописал «готово»
+            self.assertNotIn("до цели", state["text"])
+            self.assertIn("закончился сегодня в 18:30: Скачано 50 из 200 · 5 фото/мин", panel.harvest_last)
+        with mock.patch.object(APP.time, "time", lambda at=now + 86400: at):
+            self.assertIn("Последний сбор: вчера в 18:30, скачано 50.\nСегодня ещё не качал.", panel.harvest_state()["card"]["text"])
+
+    def test_harvest_cut_by_a_dead_phone_is_counted_once(self):
+        live = Path(self.app.db_path).parent / "harvest_live.json"
+        began = time.time() - 900
+        live.write_text(json.dumps({"started": began, "pid": 999999999, "sites": {"a": {"saved": 12}}}), encoding="utf-8")
+        for _ in range(2):
+            runs = APP.Panel(self.app, self.panel.args).harvest_runs()
+        self.assertEqual([(r["start"], r["saved"], r.get("cut")) for r in runs], [(began, 12, True)])
+        live.write_text(json.dumps({"started": began + 5, "pid": os.getpid(), "sites": {}}), encoding="utf-8")
+        with mock.patch.object(APP._harvest_module(), "pid_alive", return_value=True):
+            self.assertEqual(len(APP.Panel(self.app, self.panel.args).harvest_runs()), 1)       # ещё идёт: рано
+        live.write_text("[1]", encoding="utf-8")
+        self.assertEqual(len(APP.Panel(self.app, self.panel.args).harvest_runs()), 1)
+
+    def test_old_circle_and_reports_do_not_look_like_news(self):
+        self.panel.circle_set(state="done", result="скопировано: 12", ts=time.time())
+        self.assertIn("скопировано: 12", self.panel.circle_text())
+        self.panel.circle_set(ts=time.time() - 3 * 86400)
+        self.assertEqual(self.panel.circle_text(), "")
+        self.panel.night_end({"smart": True}, "🌅 Ночь закончена.")
+        self.assertRegex(self.panel.night_info()["text"], r"^\(сегодня в \d\d:\d\d\) 🌅 Ночь закончена\.$")
+
     def test_morning_report_counts_good_new_photos(self):
         panel, store = self.panel, self.app.store
         last = store.db.execute("SELECT MAX(rowid) FROM photos").fetchone()[0]

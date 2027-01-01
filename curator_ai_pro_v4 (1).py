@@ -220,6 +220,13 @@ def how_long(seconds):
     return f"≈{minutes // 60} ч" + (f" {minutes % 60} мин" if minutes % 60 and minutes < 600 else "")
 
 
+def day_time(ts):
+    """Когда это было: «сегодня в 14:05», «вчера в 23:10», «31.12 в 09:00»."""
+    then, now = time.localtime(ts), time.localtime(time.time())
+    days = round((time.mktime((*now[:3], 12, 0, 0, 0, 0, -1)) - time.mktime((*then[:3], 12, 0, 0, 0, 0, -1))) / 86400)
+    return ({0: "сегодня", 1: "вчера"}.get(days) or time.strftime("%d.%m", then)) + time.strftime(" в %H:%M", then)
+
+
 def progress(done, total, started, label):
     if done % 250 == 0 or done == total or total < 250:
         set_status(f"{label}: {done} из {total}")
@@ -5811,6 +5818,10 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div id="source_label" style="color:#93a0bb">загрузка…</div></div>
 <div class="row one"><select id="focus"></select></div>
 <div class="card"><button id="p_btn" style="width:100%;margin-bottom:8px">🤖 Автопилот</button>
+<div id="h_now" style="display:none;background:#101a2c;border:1px solid #2b3652;border-radius:10px;padding:8px 10px;margin-bottom:8px;font-size:14px">
+<div id="h_bar" style="background:#1b2336;border-radius:6px;height:8px;margin:2px 0 6px"><div style="width:0;height:8px;border-radius:6px;background:#35d49a"></div></div>
+<div id="h_now_t" style="white-space:pre-line"></div>
+<details id="h_past" style="margin-top:4px;color:#93a0bb;font-size:13px"><summary>🕘 Прошлые сборы</summary><div style="white-space:pre-line"></div></details></div>
 <div class="row"><button id="n_btn">🌙 Ночная учёба</button>
 <select id="n_hour" aria-label="До какого часа"><option value="0">проверка, 20 минут</option><option value="5">до 5:00</option><option value="6">до 6:00</option><option value="7" selected>до 7:00</option><option value="8">до 8:00</option><option value="9">до 9:00</option><option value="10">до 10:00</option></select></div>
 <div id="n_text" style="font-size:14px;color:#9be7a5;margin:6px 2px;white-space:pre-line"></div>
@@ -5823,7 +5834,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="row"><label>Скорость<select id="s_speed"><option value="polite">🐢 Вежливо</option><option value="fast">🚀 Быстро</option><option value="max">⚡ Максимум</option></select></label>
 <label>Фото с каждой ссылки<input class="sin" id="s_count" type="number" min="1" max="50000"></label>
 <label>Тегов за поиск<input class="sin" id="s_tags" type="number" min="1" max="60"></label>
-<label>Автопоиск раз в, часов<input class="sin" id="s_hours" type="number" min="1" max="168"></label>
+<label>Пауза автопоиска, часов (автопилот качает подряд, а ждёт, только когда новое кончилось)<input class="sin" id="s_hours" type="number" min="1" max="168"></label>
 <label>Всего фото за поиск (0: не ограничивать)<input class="sin" id="s_total" type="number" min="0" max="50000"></label>
 <label>Скачивать только фото с баллом от (0: качать всё)<input class="sin" id="s_gate" type="number" min="0" max="9"></label>
 <label>Мусор: убирать новые фото с баллом ниже (0: не убирать)<input class="sin" id="s_floor" type="number" min="0" max="7"></label></div>
@@ -6056,6 +6067,8 @@ async function poll(){
  if(!statusBusy){statusBusy=true;
   try{const d=await api('/status',{tags_rev:tagsRev});if(d.tags){renderTags(d.tags)}if(typeof d.tags_rev==='number')tagsRev=d.tags_rev;
    $('h_state').textContent=d.harvest&&d.harvest.text?(d.harvest.running?'🌐 ':'')+d.harvest.text:'';
+   if(d.harvest&&d.harvest.card){const c=d.harvest.card;$('h_now').style.display=c.text?'block':'none';$('h_now_t').textContent=c.text;$('h_bar').style.display=c.share===null?'none':'block';
+    $('h_bar').firstChild.style.width=Math.round(100*(c.share||0))+'%';$('h_past').style.display=c.past.length?'block':'none';$('h_past').lastChild.textContent=c.past.join('\\n')}
    $('c_state').textContent=d.circle||'';
    if(d.night){$('n_btn').textContent=d.night.on?'🌙 Остановить ночь':'🌙 Ночная учёба';$('n_btn').className=d.night.on?'yes on':'';$('n_hour').disabled=d.night.on;$('n_text').textContent=d.night.text}
    if(d.smart){$('p_btn').textContent='🤖 Автопилот: '+(d.smart.pilot?'ВКЛ':'ВЫКЛ, нажмите');$('p_btn').className=d.smart.pilot?'yes on':''}
@@ -6305,12 +6318,12 @@ async function freshGo(first,keep){if(freshBusy||freshNext===null)return;freshBu
   r.items.forEach(x=>{const d=document.createElement('div'),im=document.createElement('img'),i=document.createElement('i'),p=document.createElement('p');im.loading='lazy';im.src='/img?t='+T+'&id='+x.id+'&s=360';
    im.onclick=()=>{$('zoom').firstChild.src='/img?t='+T+'&id='+x.id;$('zoom').style.display='block'};if(x.saved)d.dataset.saved=1;d.dataset.id=x.id;i.textContent=(x.saved?'💾 ':'')+(x.kind==='refused'?(x.whole?'📂 галерея, не скачана · ':'не скачано · '):x.kind==='swept'?'🗑 отсев · ':'')+(x.score!==null?'модель: '+x.score:x.mine?'оценено вами':'ещё без балла');
    const mark=m=>[...p.children].forEach(b=>b.classList.toggle('me',b.dataset.f===m));
-   if(freshKind==='auto'||freshKind==='topdir'){const b=document.createElement('b');b.textContent='✖';b.title='Убрать из папки без дизлайка';b.onclick=async()=>{try{const a=await api('/kept',{id:x.id});d.classList.toggle('gone',a.gone);$('f_info').textContent=a.msg}catch(e){$('f_info').textContent='Ошибка связи. Нажмите ещё раз.'}};p.appendChild(b)}
+   if(freshKind==='auto'||freshKind==='topdir'){const b=document.createElement('b'),word=()=>{b.textContent=d.classList.contains('gone')?'вернуть':'убрать'};b.style.cssText='font-size:12px;opacity:.85;padding:13px 0';b.title='Убрать из папки без дизлайка';word();b.onclick=async()=>{try{const a=await api('/kept',{id:x.id});d.classList.toggle('gone',a.gone);word();$('f_info').textContent=a.msg}catch(e){$('f_info').textContent='Ошибка связи. Нажмите ещё раз.'}};p.appendChild(b)}
    for(const k in freshMarks){if(x.kind==='refused'&&k==='mid')continue;const b=document.createElement('b');b.dataset.f=k;b.textContent=freshMarks[k];b.onclick=async()=>{try{if(x.kind==='refused'&&k!=='bad'){await lowGrab(x,k,d,mark);return}const a=await api('/recentrate',{id:x.id,answer:k});mark(a.mine);freshLeave(d,a.mine);if(a.msg)$('f_info').textContent=a.msg}catch(e){$('f_info').textContent='Ошибка связи. Нажмите ещё раз.'}};p.appendChild(b)}
    mark(x.mine);d.append(im,i,originDraw(x,(k,v)=>{const kind=freshSieve()?freshKind:'top';freshF={...sieveNew(),[k]:v};freshOpen(kind)}),p);$('f_cells').appendChild(d)});
   if(first)$('f_info').textContent=r.items.length?'Свежие сверху. 🔥 лучше лайка, 👍 нравится, 👌 нормально, 👎 нет. Оценённое исчезает через 2 секунды; ещё раз по той же кнопке: отменить.':r.note||(freshKind?'Отсев пуст.':'Новых фото пока нет.');
   if(first&&freshKind==='low'&&r.items.length)$('f_info').textContent='Модель дала им мало, но ошибается и она. Лучшие сверху. 🔥 или 👍: «не скачано» скачается само, модель запомнит ошибку. 👎: согласны с ней.';
-  if(first&&(freshKind==='auto'||freshKind==='topdir')){$('f_rest').style.display=r.items.length?'block':'none';if(r.items.length)$('f_info').textContent='Папка '+r.folder+', фото: '+r.total+'. Слабые сверху. ✖ убрать, 👎 убрать и запомнить, 🔥 👍 оставить и научить модель.'}
+  if(first&&(freshKind==='auto'||freshKind==='topdir')){$('f_rest').style.display=r.items.length?'block':'none';if(r.items.length)$('f_info').textContent='Папка '+r.folder+', фото: '+r.total+'. Слабые сверху. «Убрать»: только из папки, на вкус не влияет. 👎: убрать и запомнить, что не нравится. 🔥 👍: оставить и научить модель.'}
   if(first&&freshKind==='top')$('f_info').textContent=r.items.length?'Лучшее из всей галереи, что вы ещё не оценили. Оцените и сохраните: оценённые исчезают, за ними придут следующие.':r.note||'Топа пока нет: нужен рейтинг. Нажмите «🧠 Обучить» или дождитесь умного режима.';
   if(first&&freshKind==='picked')$('f_info').textContent=r.items.length?'Последний отбор, лучшие сверху. Файлы лежат в папке NEIRO_Best/Авто. Ваши 🔥 👍 👎 учат модель, 👎 уберёт фото из папки.':'Здесь пусто: нажмите «🏆 Отобрать лучшие фото».';
   if(first&&freshKind==='doubt')$('f_info').textContent=r.items.length?'Модель сомневается: шанс около 50%. Одна оценка здесь учит больше, чем в топе.':r.note||'Нужен рейтинг: сначала обучите модель.';
@@ -6480,7 +6493,7 @@ class Panel:
         self.seen_best = set()
         self.min_score = max(0.0, min(10.0, float(app.store.get("panel_min_score", 8.0))))
         self.top_total, self.top_flow = 0, iter(())        # сколько фото прошло в «Топ» при последнем показе и ещё не показанные
-        self._site_cache, self._sieve_cache = (0.0, {}, None), (None, 0.0, None)
+        self._site_cache, self._sieve_cache, self._good_cache = (0.0, {}, None), (None, 0.0, None), (None, 0.0, 0)
         score_data = app.store.get("scores") or {}
         self.scores = (score_data.get("s", {}) if self.model and
                        score_data.get("stamp") == self.model.d.get("stamp")
@@ -6500,6 +6513,10 @@ class Panel:
         self._tag_cache = None
         self.grid_items, self.grid_serial, self.grid_done = {}, 1000000, []
         self.smart_on, self.smart_note = bool(app.store.get("smart_on", False)), ""
+        self.harvest_missed()
+        state = self.smart_get()
+        if self.smart_on and state.get("pilot") and state.get("dry", 0) < NIGHT_DRY:      # новое ещё есть: после перезапуска не ждём часами
+            self.smart_set(harvest_next=min(state.get("harvest_next", 0), time.time() + NIGHT_REST))
         self.last_user, self.best_items = 0.0, {}
         self.saved_items = {}                 # сетка «Скачанные»
         self.recent_items = {}                # сетка «Новые фото»
@@ -6713,6 +6730,7 @@ class Panel:
         log_path = folder / "logs" / "harvest.log"
         live_path = folder / "harvest_live.json"
         self.harvest_last, self.thumbs_proc = "", None      # новый сбор: старые итоги не показываем
+        self.harvest_missed()
         try:
             live_path.unlink()
         except OSError:
@@ -6837,6 +6855,8 @@ class Panel:
     def circle_text(self):
         data = self.circle_get()
         state = data.get("state")
+        if state in ("colab", "done") and time.time() - data.get("ts", time.time()) > 2 * 86400:
+            return ""                             # давний круг: не путаем его с тем, что идёт сейчас
         if state == "harvest":
             return "🔁 Круг: идёт сбор и подготовка (скан, рейтинг, архив для Colab)…"
         if state == "colab":
@@ -6890,13 +6910,13 @@ class Panel:
     # ── «Автопилот»: умный режим + раз в день лучшие новые фото сами ложатся в отдельную папку ──
     def pilot_toggle(self, data):
         on = not (self.smart_on and self.smart_get().get("pilot"))
-        self.smart_set(pilot=on)
+        self.smart_set(pilot=on, dry=0)
         if on != self.smart_on:
             self.smart_toggle(data)
         if not on:
             return "Автопилот выключен. Отобранные фото остались в папке."
         ready = "http" in self.smart_settings()["links"] or self.tag_list or self.favourite_links()
-        return ("🤖 Автопилот включён: ищу, качаю, оцениваю, учусь и раз в день отбираю лучшие новые фото. "
+        return ("🤖 Автопилот включён: ищу, качаю подряд, пока есть новое, оцениваю, учусь и раз в день отбираю лучшие новые фото. "
                 + ("Держите телефон на зарядке и Wi-Fi, Termux не закрывайте." if ready else
                    "⚠ Вставьте ссылки на теги или сайты в поле ниже: без них мне негде искать."))
 
@@ -7351,7 +7371,7 @@ class Panel:
 
     def night_end(self, night, report=""):
         self.app.store.put("night", {})
-        self.app.store.put("night_report", report)
+        self.app.store.put("night_report", report and f"({day_time(time.time())}) {report}")
         self.app.store.put("night_model", None)
         self.smart_on, self.autotrain_on = bool(night.get("smart")), bool(night.get("auto", True))
         self.app.store.put("smart_on", self.smart_on)
@@ -7374,7 +7394,7 @@ class Panel:
             if now < night["until"] - night.get("finish", NIGHT_FINISH) and not looked:
                 return False
             if self.harvest_running():
-                self.harvest_stop()               # скачанное сохраняется
+                self.harvest_stop("остановлен перед утренним обучением")      # скачанное сохраняется
                 return True                       # и до обучения попадёт в панель: сначала сканирование
             if not idle:
                 return True                       # порция закончится, и начнём обучение
@@ -8499,12 +8519,14 @@ class Panel:
             "Не скопировано: " + "; ".join(failed[:3]) if failed else "", page.get("msg", "")) if x)
         return page
 
-    def harvest_stop(self):
+    def harvest_stop(self, who="остановлен вами"):
         if self.harvest_running():
-            self.harvest["stopped"] = True        # ночью сам заново не начнётся
+            self.harvest["stopped"] = who         # ночью сам заново не начнётся
             self.harvest["proc"].terminate()
             self._kill_stray_harvesters()
-            return "Сбор остановлен. Уже скачанное сохранено."
+            return "Сбор остановлен. Уже скачанное сохранено." + (
+                f" Сам начну снова через {self.smart_settings()['hours']} ч; чтобы не качал совсем, выключите автопилот."
+                if self.smart_on and self.smart_get().get("pilot") else "")
         if self._kill_stray_harvesters():
             return "Остановил сбор, оставшийся от прошлого запуска панели. Уже скачанное сохранено."
         return "Сбор сейчас не идёт."
@@ -8568,10 +8590,11 @@ class Panel:
         """Статус сбора; по окончании сам запускает скан, чтобы новая папка появилась в списке."""
         if not self.harvest and not self.harvest_running():   # подхватить сбор прошлой панели
             text = " ".join(x for x in (self.harvest_last, self.thumbs_state()) if x)
-            return {"running": False, "text": text}
+            return {"running": False, "text": text, "card": self.harvest_card({}, False)}
         if self.harvest_running():
-            live = self.harvest_live()
-            return {"running": True, "text": live or self.harvest_tail() or "запускаю…"}
+            live, tags = self.harvest_live(), self.harvest.get("kind") == "tags"
+            return {"running": True, "text": live or self.harvest_tail() or "запускаю…",
+                    "card": self.harvest_card(self.harvest.get("numbers") or {} if live else {}, not tags)}
         code = self.harvest["proc"].returncode
         summary = self.harvest_live()
         tail = self.harvest_tail()
@@ -8585,20 +8608,20 @@ class Panel:
                 self.tag_list = []
             text = (f"Найдено тегов: {len(self.tag_list)}. Отметьте нужные и нажмите «Собрать выбранные»."
                     if self.tag_list else "Теги не найдены: " + (tail or "страница не отдала ссылки на теги."))
-            return {"running": False, "text": text}
+            return {"running": False, "text": text, "card": self.harvest_card({}, False)}
         after = self.harvest.get("after", False)
         self.harvest_note(self.harvest_read(), time.time())
         self.harvest = None
         self.done = ("✅ Сбор фото завершён. " if code == 0 else "⚠ Сбор фото завершился с ошибкой. ") + \
                     (summary or tail) + " Ищу новые фото в галерее…"
-        self.harvest_last = ("Последний сбор: " + (summary or tail)) if (summary or tail) else ""
+        self.harvest_last = (f"Последний сбор, закончился {day_time(time.time())}: " + (summary or tail)) if (summary or tail) else ""
         if self.circle_get().get("state") == "harvest":
             self.circle_set(state="colab")
         self.start("scan")
         if after:
             self.after_harvest = True             # после скана: рейтинг + архив миниатюр для Colab
             self.start("scores")
-        return {"running": False, "text": self.done}
+        return {"running": False, "text": self.done, "card": self.harvest_card({}, False)}
 
     def thumbs_state(self):
         proc = self.thumbs_proc
@@ -8637,25 +8660,31 @@ class Panel:
         return True
 
     def harvest_note(self, live, now):
-        """Сбор закончился: записать итог для отчёта; ночью сразу назначить следующий, пока есть что собирать."""
+        """Сбор закончился: записать итог; ночью и у автопилота сразу назначить следующий, пока есть что собирать."""
         rows = list(live.get("sites", {}).values())
         total = lambda *keys: sum(row.get(key, 0) for row in rows for key in keys)
-        if live.get("started"):
-            log = self.app.store.get("harvest_log") or []
-            log.append({"start": live["started"], "end": now, "saved": total("saved"), "looked": total("looked"),
-                        "refused": total("refused"), "known": total("skipped", "duplicates"), "asked": live.get("asked", 0),
-                        "busy": (live.get("judge") or [0])[0] / ((live.get("judge") or [1])[3:] or [1])[0]})
-            self.app.store.put("harvest_log", log[-60:])
-        night = self.night()
-        if night.get("stage") == "look" and self.smart_on and not self.harvest.get("stopped"):
-            enough = total("saved") >= max(20, 0.1 * (live.get("target") or 0))
-            # сайт просил подождать или пропала связь: это не «новое кончилось», попробуем позже
-            trouble = not enough and (live.get("asked", 0) >= 5 or total("errors") > max(10, total("saved")))
-            dry = 0 if enough else night.get("dry", 0) + (not trouble)
+        stopped = self.harvest.get("stopped")
+        self.harvest_log_add(live, now, stopped)
+        night, state = self.night(), self.smart_get()
+        at_night = night.get("stage") == "look"
+        if not self.smart_on or not (at_night or state.get("pilot")):
+            return
+        if stopped:                               # вы остановили: следующий через паузу из настроек; ночь: сразу после неё
+            if stopped == "остановлен вами":
+                self.smart_set(dry=NIGHT_DRY)
+            elif state.get("pilot"):
+                self.smart_set(harvest_next=now)
+            return
+        enough = total("saved") >= max(20, 0.1 * (live.get("target") or 0))
+        # сайт просил подождать или пропала связь: это не «новое кончилось», попробуем позже
+        trouble = not enough and (live.get("asked", 0) >= 5 or total("errors") > max(10, total("saved")))
+        dry = 0 if enough else (night if at_night else state).get("dry", 0) + (not trouble)
+        if at_night:
             self.app.store.put("night", {**night, "dry": dry})
-            if dry < NIGHT_DRY:
-                self.smart_set(harvest_next=min(self.smart_get().get("harvest_next", 0),
-                                                now + (6 if trouble else 1) * NIGHT_REST))
+        else:
+            self.smart_set(dry=dry)
+        if dry < NIGHT_DRY:
+            self.smart_set(harvest_next=min(state.get("harvest_next", 0), now + (6 if trouble else 1) * NIGHT_REST))
 
     def judge_load(self, live=None):
         """Нейросеть сборщика: (секунд на фото, доля времени в работе, фото сразу) или None, если данных мало."""
@@ -8673,16 +8702,13 @@ class Panel:
         load = self.judge_load()
         return load is None or load[1] >= 0.5
 
-    def harvest_live(self):
-        """Живая статистика сбора: всего, скорость, сколько осталось, по сайтам."""
+    def harvest_numbers(self):
+        """Живые числа сбора: скачано, цель, фото в минуту, сколько минут осталось."""
         live = self.harvest_read()
         if not live:
-            return ""
-        sites = live.get("sites", {})
-        saved = sum(v.get("saved", 0) for v in sites.values())
-        errors = sum(v.get("errors", 0) for v in sites.values())
-        dups = sum(v.get("duplicates", 0) for v in sites.values())
-        now = time.time()
+            return {}
+        rows, now = live.get("sites", {}).values(), time.time()
+        saved, looked, refused = (sum(row.get(key, 0) for row in rows) for key in ("saved", "looked", "refused"))
         samples = self.harvest.setdefault("samples", [])
         if self.harvest.get("run") != live.get("started") or (samples and saved < samples[-1][1]):
             samples.clear()                      # другой запуск / сброс счётчика: старые точки не смешиваем
@@ -8690,19 +8716,99 @@ class Panel:
         samples.append((now, saved))
         while len(samples) > 2 and now - samples[0][0] > 120:
             samples.pop(0)
-        rate = 0.0
-        if len(samples) >= 2 and samples[-1][0] - samples[0][0] >= 5:
+        rate, spent = 0.0, now - live.get("started", now)
+        over = self.harvest["proc"].poll() is not None
+        if len(samples) >= 2 and samples[-1][0] - samples[0][0] >= 5 and not over:
             rate = (samples[-1][1] - samples[0][1]) / (samples[-1][0] - samples[0][0]) * 60
-        elif now - live.get("started", now) > 5:
-            rate = saved / (now - live["started"]) * 60
-        rate = max(0.0, rate)
-        target = int(live.get("target") or 0)
+        elif spent > 5:
+            rate = saved / spent * 60            # в начале и в итоге: средняя за весь сбор
+        target, rate = int(live.get("target") or 0), max(0.0, rate)
+        return {"live": live, "saved": saved, "target": target, "rate": rate, "looked": looked, "refused": refused,
+                "minutes": (target - saved) / rate if rate > 0 and target > saved and not over else None}
+
+    def harvest_runs(self):
+        return [r for r in self.app.store.get("harvest_log") or [] if isinstance(r, dict) and r.get("start")]
+
+    def harvest_log_add(self, live, end, stopped=""):
+        """Записать сбор в журнал (один раз): из него утренний отчёт, счётчик за день и «Прошлые сборы»."""
+        runs = self.harvest_runs()
+        if not live.get("started") or any(r["start"] == live["started"] for r in runs):
+            return
+        rows = list(live.get("sites", {}).values())
+        total = lambda *keys: sum(row.get(key, 0) for row in rows for key in keys)
+        judge = (list(live.get("judge") or [0, 0, 0]) + [1])[:4]
+        runs.append({"start": live["started"], "end": end, "saved": total("saved"), "looked": total("looked"),
+                     "refused": total("refused"), "known": total("skipped", "duplicates"), "asked": live.get("asked", 0),
+                     "busy": judge[0] / (judge[3] or 1), **({} if live.get("done") or stopped else {"cut": True}),
+                     **({"stopped": stopped} if stopped else {})})
+        self.app.store.put("harvest_log", runs[-100:])
+
+    def harvest_missed(self):
+        """Телефон выключился посреди сбора или тот закончился без панели: записать его, чтобы счёт за день сошёлся."""
+        try:
+            path = Path(self.app.db_path).parent / "harvest_live.json"
+            live = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(live, dict) and not _harvest_module().pid_alive(live.get("pid") or 0):
+                self.harvest_log_add(live, path.stat().st_mtime)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            pass
+
+    def harvest_card(self, numbers, running):
+        """Строки под кнопкой автопилота: что качается сейчас и сколько скачано сегодня. И прошлые сборы с датами."""
+        runs, now = self.harvest_runs(), time.time()
+        midnight = time.mktime((*time.localtime(now)[:3], 0, 0, 0, 0, 0, -1))
+        today = [r for r in runs if r["end"] >= midnight]
+        done = sum(r["saved"] for r in today) + (numbers.get("saved", 0) if running else 0)
+        good = min(done, self.fresh_good(midnight)) if done else 0
+        day = f"Сегодня скачано: {done}" + (f", из них модель даёт 8/10 и выше: {good}" if good else "") + "."
+        if running and numbers:
+            left = numbers["minutes"]
+            text = (f"⬇ Качаю: {numbers['saved']}" + (f" из {numbers['target']}" if numbers["target"] else "")
+                    + (f" · {numbers['rate']:.0f} фото в минуту" if numbers["rate"] >= 0.5 else "") + (f" · осталось {how_long(left * 60)}" if left is not None else "")
+                    + (f"\nМодель посмотрела {numbers['looked']}, не понравилось {numbers['refused']}." if numbers["looked"] else "")
+                    + f"\nНачал {day_time(numbers['live'].get('started', now))}. {day}")
+        elif running:
+            text = "⏳ Сбор запускается: готовлю модель и открываю сайты…" + (f"\n{day}" if done else "")
+        elif runs:
+            last = runs[-1]
+            text = (f"Сейчас не качаю. Последний сбор: {day_time(last['end'])}, скачано {last['saved']}."
+                    + (f"\n{day}" if today else "\nСегодня ещё не качал."))
+        else:
+            text = ""
+        return {"text": text, "share": min(1.0, numbers["saved"] / numbers["target"]) if running and numbers.get("target") else None,
+                "past": [f"{day_time(r['start'])}, {how_long(r['end'] - r['start'])}: скачано {r['saved']}"
+                         + (f", отсеяно {r['refused']}" if r.get("refused") else "")
+                         + (", оборвался" if r.get("cut") else f", {r['stopped']}" if r.get("stopped") else "")
+                         for r in reversed(runs[-10:])]}
+
+    def fresh_good(self, since):
+        """Сколько скачанных с этого времени фото модель ставит на 8/10 и выше."""
+        if self._good_cache[0] != (since, self.scores_mark()) or time.time() - self._good_cache[1] > 60:
+            low, high = path_bounds(str(Path(self.app.source) / "Harvest") + "/")
+            found = self.app.store.db.execute("SELECT path FROM photos WHERE path>=? AND path<? AND mtime>=?", (low, high, since))
+            self._good_cache = ((since, self.scores_mark()), time.time(),
+                                sum(self.scores[r[0]][0] >= 7.5 for r in found if r[0] in self.scores))
+        return self._good_cache[2]
+
+    def scores_mark(self):
+        return id(self.scores), len(self.scores)
+
+    def harvest_live(self):
+        """Подробности сбора одной строкой: всего, скорость, сколько осталось, по сайтам."""
+        numbers = self.harvest_numbers()
+        if not numbers:
+            return ""
+        live, saved, target, rate = (numbers[key] for key in ("live", "saved", "target", "rate"))
+        self.harvest["numbers"] = numbers
+        sites = live.get("sites", {})
+        errors = sum(v.get("errors", 0) for v in sites.values())
+        dups = sum(v.get("duplicates", 0) for v in sites.values())
         text = f"Скачано {saved}"
         if target:
             text += f" из {target}"
         text += f" · {rate:.0f} фото/мин"
-        if rate > 0 and target > saved:
-            minutes = (target - saved) / rate
+        minutes = numbers["minutes"]
+        if minutes is not None:
             text += f" · до цели ≈{minutes:.0f} мин" if minutes < 120 else f" · до цели ≈{minutes / 60:.1f} ч"
         text += f" · дублей {dups} · ошибок {errors}"
         if live.get("slow"):
