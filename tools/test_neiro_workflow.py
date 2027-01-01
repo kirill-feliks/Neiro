@@ -2748,7 +2748,8 @@ class PhoneVectorTests(unittest.TestCase):
         APP.EMB_VECS.clear()
         APP.PHONE_VECS.clear()
         APP.CENTER_VECS.clear()
-        APP._EMB_COUNT[0] = APP._PHONE_COUNT[0] = -1
+        APP.DEEP_VECS.clear()
+        APP._EMB_COUNT[0] = APP._PHONE_COUNT[0] = APP._DEEP_COUNT[0] = -1
 
     def index(self, **kw):
         with silence():
@@ -3180,6 +3181,180 @@ class QuickLearningTests(unittest.TestCase):
         self.assertEqual([p["ts"] for p in APP.full_runs(self.store)], [4])
         self.assertIn("не значит, что она поглупела", APP.strict_note(self.store))
         self.assertEqual([APP.full_gap(n) for n in (100, 2000, 5000, 20000)], [60, 60, 150, 300])
+
+
+class DeepEyesTests(unittest.TestCase):
+    """Подробности из глубины сильной нейросети: просмотр, хранение, обучение, прежний судья для остальных фото."""
+
+    def setUp(self):
+        PhoneVectorTests.reset()
+        self.addCleanup(PhoneVectorTests.reset)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir, self.big = Path(tmp.name), APP._big_module()
+
+    def store(self, name="c.db"):
+        store = APP.Store(self.dir / name)
+        self.addCleanup(store.db.close)
+        return store
+
+    def test_installed_file_learns_details_without_a_new_download(self):
+        file, tail = self.dir / "v.onnx", self.big.DEEP_TAIL
+        file.write_bytes(b"x" * 50)
+        file.with_suffix(".speed.json").write_text('{"key": ["1.2", 8, 50, []], "threads": 4}')
+        self.big.deepen(file, 50)
+        self.assertEqual(file.read_bytes(), b"x" * 50 + tail)
+        self.assertEqual(json.loads(file.with_suffix(".speed.json").read_text())["key"][2], 50 + len(tail))      # скорость заново не меряем
+        self.big.deepen(file, 50)
+        self.assertEqual(file.read_bytes(), b"x" * 50 + tail)
+        file.write_bytes(b"x" * 50 + tail[:9])                # Android закрыл Termux посреди записи
+        self.big.deepen(file, 50)
+        self.assertEqual(file.read_bytes(), b"x" * 50 + tail)
+        for strange in (b"x" * 49, b"x" * 500):               # другой файл не трогаем
+            file.write_bytes(strange)
+            self.big.deepen(file, 50)
+            self.assertEqual(file.read_bytes(), strange)
+        self.assertEqual(self.big.DEEP_FILE.stat().st_size, 2 * self.big.DEEP * 1024)
+
+    def test_answer_is_the_same_vector_and_details_after_it(self):
+        import numpy as np
+        rnd, eye = np.random.default_rng(0), self.big.BigVision.__new__(self.big.BigVision)
+        vec, layer = rnd.normal(size=(1, 768)).astype(np.float32), rnd.normal(size=(257, 1, 1024)).astype(np.float32)
+        answers = [vec]
+        eye.np, eye.name, eye.session = np, "x", SimpleNamespace(run=lambda *_a: answers)
+        eye.deep = np.fromfile(self.big.DEEP_FILE, dtype=np.float16).reshape(256, 1024).T.astype(np.float32) * self.big.DEEP_GAIN
+        plain = eye.infer(None)
+        answers.append(layer)
+        both = eye.infer(None)
+        self.assertEqual((len(plain), len(both), both[:1536]), (1536, APP.DEEP_BYTES, plain))
+        short, deep = APP.split_strong(both)
+        self.assertEqual((short, APP.split_strong(plain)), (plain, (plain, b"")))
+        self.assertLess(np.linalg.norm(np.frombuffer(deep, dtype=np.float16)), self.big.DEEP_GAIN + 0.01)
+
+    def test_known_photos_are_seen_again_only_at_night(self):
+        root = self.dir / "JuicyVault"
+        make_gallery(root)
+        app = make_app(self.dir, root)
+        self.addCleanup(app.store.db.close)
+        scan_quietly(app)
+        train_on_gallery(app, 14)
+        job = SimpleNamespace(act="scores", folder=None, label=None, scope=None, count=None, threshold=0)
+        plain, eye = FakeBig(), FakeBig()
+        eye.deep, one = True, eye.encode
+        eye.encode = lambda path: one(path) + b"\x00\x3c" * 256
+        count = lambda table: app.store.db.execute(f"SELECT COUNT(*) FROM {table} WHERE length(vec)>0").fetchone()[0]
+        with silence():
+            APP.run_job(app, job)
+            seen = APP.big_vector_index(app, plain)[0]
+            self.assertEqual((count("photo_vectors"), count("deep_vectors")), (seen, 0))
+            self.assertEqual(APP.big_vector_index(app, eye), (0, 0, 0))              # днём телефон не занимаем
+            app.store.put("night", {"stage": "look"})
+            self.assertEqual(APP.big_vector_index(app, plain)[1:], (0, 0))           # файл без подробностей: пересматривать незачем
+            rated, rest = APP.deep_targets(app.store)
+            self.assertTrue(rated and rest)
+            APP.big_vector_index(app, eye)
+            self.assertEqual(eye.seen[:len(rated)], [paths[0] for paths in rated.values()])      # сначала то, на чём учимся
+            self.assertEqual(APP.big_vector_index(app, eye), (0, 0, 0))
+        self.assertEqual(APP.deep_targets(app.store), ({}, {}))
+        self.assertEqual(count("deep_vectors"), count("photo_vectors"))
+        APP.emb_vectors(app.store)
+        some = next(iter(APP.DEEP_VECS))
+        self.assertEqual((some in APP.EMB_DEEP, len(APP.EMB_DEEP[some]), len(APP.EMB_VECS[some])), (True, 1024, 768))
+        self.assertIsNone(APP.EMB_DEEP.get(5))
+
+    def taste(self, store, count=420, blind=40, hint=0.02):
+        """Вкус виден только в подробностях. У последних blind фото подробностей нет."""
+        import numpy as np
+        rnd = np.random.default_rng(4)
+        vec, deep = rnd.normal(size=(count, 768)), rnd.normal(size=(count, 256))
+        vec /= np.linalg.norm(vec, axis=1, keepdims=True)
+        taste = deep[:, :3].sum(1)
+        deep[:, :3] *= 6
+        deep *= 2.5 / np.linalg.norm(deep, axis=1, keepdims=True)
+        vec[:, 0] += hint * taste                             # в обычном векторе только слабый намёк
+        with store.db as db:
+            for n in range(count):
+                h = f"{n + 1:016x}"
+                db.execute("INSERT INTO photo_vectors VALUES(?,?,?)", (h, vec[n].astype(np.float16).tobytes(), self.big.MODEL_ID))
+                db.execute("INSERT INTO ratings(fkey,dhash,path,score,feats,session,ts,pred,origin,ver) VALUES(?,?,?,?,?,1,?,5,'manual',?)",
+                           (f"k{n}", h, f"/p/{n}.jpg", 9.0 if taste[n] > 0 else 1.0,
+                            APP.pack(rnd.normal(size=len(APP.NAMES)).tolist()), 100 + n, APP.FEATURE_VERSION))
+                if n < count - blind:
+                    db.execute("INSERT INTO deep_vectors VALUES(?,?,0)", (h, deep[n].astype(np.float16).tobytes()))
+        return taste
+
+    def test_model_moves_to_details_when_they_help_and_keeps_the_old_judge(self):
+        import numpy as np
+        store = self.store()
+        taste = self.taste(store)
+        with silence():
+            with mock.patch.object(APP, "deep_targets", lambda _s: ({n: [] for n in range(99)}, {})):
+                first = APP.train(store, verbose=False)       # оценённые ещё не досмотрены: учимся как раньше
+            self.assertFalse(store.get("deep") or (first.d.get("emb") or {}).get("deep"))
+            self.assertIn("установите сильную нейросеть", APP.deep_line(store))
+            store.put("model", {**first.d, "emb": first.d.get("emb") or self.old_judge(store)})
+            model = APP.train(store, verbose=False)
+        emb = model.d["emb"]
+        self.assertTrue(store.get("deep") and emb["deep"] and store.get("deep_check")["win"])
+        self.assertEqual((len(emb["w"]), len(emb["old"]["w"]), emb["n"]), (1024, 768, 380))
+        self.assertNotIn("old", emb["old"])
+        feats, hashes = [[0.0] * len(APP.NAMES)] * 420, list(range(1, 421))
+        APP.emb_vectors(store)
+        many = [score for score, _doubt in model.predict_many(feats, hashes)]
+        self.assertGreater(np.corrcoef(many[:380], taste[:380])[0, 1], 0.6)
+        self.assertTrue(all(v is not None for v in model._strong(hashes)))                      # и тех, у кого подробностей нет
+        for n in (1, 420):
+            self.assertAlmostEqual(model.predict(feats[0], n)[0], many[n - 1], places=4)
+        self.assertIn("подробности", APP.deep_line(store))
+        with silence():
+            again = APP.refresh_heads(store)                  # быстрое дообучение ничего не теряет
+        self.assertTrue(again.d["emb"]["deep"] and again.d["emb"]["old"] and store.get("deep"))
+        fresh_rating = ("UPDATE ratings SET score=1, ts=? WHERE dhash=?", (again.d["stamp"] + 5, f"{400:016x}"))
+        with store.db as db:
+            db.execute(*fresh_rating)
+        self.assertEqual(APP.Fresh(again, store).count, 1)    # правка фото без подробностей тоже учит сразу
+        APP.save_model(store, {**first.d})                    # вернули вечернюю модель: и глаза прежние
+        self.assertFalse(store.get("deep"))
+
+    @staticmethod
+    def old_judge(store):
+        import numpy as np
+        APP.emb_vectors(store)
+        rows = sorted(APP.EMB_VECS)
+        state = APP.head_state(np.stack([APP.EMB_VECS[h] for h in rows]).astype(np.float64), np.linspace(1, 9, len(rows)),
+                               np.ones(len(rows)), rows, 800.0, None)
+        return {**state, "share": 0.5, "mood": {}}
+
+    def test_details_that_do_not_help_are_not_used(self):
+        store = self.store()
+        self.taste(store, hint=0.2)
+        with store.db as db:                                  # подробности перепутаны между фото
+            rows = db.execute("SELECT dhash,vec FROM deep_vectors ORDER BY dhash").fetchall()
+            db.executemany("UPDATE deep_vectors SET vec=? WHERE dhash=?", [(v, h) for (h, _v), (_h, v) in zip(rows, rows[7:] + rows[:7])])
+        with silence():
+            APP.train(store, verbose=False)
+        self.assertFalse(store.get("deep"))
+        self.assertFalse(store.get("deep_check")["win"])
+        self.assertIn("оставил как было", APP.deep_line(store))
+
+    def test_harvest_judge_uses_and_hands_over_details(self):
+        import base64
+        import numpy as np
+        seen, judge = [], APP.Judge.__new__(APP.Judge)
+        judge.net, judge.guard, judge.fresh, judge.engine = "emb", threading.Lock(), None, SimpleNamespace(MODEL_ID="m")
+        judge.model = SimpleNamespace(predict=lambda _f, h: (len(APP.EMB_DEEP.get(h, [])) + len(APP.EMB_VECS[h]), seen.append(h)))
+        vec = np.arange(1024, dtype=np.float16)
+        APP.DEEP_VECS[8] = vec[:256]
+        self.assertEqual(judge.weigh([], f"{7:016x}", vec)[0], 1792)
+        self.assertEqual(judge.weigh([], f"{7:016x}", vec[:768])[0], 768)            # сеть без подробностей
+        self.assertEqual((7 in APP.EMB_VECS, list(APP.DEEP_VECS)), (False, [8]))     # чужого в таблицах не осталось
+        row = judge.weigh([], f"{7:016x}", vec)[1]
+        store = self.store()
+        (self.dir / APP.JUDGED_FILE).write_text(json.dumps(row) + "\n", encoding="utf-8")
+        self.assertEqual(APP.take_judged(store, self.dir), 1)
+        self.assertEqual(store.db.execute("SELECT vec FROM photo_vectors").fetchone()[0], vec[:768].tobytes())
+        self.assertEqual(store.db.execute("SELECT vec FROM deep_vectors").fetchone()[0], vec[768:].tobytes())
+        self.assertEqual(base64.b64decode(row["v"]), vec.tobytes())
 
 
 class SmartModeTests(unittest.TestCase):

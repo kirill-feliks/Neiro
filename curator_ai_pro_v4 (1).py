@@ -302,6 +302,8 @@ CREATE INDEX IF NOT EXISTS photos_dhash ON photos(dhash);
 CREATE INDEX IF NOT EXISTS ratings_dhash ON ratings(dhash);
 CREATE TABLE IF NOT EXISTS photo_vectors(
     dhash TEXT PRIMARY KEY, vec BLOB, model TEXT);
+CREATE TABLE IF NOT EXISTS deep_vectors(
+    dhash TEXT PRIMARY KEY, vec BLOB, again INTEGER);
 CREATE TABLE IF NOT EXISTS phone_vectors(
     dhash TEXT PRIMARY KEY, vec BLOB, model TEXT);
 CREATE TABLE IF NOT EXISTS whole_vectors(
@@ -947,6 +949,8 @@ class Model:
         emb = self.d.get("emb")
         if not emb or dhash is None:
             return None
+        if emb.get("deep"):
+            return self._strong([dhash])[0]
         if self._emb_w is None and not self._emb_np():
             return None
         vec = EMB_VECS.get(dhash)
@@ -1014,11 +1018,12 @@ class Model:
 
     def golds(self, hashes):
         """Насколько каждое фото похоже на ваши 🔥, 0..10."""
-        key = lambda h: (h, h in EMB_VECS, h in PHONE_VECS)     # нейросеть досмотрела фото: мнение уже другое
+        key = lambda h: (h, h in EMB_VECS, h in PHONE_VECS, h in DEEP_VECS)     # нейросеть досмотрела фото: мнение уже другое
         new = [h for h in dict.fromkeys(hashes) if key(h) not in self._gold]
         if new:
             seen = [self._heads(self.d["gold"][name], "gold_" + name, vectors, new)
-                    for name, vectors in (("emb", EMB_VECS), ("emb2", PHONE_VECS)) if self.d["gold"].get(name)]
+                    for name, vectors in (("emb", strong_eyes(self.d["gold"].get("emb"))), ("emb2", PHONE_VECS))
+                    if self.d["gold"].get(name)]
             for h, *own in zip(new, *seen):
                 own = [v for v in own if v is not None]
                 self._gold[key(h)] = sum(own) / len(own) if own else 0.0
@@ -1082,7 +1087,7 @@ class Model:
         seen = {}
         for key, vectors in (("emb", EMB_VECS), ("emb2", PHONE_VECS)):
             if (d.get(key) or {}).get("share"):
-                seen[key] = self._heads(d[key], key, vectors, hashes)
+                seen[key] = self._strong(hashes) if key == "emb" else self._heads(d[key], key, vectors, hashes)
         both, old = (d.get("emb") or {}).get("both"), d.get("emb2old")
         before = self._heads(old, "old", CENTER_VECS, hashes) if old else None
         for i in range(len(score)):
@@ -1097,6 +1102,16 @@ class Model:
                 continue
             score[i] = clamp((1 - share) * score[i] + share * opinion)
         return list(zip(score.tolist(), doubt.tolist()))
+
+    def _strong(self, hashes):
+        """Мнение сильной нейросети. Фото без подробностей судит прежний судья, которому они не нужны."""
+        state = self.d["emb"]
+        out, old = self._heads(state, "emb", strong_eyes(state), hashes), state.get("old")
+        rest = [i for i, v in enumerate(out) if v is None and hashes[i] in EMB_VECS] if old else []
+        if rest:
+            for i, v in zip(rest, self._heads(old, "emb_old", EMB_VECS, [hashes[i] for i in rest])):
+                out[i] = v
+        return out
 
     def _heads(self, state, key, vectors, hashes):
         """Мнение одной нейросети о пачке фото: [балл или None]."""
@@ -1489,6 +1504,7 @@ def emb_vectors(store):
     except ImportError:
         EMB_VECS.clear()
         return EMB_VECS
+    deep_vectors(store)
     count = store.db.execute("SELECT COUNT(*) FROM photo_vectors").fetchone()[0]
     if count == _EMB_COUNT[0] and (EMB_VECS or not count):
         return EMB_VECS
@@ -1500,6 +1516,52 @@ def emb_vectors(store):
             continue
     _EMB_COUNT[0] = count
     return EMB_VECS
+
+
+DEEP_VECS: dict = {}             # отпечаток фото (int) → подробности: что сильная нейросеть видит за несколько слоёв до итога
+DEEP_BYTES = 2 * (768 + 256)     # столько отдаёт сильная нейросеть: обычный вектор и за ним подробности
+_DEEP_COUNT = [-1]
+
+
+def deep_vectors(store):
+    import numpy as np
+    count = store.db.execute("SELECT COUNT(*) FROM deep_vectors").fetchone()[0]
+    if count != _DEEP_COUNT[0] or count and not DEEP_VECS:
+        DEEP_VECS.clear()
+        DEEP_VECS.update((int(hsh, 16), np.frombuffer(blob, dtype=np.float16)) for hsh, blob in
+                         store.db.execute("SELECT dhash, vec FROM deep_vectors WHERE length(vec)>0"))
+        _DEEP_COUNT[0] = count
+    return DEEP_VECS
+
+
+def split_strong(blob):
+    """Ответ сильной нейросети: (обычный вектор, подробности). Второе бывает пустым."""
+    return (blob[:768 * 2], blob[768 * 2:]) if len(blob) == DEEP_BYTES else (blob, b"")
+
+
+class DeepEyes:
+    """Вектор сильной нейросети вместе с подробностями, с виду обычный словарь векторов."""
+
+    def __contains__(self, dhash):
+        return dhash in DEEP_VECS and dhash in EMB_VECS
+
+    def __len__(self):
+        return min(len(DEEP_VECS), len(EMB_VECS))
+
+    def __getitem__(self, dhash):
+        import numpy as np
+        return np.concatenate([EMB_VECS[dhash], DEEP_VECS[dhash]])
+
+    def get(self, dhash, default=None):
+        return self[dhash] if dhash in self else default
+
+
+EMB_DEEP = DeepEyes()
+
+
+def strong_eyes(state):
+    """Какими векторами пользуется этот судья: обычными или вместе с подробностями."""
+    return EMB_DEEP if (state or {}).get("deep") else EMB_VECS
 
 
 PHONE_VECS: dict = {}            # отпечаток фото (int) → вектор MobileCLIP, посчитанный на телефоне
@@ -1521,6 +1583,7 @@ def phone_view(store):
 def save_model(store, data):
     store.put("model", data)
     store.put("phone_view", (data or {}).get("view") or "center")
+    store.put("deep", bool(((data or {}).get("emb") or {}).get("deep")))
     store.put("model_stamp", (data or {}).get("stamp"))      # по ней сборщик видит, что модель новая
 
 
@@ -1797,6 +1860,62 @@ def big_vector_targets(store):
     return rated, {h: hashes[h] for h in top if h not in done}
 
 
+def deep_targets(store):
+    """Что сильная нейросеть видела до того, как научилась отдавать подробности: (оценённые, лучшие новые)."""
+    db = store.db
+    old = {r[0] for r in db.execute("SELECT dhash FROM photo_vectors WHERE length(vec)>0 AND model=? "
+                                    "AND dhash NOT IN (SELECT dhash FROM deep_vectors)", (_big_module().MODEL_ID,))}
+    if not old:
+        return {}, {}
+    rated, all_rated = rated_for_vectors(store, set(), everything=True)
+    scores, rest = load_scores(store), {}
+    for path, hsh in db.execute("SELECT path,dhash FROM photos WHERE feats IS NOT NULL AND dhash!=''"):
+        if hsh in old and path in scores and hsh not in all_rated:
+            rest.setdefault(hsh, []).append(path)
+    top = sorted(rest, key=lambda h: -max(scores[p][0] for p in rest[h]))[:3 * BIG_TOP]
+    return {h: paths for h, paths in rated.items() if h in old}, {h: rest[h] for h in top}
+
+
+def choose_deep(store, samples, y, wt, folds, used, final, shoots, verbose=False):
+    """Учить ли сильную нейросеть на подробностях: когда досмотрены ваши оценки и вслепую на них она не хуже."""
+    have = [i for i, smp in enumerate(samples) if smp[3] in EMB_DEEP]
+    if len(have) < vectors_needed(len(samples)):
+        return False
+    if store.get("deep"):
+        return True
+    check = store.get("deep_check") or {}
+    if check and not check["win"] and len(samples) < 1.5 * check["rated"] or len(deep_targets(store)[0]) > view_spare(store):
+        return False
+    truth, rates = [y[i] for i in have], []
+    for vectors in (EMB_VECS, EMB_DEEP):
+        own = emb_fit(samples, y, wt, folds, used, True, final, vectors=vectors, shoots=shoots, spare=True)
+        rates.append((pair_rate([own["strict"][i] for i in have], truth) or 0.5) if own else 0.5)
+    win = rates[1] >= rates[0] - 0.001 and rates[1] > 0.56          # ничья в пользу подробностей: чужие оценки уже за них
+    store.put("deep_check", {"short": round(rates[0], 4), "deep": round(rates[1], 4), "rated": len(samples), "n": len(have),
+                             "win": win, "ts": time.time()})
+    if verbose:
+        print(f"  подробности сильной нейросети: {rates[0]:.1%} → {rates[1]:.1%} (на {len(have)} оценках)", flush=True)
+    return win
+
+
+def deep_line(store):
+    """Строка про подробности для «Что с моделью»."""
+    check = store.get("deep_check") or {}
+    if store.get("deep"):
+        return "🔬 Сильная нейросеть смотрит и на подробности кадра" + (
+            f": на ваших оценках {check['short']:.1%} → {check['deep']:.1%}." if check else ".")
+    if check and not check["win"]:
+        return (f"🔬 Проверил подробности кадра: {check['deep']:.1%} против {check['short']:.1%} без них. "
+                "Модель от этого лучше не стала, оставил как было.")
+    if not _big_module().model_path().is_file():
+        seen = store.db.execute("SELECT COUNT(*) FROM photo_vectors WHERE length(vec)>0").fetchone()[0]
+        return ("🔬 Модель может видеть подробности кадра, для этого установите сильную нейросеть на телефон: "
+                "«Ещё» → «Установить сильную нейросеть».") if seen >= 300 else ""
+    left = len(deep_targets(store)[0])
+    return (f"🔬 Сильная нейросеть научилась видеть подробности кадра. Ночью пересмотрит так ваши оценённые фото: "
+            f"осталось {left}, потом модель переучится сама.") if left else ""
+
+
 def big_vector_index(app, engine=None, seconds=PHONE_VEC_SECONDS, only=None):
     """Одна порция сильной нейросети. Пишет туда же, куда векторы из Colab: модель та же самая."""
     module, store = _big_module(), app.store
@@ -1810,6 +1929,9 @@ def big_vector_index(app, engine=None, seconds=PHONE_VEC_SECONDS, only=None):
     if (store.get("model") or {}).get("emb"):     # уже обучена на этих векторах: сначала свежие кандидаты
         groups.reverse()
     engine = engine or module.BigVision()
+    if only is None and night_active(store):      # ночью важнее всего то, на чём модель учится
+        again = deep_targets(store) if getattr(engine, "deep", None) is not None else ({}, {})
+        groups = [(rated, 0), (again[0], 1), (top, 1), (again[1], 1)]
     started, made, left = time.time(), 0, [0, 0]
     work = []
     for group, kind in groups:
@@ -1823,8 +1945,13 @@ def big_vector_index(app, engine=None, seconds=PHONE_VEC_SECONDS, only=None):
         if isinstance(vec, Exception):
             print(yellow(f"Вектор пропущен, {Path(work[i][1]).name}: {str(vec)[:100]}"))
             vec = b""
+        hsh, (vec, deep) = work[i][0], split_strong(vec)
         with store.db:
-            store.db.execute("INSERT OR REPLACE INTO photo_vectors VALUES(?,?,?)", (work[i][0], vec, module.MODEL_ID))
+            known = store.db.execute("SELECT length(vec) FROM photo_vectors WHERE dhash=?", (hsh,)).fetchone()
+            if not known or not known[0]:
+                store.db.execute("INSERT OR REPLACE INTO photo_vectors VALUES(?,?,?)", (hsh, vec, module.MODEL_ID))
+            if deep or known and not vec:         # пустая запись: файл не читается, второй раз не пробуем
+                store.db.execute("INSERT OR REPLACE INTO deep_vectors VALUES(?,?,?)", (hsh, deep, bool(known)))
         made += bool(vec)
         if seen % 5 == 0:
             progress(seen, len(work), started, "Сильная нейросеть смотрит фото")
@@ -1850,6 +1977,7 @@ def import_embeddings(store, path):
     with store.db:
         if replaced:          # другая нейросеть: старые векторы с новыми не смешиваются (их можно пересчитать)
             store.db.execute("DELETE FROM photo_vectors")
+            store.db.execute("DELETE FROM deep_vectors")
             store.db.execute("DELETE FROM meta WHERE k='scores'")       # прежние баллы посчитаны по старым векторам
         store.db.executemany("INSERT OR REPLACE INTO photo_vectors VALUES(?,?,?)", rows)
     _EMB_COUNT[0] = -1
@@ -2122,7 +2250,8 @@ def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=No
     yy = np.asarray([y[i] for i in have], dtype=np.float64)
     ww = np.asarray([wt[i] for i in have], dtype=np.float64)
     fold = np.asarray([folds[i] for i in have])
-    strict = fold if shoots else series_folds(X, fold)
+    deep = vectors is EMB_DEEP
+    strict = fold if shoots else series_folds(X[:, :768] if deep else X, fold)
     error = lambda pred: float((ww * (pred - yy) ** 2).sum())
 
     tried = linear_blind(Z, yy, ww, strict, used, (800.0,) if quick else (200.0, 800.0, 3000.0, 10000.0))
@@ -2174,12 +2303,14 @@ def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=No
     moods = day_moods(when, yy, oof)                        # проверка выше шла по вашим настоящим оценкам, без поправок
     calm = yy - np.asarray([moods.get(d, 0.0) for d in when])
     state = {**head_state(X, calm, ww, [samples[i][3] for i in have], lam, kern, vectors, ignored),
-             "share": share, "mood": moods}
+             "share": share, "mood": moods, **({"deep": True} if deep else {})}
     return {"state": state, "strict": own, "plain": plain, "weak": weak}
 
 
 def both_fit(big, phone, y, wt, final):
-    """Две нейросети вместе: доля каждой, если вдвоём они точнее лучшей из них хотя бы на 1%."""
+    """Две нейросети вместе: доля каждой, если вдвоём они хоть немного точнее лучшей из них.
+
+    Раньше требовался 1%: у половины людей прибавка была меньше, и вторая сеть зря отключалась (минус 0,2 пункта)."""
     ids = [i for i in big["strict"] if i in phone["strict"]]
     if len(ids) < 300:
         return None
@@ -2191,16 +2322,16 @@ def both_fit(big, phone, y, wt, final):
             alone.append(err)
         elif best is None or err < best[0]:
             best = (err, {"w": w, "share": share})
-    return best[1] if best[0] < 0.99 * min(alone) else None
+    return best[1] if best[0] < 0.998 * min(alone) else None
 
 
-def gold_fit(samples):
+def gold_fit(samples, deep=False):
     """Отдельный судья: отличает ваши 🔥 от всего остального, в том числе от обычных лайков.
 
     Нужен только для порядка среди лучших: 10 от 8 общая модель отличает хуже, чем лайк от дизлайка."""
     import numpy as np
     out = {}
-    for key, vectors in (("emb", EMB_VECS), ("emb2", PHONE_VECS)):
+    for key, vectors in (("emb", EMB_DEEP if deep else EMB_VECS), ("emb2", PHONE_VECS)):
         rows = [smp for smp in samples if smp[3] in vectors]
         gold = np.asarray([10.0 if smp[1] >= GOLD_LINE else 0.0 for smp in rows])
         if (gold > 0).sum() < GOLD_MIN or (gold == 0).sum() < GOLD_MIN:
@@ -2208,14 +2339,16 @@ def gold_fit(samples):
         out[key] = head_state(np.stack([vectors[r[3]] for r in rows]).astype(np.float64), gold, np.ones(len(rows)),
                               [r[3] for r in rows], 3000.0,
                               {"gamma": 4.0, "lam": 1.0, "mix": 1.0, "count": KERN_TRIAL}, vectors)
+        if deep and key == "emb":
+            out[key]["deep"] = True
     return out
 
 
-def gold_blind(samples, rows, fold):
+def gold_blind(samples, rows, fold, deep=False):
     """Мнение такого судьи вслепую, по фолдам: для проверки верхушки."""
     import numpy as np
     total, seen = np.zeros(len(rows)), np.zeros(len(rows))
-    for vectors in (EMB_VECS, PHONE_VECS):
+    for vectors in (EMB_DEEP if deep else EMB_VECS, PHONE_VECS):
         have = np.asarray([n for n, i in enumerate(rows) if samples[i][3] in vectors], dtype=np.int64)
         gold = np.asarray([10.0 if samples[rows[n]][1] >= GOLD_LINE else 0.0 for n in have])
         if (gold > 0).sum() < GOLD_MIN or (gold == 0).sum() < GOLD_MIN:
@@ -2264,7 +2397,7 @@ def odds(model, score):
     return table[-1][1]
 
 
-def top_check(samples, y, blind, folds, batch=100, rounds=30):
+def top_check(samples, y, blind, folds, batch=100, rounds=30, deep=False):
     """Что попадает в верхушку, если показывать пачками: всё вслепую, серии целиком в одном фолде.
 
     Возвращает {p5, p10, ndcg, gold10, before: то же без судьи, strict: {строгость: [заполнено мест, вкусных]},
@@ -2276,7 +2409,7 @@ def top_check(samples, y, blind, folds, batch=100, rounds=30):
     if len(rows) < 3 * batch:
         return None
     fold = series_folds(np.stack([vectors[samples[i][3]] for i in rows]), np.asarray([folds[i] for i in rows]))
-    judge = gold_blind(samples, rows, fold)
+    judge = gold_blind(samples, rows, fold, deep)
     base, truth = np.asarray([blind[i] for i in rows]), np.asarray([y[i] for i in rows])
     good, gold = truth >= TASTY_LINE, truth >= GOLD_LINE
     gain, slope = good + 2.0 * gold, 1 / np.log2(np.arange(2, 12))
@@ -2387,13 +2520,13 @@ def growth_rate(samples, y, wt, folds, members):
     """(точность на половине ваших оценок, на всех): сколько дало последнее удвоение. Проверка одна и та же, вслепую."""
     import numpy as np
     key = max(members, key=lambda k: len(members[k]["strict"]))
-    vectors, kern = {"emb": EMB_VECS, "emb2": PHONE_VECS}[key], members[key]["state"].get("kern")
+    vectors, kern = PHONE_VECS if key == "emb2" else strong_eyes(members[key]["state"]), members[key]["state"].get("kern")
     rows = sorted(members[key]["strict"])
     if not kern or len(rows) < 1000:
         return None
     X = np.stack([vectors[samples[i][3]] for i in rows]).astype(np.float32)
     yy, ww = (np.asarray([column[i] for i in rows], dtype=np.float64) for column in (y, wt))
-    fold = series_folds(X, np.asarray([folds[i] for i in rows]))
+    fold = series_folds(X[:, :768] if vectors is EMB_DEEP else X, np.asarray([folds[i] for i in rows]))
     half, out = np.asarray([zlib.crc32(b"half%d" % samples[i][3]) % 2 == 0 for i in rows]), []
     for part, count in ((half, KERN_TRIAL // 2), (np.ones(len(rows), dtype=bool), KERN_TRIAL)):
         own = np.flatnonzero(part)
@@ -2404,12 +2537,26 @@ def growth_rate(samples, y, wt, folds, members):
     return out
 
 
+def renew_head(store, old, vectors, samples, days):
+    """Тот же участник с теми же настройками, но на всех нынешних оценках. None: учить пока не на чем."""
+    import numpy as np
+    rows = [smp for smp in samples if smp[3] in vectors] if old else []
+    if len(rows) < 300 or len(rows) < 0.9 * old["n"]:
+        return None
+    kern = {k: old["kern"][k] for k in ("gamma", "lam", "mix", "count")} if old.get("kern") else None
+    state = head_state(np.stack([vectors[r[3]] for r in rows]).astype(np.float64),
+                       np.asarray([r[1] - (old.get("mood") or {}).get(days.get(r[3]), 0.0) for r in rows]),
+                       np.asarray([r[2] for r in rows]),
+                       [r[3] for r in rows], old["lam"], kern, vectors, ignored_photos(store))
+    return {**state, "share": old["share"], "mood": old.get("mood") or {},
+            **{k: old[k] for k in ("both", "deep", "old") if old.get(k)}}
+
+
 def refresh_heads(store):
     """Быстрое дообучение большой модели: «зрение» заново учится на ВСЕХ оценках, остальное сохраняется.
 
     Раньше быстрое обучение брало 2500 оценок и заменяло модель, обученную на всех: до следующего
     полного обучения прогноз становился хуже."""
-    import numpy as np
     data = store.get("model") or {}
     if not data.get("full", bool(data.get("nets"))) or data.get("ver") != FEATURE_VERSION:
         return None
@@ -2418,21 +2565,16 @@ def refresh_heads(store):
     until = time.time()
     samples, days = load_samples(store), rating_days(store)
     done = False
-    for key, vectors in (("emb", EMB_VECS), ("emb2", PHONE_VECS), ("scout", PHONE_VECS)):
-        old = data.get(key)
-        rows = [smp for smp in samples if smp[3] in vectors] if old else []
-        if not old or len(rows) < 300 or len(rows) < 0.9 * old["n"]:
-            continue
-        kern = {k: old["kern"][k] for k in ("gamma", "lam", "mix", "count")} if old.get("kern") else None
-        state = head_state(np.stack([vectors[r[3]] for r in rows]).astype(np.float64),
-                           np.asarray([r[1] - (old.get("mood") or {}).get(days.get(r[3]), 0.0) for r in rows]),
-                           np.asarray([r[2] for r in rows]),
-                           [r[3] for r in rows], old["lam"], kern, vectors, ignored_photos(store))
-        data[key] = {**state, "share": old["share"], "mood": old.get("mood") or {}, **({"both": old["both"]} if old.get("both") else {})}
-        done = True
+    for key, vectors in (("emb", strong_eyes(data.get("emb"))), ("emb2", PHONE_VECS), ("scout", PHONE_VECS)):
+        fresh = renew_head(store, data.get(key), vectors, samples, days)
+        if fresh:
+            if fresh.get("old"):                  # судья для фото без подробностей учится вместе со всеми
+                fresh["old"] = renew_head(store, fresh["old"], EMB_VECS, samples, days) or fresh["old"]
+            data[key], done = fresh, True
     if not done:
         return None
-    data.update(stamp=time.time(), until=until, count=len(samples), gold=gold_fit(samples))
+    data.update(stamp=time.time(), until=until, count=len(samples),
+                gold=gold_fit(samples, bool((data.get("emb") or {}).get("deep"))))
     save_model(store, data)
     return Model(data)
 
@@ -2485,7 +2627,8 @@ class Fresh:
             state = model.d.get(key)
             if key not in nets or not (state or {}).get("share"):
                 continue
-            size, here, vecs = len(state["w"]), [], []
+            # подробности здесь не нужны: поправка должна работать и для фото, где их ещё нет
+            size, here, vecs = len(state["w"]) - (256 if state.get("deep") else 0), [], []
             for row in rows:
                 code = int(row[0], 16)
                 if code not in known:             # фото посмотрели уже после того, как панель прочла векторы
@@ -2499,7 +2642,7 @@ class Fresh:
                 continue
             guess = model.predict_many([unpack(row[2]) for row in here], [int(row[0], 16) for row in here])
             missed = np.asarray([row[1] - score for row, (score, _doubt) in zip(here, guess)])
-            mean = np.asarray(state["mean"], dtype=np.float32)
+            mean = np.asarray(state["mean"][:size], dtype=np.float32)
             marks = near_unit(np.stack(vecs), mean)
             near = np.exp(self.WIDTH * ((marks @ marks.T).astype(np.float64) - 1))
             near[np.diag_indices(len(here))] += [self.LAM / (0.6 if row[3] == "grid" else 1.0) for row in here]
@@ -2904,8 +3047,16 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
             view = choose_view(store, samples, y, wt, folds, used, final, verbose)
         except Exception as exc:                  # проверка нового взгляда обучению не мешает
             print(yellow(f"  взгляд на фото целиком пропущен: {str(exc)[:80]}"))
+    deep = bool(store is not None and store.get("deep"))
+    if store is not None and save and not quick and k >= 2:
+        try:
+            emb_vectors(store)
+            deep = choose_deep(store, samples, y, wt, folds, used, final, shoots, verbose)
+        except Exception as exc:                  # без подробностей обучение пройдёт как раньше
+            deep = False
+            print(yellow(f"  подробности пропущены: {str(exc)[:80]}"))
     before_emb, strict, members, scout, trouble = final, list(final), {}, None, {}   # оба вида векторов сравниваем с одной основой
-    for key, name, loader, vectors in (("emb", "ViT-L-14", emb_vectors, EMB_VECS),
+    for key, name, loader, vectors in (("emb", "ViT-L-14", emb_vectors, EMB_DEEP if deep else EMB_VECS),
                                        ("emb2", "телефона", phone_vectors, PHONE_VECS)):
         try:
             if store is not None:
@@ -2981,7 +3132,7 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
             **({"emb": emb_state} if emb_state else {}),
             **({"emb2": phone_state} if phone_state else {}),
             **({"scout": scout} if scout else {}),
-            "gold": gold_fit(samples) if members else {},
+            "gold": gold_fit(samples, deep) if members else {},
             "odds": odds_table(strict, y),
             "full": not quick, "stamp": time.time(), "until": until, "rev": MODEL_REV, "view": view,
             "memory": [(weigh(z[i], rel, top), y[i], wt[i])
@@ -2990,14 +3141,19 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
         try:
             metrics["levels"] = level_rates(final, y)
             metrics["growth"] = growth_rate(samples, y, wt, folds, members)
-            top_metrics = top_check(samples, y, strict, folds)
+            top_metrics = top_check(samples, y, strict, folds, deep=deep)
             if top_metrics:
                 metrics["top"] = top_metrics
         except Exception as exc:                  # это только отчёт: обучение из-за него не падает
             print(yellow(f"  проверка верхушки пропущена: {str(exc)[:80]}"))
+    before = store.get("model") or {} if store is not None else {}
+    if emb_state and deep:                        # фото, где подробностей ещё нет, пусть судит прежний судья
+        old = (before.get("emb") or {}).get("old") or (before.get("emb") if not (before.get("emb") or {}).get("deep") else None)
+        if old:
+            old = {k: v for k, v in old.items() if k not in ("both", "old")}
+            emb_state["old"] = renew_head(store, old, EMB_VECS, samples, rating_days(store)) or old
     if not save:
         return Model(data)
-    before = store.get("model") or {}
     if view == "whole":                           # прежний судья остаётся для фото, которые целиком ещё не посмотрены
         old = before.get("emb2old") or ((before.get("emb2") or {}) if (before.get("view") or "center") == "center" else {})
         if old and not old.get("near"):
@@ -3668,7 +3824,7 @@ def model_health(app, window=150):
         b = sum(p["pairs"] for p in full[-6:-3]) / 3
         lines.append(f"Ранжирование по полным обучениям: последние 3 в среднем {a:.0%}, три до них {b:.0%}.")
     lines += check_lines(((store.get("model") or {}).get("metrics")) or {"pairs": 1.0})
-    lines += [live_line(store), mirror_line(store), view_line(store)]
+    lines += [live_line(store), mirror_line(store), view_line(store), deep_line(store)]
     gold = store.db.execute("SELECT COUNT(DISTINCT dhash) FROM ratings WHERE score>=?", (GOLD_LINE,)).fetchone()[0]
     lines.append(f"🔥 Эталонов: {gold}. " + ("Отдельный судья по ним выбирает порядок среди лучших."
                  if (store.get("model") or {}).get("gold") else
@@ -3829,19 +3985,23 @@ class Judge:
         return self.weigh(feats, code, np.frombuffer(base64.b64decode(found[1]["v"]), dtype=np.float16))
 
     def weigh(self, feats, code, vec):
-        known, dhash = PHONE_VECS if self.net == "emb2" else EMB_VECS, int(code, 16)
+        dhash, mine = int(code, 16), [(PHONE_VECS if self.net == "emb2" else EMB_VECS, vec)]
+        if self.net == "emb" and vec.nbytes == DEEP_BYTES:
+            mine = [(EMB_VECS, vec[:768]), (DEEP_VECS, vec[768:])]
         with self.guard:                          # вектор подставляем в общую таблицу: по очереди
-            before = known.get(dhash)
-            known[dhash] = vec
+            before = [known.get(dhash) for known, _vec in mine]
+            for known, part in mine:
+                known[dhash] = part
             try:
                 score = self.model.predict(feats, dhash)[0]
                 if self.fresh and self.net in self.fresh.sides:
-                    score = clamp(score + float(self.fresh.shift(self.net, vec[None, :])[0]))
+                    score = clamp(score + float(self.fresh.shift(self.net, mine[0][1][None, :])[0]))
             finally:
-                if before is None:
-                    del known[dhash]
-                else:
-                    known[dhash] = before
+                for (known, _vec), old in zip(mine, before):
+                    if old is None:
+                        del known[dhash]
+                    else:
+                        known[dhash] = old
         return score, {"h": code, "net": self.net, "model": self.engine.MODEL_ID,
                        "v": base64.b64encode(vec.tobytes()).decode()}
 
@@ -3870,7 +4030,11 @@ def take_judged(store, folder):
         for table, whole in (("phone_vectors", False), ("whole_vectors", True)):
             store.db.executemany(f"INSERT OR IGNORE INTO {table} VALUES(?,?,?)",
                                  [r for r in rows["emb2"] if r[2].endswith("/whole") == whole])
-        store.db.executemany("INSERT OR IGNORE INTO photo_vectors VALUES(?,?,?)", rows["emb"])
+        for hsh, vec, name in rows["emb"]:
+            vec, deep = split_strong(vec)
+            store.db.execute("INSERT OR IGNORE INTO photo_vectors VALUES(?,?,?)", (hsh, vec, name))
+            if deep:
+                store.db.execute("INSERT OR IGNORE INTO deep_vectors VALUES(?,?,0)", (hsh, deep))
     taken.unlink()
     return len(rows["emb"]) + len(rows["emb2"])
 
@@ -4507,9 +4671,11 @@ def load_scores(store):
 
 def eyes_state(store, model):
     """Сколько векторов у каждой нейросети модели: {участник: [таблица, число, последняя строка]}."""
-    tables = {"emb": "photo_vectors", "emb2": PHONE_TABLES[phone_view(store)]}
-    return {key: [table, *store.db.execute(f"SELECT COUNT(*),COALESCE(MAX(rowid),0) FROM {table}").fetchone()]
-            for key, table in tables.items() if model and model.d.get(key)}
+    tables = {"emb": "photo_vectors", "emb2": PHONE_TABLES[phone_view(store)], "deep": "deep_vectors"}
+    used = [key for key in ("emb", "emb2") if model and model.d.get(key)]
+    used += ["deep"] if "emb" in used and model.d["emb"].get("deep") else []
+    return {key: [tables[key], *store.db.execute(f"SELECT COUNT(*),COALESCE(MAX(rowid),0) FROM {tables[key]}").fetchone()]
+            for key in used}
 
 
 def looked_since(store, before, now):
@@ -5541,7 +5707,7 @@ def take_look(app, model, pool, count, choose):
     phone = bool(model.d.get("emb2")) and (not strong or bool(model.d["emb"].get("both")))
     for step in range(TAKE_ROUNDS):
         first, fresh = choose() if step else top_order(model, pool, max(400, 4 * count))[:TAKE_WIDE * count], []
-        for wanted, vectors, look in ((strong, EMB_VECS, "strong"), (phone, PHONE_VECS, "phone")):
+        for wanted, vectors, look in ((strong, strong_eyes(model.d.get("emb")), "strong"), (phone, PHONE_VECS, "phone")):
             todo = [i for i in first if i["dhash"] not in vectors and (look, i["dhash"]) not in tried] if wanted else []
             left = until - time.time()
             if not todo or left <= 0:
@@ -7871,7 +8037,8 @@ class Panel:
         one = lambda sql: self.app.store.db.execute(sql).fetchone()[0]
         return {"seen": one("SELECT COUNT(*) FROM phone_vectors WHERE length(vec)>0")
                 + one("SELECT COUNT(*) FROM whole_vectors WHERE length(vec)>0")
-                + one("SELECT COUNT(*) FROM photo_vectors WHERE length(vec)>0"),
+                + one("SELECT COUNT(*) FROM photo_vectors WHERE length(vec)>0")
+                + one("SELECT COUNT(*) FROM deep_vectors WHERE again AND length(vec)>0"),      # пересмотренные ради подробностей
                 "photos": one("SELECT COUNT(*) FROM photos"), "last": one("SELECT COALESCE(MAX(rowid),0) FROM photos")}
 
     def night_quality(self):
@@ -7983,6 +8150,9 @@ class Panel:
             check = store.get("view_check")
             if check and check["win"] and (store.get("night_model").get("view") or "center") == "center":
                 store.put("view_check", {**check, "win": False})      # новый взгляд ночью не помог: завтра не повторять
+            check = store.get("deep_check")
+            if check and check["win"] and not (store.get("night_model").get("emb") or {}).get("deep"):
+                store.put("deep_check", {**check, "win": False})
             save_model(store, store.get("night_model"))       # утром модель не должна быть хуже, чем вечером
             self.model = load_model(store)
             store.put("night", {**night, "stage": "back", "why": self.done[:150] if failed else ""})
