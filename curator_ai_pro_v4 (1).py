@@ -147,6 +147,8 @@ VEC_RATED = 3000               # оценённых фото с вектором
 VIEW_FROM = 600                # с такого числа оценок сравниваем взгляд «фото целиком» с прежним
 VIEW_TOP = 600                 # столько лучших новых смотрим целиком заранее, чтобы после переключения рейтинг не просел
 VEC_FROM = 1000                 # с такого числа просмотренных оценок нейросеть участвует в прогнозе, сколько бы их ни было всего
+JUDGE_LOOK = 60                # раз в столько секунд сборщик проверяет, не переучилась ли модель на ваших новых оценках
+LIVE_TAIL, LIVE_HOURS = 3_000_000, 24      # «Качается сейчас»: сколько байт с конца журнала читать и за сколько часов показывать
 JUDGE_HOURS = 6                # сбор идёт дольше: перезапускаем, чтобы он судил новой моделью, а не той, что была в начале
 VEC_RECENT = 1000              # последние оценки получают вектор всегда: на них модель учится новому
 SITE_GALLERY = 40              # ❤ на обложке галереи: сколько кадров скачать
@@ -1515,6 +1517,7 @@ def phone_view(store):
 def save_model(store, data):
     store.put("model", data)
     store.put("phone_view", (data or {}).get("view") or "center")
+    store.put("model_stamp", (data or {}).get("stamp"))      # по ней сборщик видит, что модель новая
 
 
 def eye(engine, view):
@@ -2375,7 +2378,7 @@ def refresh_heads(store):
     if not done:
         return None
     data.update(stamp=time.time(), count=len(samples), gold=gold_fit(samples))
-    store.put("model", data)
+    save_model(store, data)
     return Model(data)
 
 
@@ -3557,20 +3560,58 @@ class Judge:
             data = store.get("model")
             if not data or data.get("ver") != FEATURE_VERSION:
                 raise RuntimeError("модель ещё не обучена")
-            self.net = conf.get("net") or ""
-            view = data.get("view") or "center"
-            if self.net == "emb2":
-                phone_vectors(store, view)
-            elif self.net == "emb":
-                emb_vectors(store)
+            self.net, self.db = conf.get("net") or "", Path(conf["db"])
+            self.view = view = data.get("view") or "center"
+            self._vectors(store)
         finally:
             store.db.close()
-        self.model = Model(data)
+        self.model, self.stamp, self.tried = Model(data), data.get("stamp") or 0, None
+        self.look, self.renewing = time.monotonic() + JUDGE_LOOK, threading.Lock()
         self.engine = (eye(VisionEngine(Path(conf["vision"])), view) if self.net == "emb2" else
                        _big_module().BigVision() if self.net == "emb" else None)
         self.vectors, self.last = Path(conf["vectors"]), None
         self.crowd = getattr(self.engine, "crowd", 1) if self.engine else 1   # сколько фото смотреть одновременно
         self.guard = threading.Lock()
+
+    def _vectors(self, store):
+        if self.net == "emb2":
+            phone_vectors(store, self.view)
+        elif self.net == "emb":
+            emb_vectors(store)
+
+    def renew(self):
+        """Панель переучилась на ваших новых оценках: взять новую модель на ходу, не прерывая сбор."""
+        store = Store(self.db)
+        try:
+            stamp = store.get("model_stamp")
+            if not stamp or stamp in (self.stamp, self.tried):
+                return False
+            self.tried, data = stamp, store.get("model") or {}
+            if (data.get("ver") != FEATURE_VERSION or (data.get("view") or "center") != self.view
+                    or self.net and not (data.get(self.net) or {}).get("share")):
+                return False                      # судить теперь должна другая нейросеть: сбор перезапустит панель
+            with self.guard:                      # таблица векторов меняется целиком: в это время не судим
+                self._vectors(store)
+                self.model, self.stamp = Model(data), data.get("stamp") or stamp
+            return True
+        finally:
+            store.db.close()
+
+    def check(self):
+        """Раз в минуту, в стороне от просмотра фото: нет ли модели новее."""
+        if time.monotonic() < self.look or not self.renewing.acquire(blocking=False):
+            return
+
+        def job():
+            try:
+                if self.renew():
+                    print("Модель обновилась: дальше выбираю с учётом ваших новых оценок.", flush=True)
+            except Exception as exc:
+                print(f"Новую модель взять не вышло, сужу прежней: {exc}", flush=True)
+            finally:
+                self.look = time.monotonic() + JUDGE_LOOK
+                self.renewing.release()
+        threading.Thread(target=job, daemon=True).start()
 
     def score(self, data, keep=True):
         score, found = self.measure(data)
@@ -3580,6 +3621,7 @@ class Judge:
 
     def measure(self, data):
         """(балл, вектор для панели). Можно звать из нескольких потоков сразу."""
+        self.check()
         feats, code, _w, _h = extract(io.BytesIO(data))
         dhash = int(code, 16)
         if self.engine is None:
@@ -5909,6 +5951,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div class="row" style="margin-bottom:0"><button id="take_go" class="yes">🏆 Отобрать лучшие фото</button><label style="font-size:13px">сколько штук (и автопилоту на день)<input class="sin" id="s_take" type="number" min="1" max="500"></label></div>
 <label style="display:block;font-size:13px;margin:6px 2px 0"><input type="checkbox" id="s_sure"> 🎯 Режим 95%: только самые верные, пусть и меньше, чем просили</label>
 <button id="t_open" class="yes" style="width:100%;margin-top:8px">🏆 Топ-48: оценить и сохранить</button>
+<button id="live_open" style="width:100%;margin-top:8px">📥 Качается сейчас: смотреть и оценивать</button>
 <button id="f_open" style="width:100%;margin-top:8px">🆕 Новые фото: посмотреть и оценить</button>
 <button id="low_open" style="width:100%;margin-top:8px">🔍 Пропущенный топ: поискать среди 1–5 баллов</button>
 <button id="m_open" style="width:100%;margin-top:8px">✏️ Мои оценки: посмотреть и исправить</button>
@@ -5948,7 +5991,7 @@ details{margin:10px 0}summary{padding:12px;background:#141a29;border:1px solid #
 <div id="k_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="k_cells"></div>
 <div class="bar"><button id="k_go" class="yes" style="grid-column:1/3">🧹 Убрать отмеченные</button><button id="k_undo">↩ Вернуть последнее</button><button id="k_close">✖ Закрыть</button></div></div>
 <div id="fgrid" class="gridbox"><div id="f_bands" style="display:none;gap:6px;overflow:auto;margin:2px 0 6px;font-size:14px"></div><div id="f_sieve"></div><div id="f_tune" class="row" style="display:none;align-items:center;gap:8px;color:#93a0bb;margin:6px 2px"><span id="f_strict_t"></span><input id="f_strict" type="range" min="0" max="95" step="5" style="flex:1"><label><input id="f_variety" type="checkbox"> без похожих</label></div><button id="f_sure" style="display:none;width:100%"></button><div id="f_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="f_cells"></div>
-<div class="bar"><button id="f_save" class="yes" style="grid-column:1/3;display:none">💾 Сохранить топ в папку (кроме 👎)</button><button id="f_rest" class="yes" style="grid-column:1/3;display:none">👍 Остальные на экране хорошие</button><select id="f_kind" class="sin"><option value="top">🏆 Топ-48</option><option value="doubt">🎯 Спорные: учат сильнее всего</option><option value="">🆕 Новые удачные</option><option value="low">🔍 Пропущенный топ: 1–5 баллов</option><option value="picked">🏆 Последний отбор</option><option value="auto">📁 Папка автопилота</option><option value="topdir">📁 Папка «Топ»</option><option value="swept">🗑 Отсев: что убрал сам</option><option value="mine">✏️ Мои оценки: исправить</option></select><button id="f_close">✖ Закрыть</button></div></div>
+<div class="bar"><button id="f_more" class="yes" style="grid-column:1/3;display:none"></button><button id="f_save" class="yes" style="grid-column:1/3;display:none">💾 Сохранить топ в папку (кроме 👎)</button><button id="f_rest" class="yes" style="grid-column:1/3;display:none">👍 Остальные на экране хорошие</button><select id="f_kind" class="sin"><option value="top">🏆 Топ-48</option><option value="doubt">🎯 Спорные: учат сильнее всего</option><option value="live">📥 Качается сейчас</option><option value="">🆕 Новые удачные</option><option value="low">🔍 Пропущенный топ: 1–5 баллов</option><option value="picked">🏆 Последний отбор</option><option value="auto">📁 Папка автопилота</option><option value="topdir">📁 Папка «Топ»</option><option value="swept">🗑 Отсев: что убрал сам</option><option value="mine">✏️ Мои оценки: исправить</option></select><button id="f_close">✖ Закрыть</button></div></div>
 <div id="dgrid" class="gridbox"><div id="d_info" style="color:#93a0bb;margin:4px 2px"></div><div class="g" id="d_cells"></div>
 <div class="bar"><button id="d_close" style="grid-column:1/3">✖ Закрыть</button></div></div>
 <div id="wgrid" class="gridbox"><div id="w_info" style="color:#93a0bb;margin:4px 2px"></div>
@@ -6383,7 +6426,7 @@ function freshLeave(d,mine){clearTimeout(d.leave);d.classList.toggle('gone',!!mi
   if(kind==='top'||kind==='doubt'){freshNext=0;freshGo(false,true)}else if(freshNext!==null)freshGo(false);else $('f_info').textContent='Здесь всё оценено. Изменить оценку можно в «✏️ Мои оценки».'},2500)}
 async function freshGo(first,keep){if(freshBusy||freshNext===null)return;freshBusy=true;try{const r=await api('/recent',{from:freshNext,kind:freshKind,band:freshBand,order:orderOf[freshKind]||'',keep:!!keep,...(freshSieve()?freshF:{})});freshNext=r.next;if(first){$('f_cells').textContent='';freshWeak=0;freshIds=[]}freshIds.push(...r.items.map(x=>x.id));if(keep)$('f_info').textContent=r.items.length?(freshKind==='doubt'?'Следующие спорные.':'Следующие лучшие.'):freshKind==='doubt'?'Спорные закончились.':'Топ весь оценён. Нажмите «Сохранить», а новые появятся после поиска.';freshWeak=r.weak;if(first||keep)freshBands(r);if(first){sieveDraw($('f_sieve'),freshSieve()?r.sieve:null,freshF,()=>freshOpen(freshKind,true),t=>{$('f_info').textContent=t});if(freshF.all)$('f_save').style.display='none'}
   r.items.forEach(x=>{const d=document.createElement('div'),im=document.createElement('img'),i=document.createElement('i'),p=document.createElement('p');im.loading='lazy';im.src='/img?t='+T+'&id='+x.id+'&s=360';
-   im.onclick=()=>{$('zoom').firstChild.src='/img?t='+T+'&id='+x.id;$('zoom').style.display='block'};if(x.saved)d.dataset.saved=1;d.dataset.id=x.id;i.textContent=(x.saved?'💾 ':'')+(x.kind==='refused'?(x.whole?'📂 галерея, не скачана · ':'не скачано · '):x.kind==='swept'?'🗑 отсев · ':'')+(x.score!==null?'модель: '+x.score:x.mine?'оценено вами':'ещё без балла');
+   im.onclick=()=>{$('zoom').firstChild.src='/img?t='+T+'&id='+x.id;$('zoom').style.display='block'};if(x.saved)d.dataset.saved=1;d.dataset.id=x.id;i.textContent=(x.saved?'💾 ':'')+(x.kind==='refused'?(x.whole?'📂 галерея, не скачана · ':'не скачано · '):x.kind==='swept'?'🗑 отсев · ':'')+(x.score!==null?'модель: '+x.score:x.mine?'оценено вами':freshKind==='live'?'взято съёмкой':'ещё без балла')+(x.ago===undefined?'':' · '+(x.ago<1?'только что':x.ago<60?x.ago+' мин назад':Math.round(x.ago/60)+' ч назад'));
    const mark=m=>[...p.children].forEach(b=>b.classList.toggle('me',b.dataset.f===m));
    if(freshKind==='auto'||freshKind==='topdir'){const b=document.createElement('b'),word=()=>{b.textContent=d.classList.contains('gone')?'вернуть':'убрать'};b.style.cssText='font-size:12px;opacity:.85;padding:13px 0';b.title='Убрать из папки без дизлайка';word();b.onclick=async()=>{try{const a=await api('/kept',{id:x.id});d.classList.toggle('gone',a.gone);word();$('f_info').textContent=a.msg}catch(e){$('f_info').textContent='Ошибка связи. Нажмите ещё раз.'}};p.appendChild(b)}
    for(const k in freshMarks){if(x.kind==='refused'&&k==='mid')continue;const b=document.createElement('b');b.dataset.f=k;b.textContent=freshMarks[k];b.onclick=async()=>{try{if(x.kind==='refused'&&k!=='bad'){await lowGrab(x,k,d,mark);return}const a=await api('/recentrate',{id:x.id,answer:k});mark(a.mine);freshLeave(d,a.mine);if(a.msg)$('f_info').textContent=a.msg}catch(e){$('f_info').textContent='Ошибка связи. Нажмите ещё раз.'}};p.appendChild(b)}
@@ -6398,19 +6441,26 @@ async function freshGo(first,keep){if(freshBusy||freshNext===null)return;freshBu
   if(r.strict!==undefined){$('f_strict').value=r.strict;$('f_variety').checked=!!r.variety;strictText();
    const u=$('f_sure'),g=r.sure;u.style.display=g&&freshKind==='top'?'block':'none';$('f_strict').disabled=!!(g&&g.on);if(g){$('s_sure').checked=g.on;if(g.on)$('f_strict_t').textContent='Строгость: режим 95%';u.textContent=(g.on?'🎯 Режим 95% включён: прошло '+g.now+' фото, нажмите, чтобы выключить':'🎯 Включить режим 95%: только самые верные')+'. Сейчас жду, что понравится '+Math.round(g.good*100)+'%'+(g.seen?'. На деле понравилось '+g.liked+' из '+g.seen+' последних':'')+'.';u.onclick=async()=>{u.disabled=true;try{await api('/smart',{sure:g.on?0:1});freshOpen('top')}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{u.disabled=false}}}}
   if(first&&freshKind==='swept'&&r.items.length)$('f_info').textContent='Это я убрал сам. Если фото хорошее, поставьте оценку: оно вернётся на место, а я запомню.';
+  if(first&&freshKind==='live'){freshLive=r.live||0;if(r.items.length)$('f_info').textContent='Последние скачанные сверху, новые появляются сами. «Взято съёмкой»: нейросеть этот кадр ещё не смотрела. Ваши оценки сразу идут в учёбу, а сборщик начнёт выбирать по ним сам, без перезапуска.'}
   if(first&&!freshKind&&r.waiting)$('f_info').textContent+=' Ещё проверяю новых: '+r.waiting+'.';
   if(!freshKind&&freshWeak){let w=$('f_weak');if(!w){w=document.createElement('div');w.id='f_weak';$('f_info').after(w)}w.style.cssText='color:#8fb4ff;margin:6px 2px;text-decoration:underline';w.textContent='Ещё '+freshWeak+' с баллом ниже '+r.floor+' ➜ искать среди них топ';w.onclick=()=>freshOpen('low')}else if($('f_weak'))$('f_weak').textContent='';
   if(!r.items.length&&freshNext!==null)setTimeout(()=>freshGo(false),50)}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{freshBusy=false}}
+let freshLive=0;
+setInterval(async()=>{if(freshKind!=='live'||$('fgrid').style.display!=='block'||freshBusy||!freshLive||document.hidden)return;
+ try{const at=freshLive,r=await api('/recent',{kind:'live',since:at});if(freshKind!=='live'||at!==freshLive||!r.n)return;
+  if(!document.querySelector('#f_cells>div')){freshOpen('live',true);return}
+  const b=$('f_more');b.textContent='⬆ Скачано ещё: '+r.n+'. Показать';b.style.display='block'}catch(e){}},8000);
+$('f_more').onclick=()=>freshOpen('live',true);
 function strictText(){$('f_strict_t').textContent='Строгость '+$('f_strict').value+'%'}
 $('f_strict').oninput=strictText;$('f_strict').onchange=$('f_variety').onchange=async()=>{try{await api('/smart',{strict:$('f_strict').value,variety:$('f_variety').checked?1:0});freshOpen('top',true)}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}};
-function freshOpen(kind,band){if(!band)freshBand='';$('f_rest').style.display='none';$('f_bands').style.display='none';$('f_tune').style.display=kind==='top'?'flex':'none';$('f_sure').style.display='none';freshKind=kind;$('f_kind').value=kind;$('f_save').style.display=kind==='top'?'block':'none';$('fgrid').style.display='block';$('fgrid').scrollTop=0;$('f_cells').textContent='';$('f_info').textContent='Секунду…';freshNext=0;freshBusy=false;return freshGo(true)}
+function freshOpen(kind,band){if(!band)freshBand='';freshLive=0;$('f_more').style.display='none';$('f_rest').style.display='none';$('f_bands').style.display='none';$('f_tune').style.display=kind==='top'?'flex':'none';$('f_sure').style.display='none';freshKind=kind;$('f_kind').value=kind;$('f_save').style.display=kind==='top'?'block':'none';$('fgrid').style.display='block';$('fgrid').scrollTop=0;$('f_cells').textContent='';$('f_info').textContent='Секунду…';freshNext=0;freshBusy=false;return freshGo(true)}
 let takeSeen=null,takeLast=0;
 function takeGo(n){takeSeen=takeLast;call('/act',{mode,act:'take',count:Number(n)})}
 function takeShow(d){takeLast=d.taken||0;if(takeSeen===null)return;
  if(takeLast!==takeSeen){takeSeen=null;if(![...document.querySelectorAll('.gridbox')].some(g=>g.style.display==='block'))freshOpen('picked')}
  else if(!d.running&&d.state==='Ошибка')takeSeen=null}
 $('take_go').onclick=()=>takeGo($('s_take').value);
-for(const [n,kind] of [['t_open','top'],['f_open',''],['low_open','low'],['auto_open','auto'],['m_open','mine']])$(n).onclick=()=>{freshF=sieveNew();freshOpen(kind)};
+for(const [n,kind] of [['t_open','top'],['f_open',''],['live_open','live'],['low_open','low'],['auto_open','auto'],['m_open','mine']])$(n).onclick=()=>{freshF=sieveNew();freshOpen(kind)};
 $('f_rest').onclick=async()=>{const b=$('f_rest');b.disabled=true;try{const r=await api('/kept',{ids:freshIds});if(r.done)freshOpen(freshKind);$('f_info').textContent=r.msg;setTimeout(()=>{$('f_info').textContent=r.msg},900)}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{b.disabled=false}};
 $('f_kind').onchange=()=>freshOpen($('f_kind').value);
 $('f_save').onclick=async()=>{const b=$('f_save');b.disabled=true;try{const r=await api('/topsave',{ids:freshIds});$('f_info').textContent=r.msg;$('fgrid').scrollTop=0}catch(e){$('f_info').textContent='Ошибка связи. Повторите.'}finally{b.disabled=false}};
@@ -6598,6 +6648,7 @@ class Panel:
         self.last_user, self.best_items = 0.0, {}
         self.saved_items = {}                 # сетка «Скачанные»
         self.recent_items = {}                # сетка «Новые фото»
+        self.live_queue, self.live_bands, self.live_files = [], [], (0.0, [])
         self.fresh_queue, self.low_queue, self.kept_queue, self.mine_queue, self.low_bands = [], [], [], [], []
         self.fresh_weak = self.fresh_waiting = 0
         self._tag_files = (0.0, {})
@@ -6786,7 +6837,7 @@ class Panel:
             return ""
         if conf["net"] == "emb2" and self.judge_net() == "emb":
             return "перезапущен: теперь судит быстрая нейросеть"
-        began = live.get("started") or now
+        began = max(live.get("started") or now, live.get("model") or 0)      # обычно сборщик берёт новую модель сам
         return ("перезапущен с новой моделью" if now - began >= JUDGE_HOURS * 3600
                 and (self.model.d.get("stamp") or 0) > began else "")
 
@@ -8440,6 +8491,87 @@ class Panel:
         return {"path": path, "key": file_key(size, mtime, path), "blob": blob, "dhash": int(hsh, 16), "w": w, "h": h,
                 "score": guess and guess[0]}
 
+    def live_rows(self, since):
+        """Что сборщик скачал после since, последнее первым. Прямо из его журналов: сканирования и нейросети не ждёт."""
+        now, home, name = time.time(), Path(self.app.source) / "Harvest", _harvest_module().MANIFEST
+        if now - self.live_files[0] > 20 or not self.live_files[1]:      # сбор мог только что начаться с нового сайта
+            self.live_files = (now, [*home.glob("*/" + name), *home.glob("*/part*/" + name)])
+        rows = {}
+        for journal in self.live_files[1]:
+            try:
+                info = journal.stat()
+                if info.st_mtime < since:
+                    continue
+                with journal.open("rb") as handle:      # экран открыт и ждёт новых: хватит самого конца
+                    handle.seek(max(0, info.st_size - (LIVE_TAIL if now - since > 1800 else LIVE_TAIL // 5)))
+                    lines = handle.read().splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                try:
+                    row = json.loads(line)
+                    if row["ts"] > since:
+                        rows[str(journal.parent / Path(row["file"]).name)] = row
+                except (ValueError, KeyError, TypeError):
+                    continue                      # начало обрезанной строки
+        return sorted(rows.items(), key=lambda kv: -kv[1]["ts"])
+
+    def live_list(self, at, data):
+        """«Качается сейчас»: скачанное за последние сутки, ещё не оценённое."""
+        now, db = time.time(), self.app.store.db
+        if not at:
+            rated, done = HashIndex(rated_hashes(self.app.store)), {row[0] for row in db.execute("SELECT path FROM ratings")}
+            rows = [(path, row) for path, row in self.live_rows(now - LIVE_HOURS * 3600) if path not in done
+                    and not (isinstance(row.get("dhash"), int) and rated.near(row["dhash"]))]
+            steps = {"15m": (900, "за 15 минут"), "1h": (3600, "за час"), "6h": (6 * 3600, "за 6 часов")}
+            self.live_bands = [{"key": key, "name": name, "n": sum(now - row["ts"] <= age for _path, row in rows)}
+                               for key, (age, name) in steps.items()]
+            self.live_total = len(rows)
+            if data.get("band") in steps:
+                rows = [r for r in rows if now - r[1]["ts"] <= steps[data["band"]][0]]
+            points = lambda r: r[1]["score"] if isinstance(r[1].get("score"), (int, float)) else None
+            if data.get("order") in ("best", "low"):      # взятые без просмотра, без балла: в конце
+                sign = -1 if data["order"] == "best" else 1
+                rows.sort(key=lambda r: (points(r) is None, sign * (points(r) or 0)))
+            self.live_queue = rows
+        likes = {t["name"]: t["mine"] for t in self.fav_tags()["tags"]}
+        out, near = [], HashIndex([i["dhash"] for i in self.recent_items.values() if i.get("dhash") is not None])
+        while at < len(self.live_queue) and len(out) < 30:
+            path, row = self.live_queue[at]
+            at += 1
+            code = row["dhash"] if isinstance(row.get("dhash"), int) else None
+            if not Path(path).is_file() or code is not None and near.near(code):
+                continue
+            item = self.photo_item(path) or {"path": path, "key": None, "blob": None, "dhash": code, "w": row.get("w"), "h": row.get("h"), "score": None}
+            if item["score"] is None and isinstance(row.get("score"), (int, float)):
+                item["score"] = float(row["score"])
+            if code is not None:
+                near.add(code)
+            tags = dict.fromkeys(filter(None, (self.norm_tag(t) for key in ("source_tags", "tags") if isinstance(row.get(key), list) for t in row[key])))
+            item["from"] = {"site": site_host(row.get("start") or row.get("page")),
+                            "tags": [{"name": t, "like": t in likes} for t in sorted(tags, key=lambda t: (t not in likes, not likes.get(t)))[:3]]}
+            out.append(self.recent_add(item, ago=int((now - row["ts"]) // 60)))
+        return {"items": out, "next": at if at < len(self.live_queue) else None, "weak": 0, "waiting": 0, "floor": 0,
+                "bands": self.live_bands, "first": f"За сутки · {self.live_total}", "orders": ["new", "best", "low"], "live": now,
+                "note": "" if out else "За это время новых фото нет. " + (
+                    "Сбор идёт, появятся сами." if self.harvest_running() else "Сбор сейчас стоит: включите автопилот или нажмите «🔎 Искать сейчас».")}
+
+    def live_index(self, item):
+        """Фото ещё не просканировано: посчитать признаки сейчас, чтобы оценка сразу пошла в учёбу."""
+        try:
+            info = os.stat(item["path"])
+        except OSError:
+            return False
+        row, found, _error = safe_extract((item["path"], info.st_size, int(info.st_mtime)))
+        if found is None:
+            return False
+        feats, hsh, w, h = found
+        blob, db = pack(feats), self.app.store.db
+        with db:
+            db.execute("INSERT OR REPLACE INTO photos VALUES(?,?,?,?,?,?,?,?,?)", (*row, FEATURE_VERSION, blob, hsh, w, h, None))
+        item.update(key=file_key(row[1], row[2], row[0]), blob=blob, dhash=int(hsh, 16), w=w, h=h)
+        return True
+
     def refused_rows(self):
         """Что сборщик не стал скачивать: превью лежат рядом с базой. Уже разобранное вами не показываем."""
         folder = Path(self.app.db_path).parent / "refused"
@@ -8507,7 +8639,9 @@ class Panel:
                  if (item := self.recent_items.get(row["id"])) and item.get("dhash") is not None}
         origin = self.origins(codes.values())
         for row in page["items"]:
-            if row["id"] in codes:
+            if (self.recent_items.get(row["id"]) or {}).get("from"):
+                row["from"] = self.recent_items[row["id"]]["from"]
+            elif row["id"] in codes:
                 row["from"] = origin[codes[row["id"]]]
             elif (self.recent_items.get(row["id"]) or {}).get("refused"):
                 row["from"] = {"site": site_host(self.recent_items[row["id"]]["refused"].get("page")), "tags": []}
@@ -8517,12 +8651,16 @@ class Panel:
         """Недавно появившиеся фото, новые первыми: балл модели и ваша оценка, которую можно поставить или исправить."""
         at = data.get("from") if isinstance(data.get("from"), int) and data["from"] > 0 else 0
         db, service = self.app.store.db, tuple(excluded_prefixes(self.app))
+        if isinstance(data.get("since"), (int, float)):      # «Качается сейчас» открыто: сколько прибавилось
+            return {"items": [], "next": None, "n": len(self.live_rows(data["since"]))}
         if not at and not data.get("keep"):
             self.recent_items = {}
         fields = "SELECT path,size,mtime,feats,dhash,w,h FROM photos WHERE feats IS NOT NULL AND ver=? "
         kind, floor = data.get("kind"), self.smart_settings()["floor"]
         if kind in ("auto", "topdir"):
             return self.kept_list(kind, at, data)
+        if kind == "live":
+            return self.live_list(at, data)
         if self.model and self.scores and kind in ("low", "", None):
             return self.low_list(at, str(data.get("band") or "")) if kind == "low" else self.fresh_list(at, data)
         if kind == "low":
@@ -8619,6 +8757,8 @@ class Panel:
         if item.get("refused"):                   # не скачано: 👎 и 👌 просто убирают из списка (🔥 и 👍 качает SiteBrowser.low)
             self.refused_done(item)
             return {"mine": answer, "msg": ""}
+        if item.get("blob") is None and not self.live_index(item):
+            return {"mine": "", "msg": "Этого файла уже нет или он не читается."}
         db = self.app.store.db
         if item.get("_mine") == answer:
             with db:
@@ -8981,6 +9121,7 @@ class Panel:
                     + (f" · {numbers['rate']:.0f} фото в минуту" if numbers["rate"] >= 0.5 else "") + (f" · осталось {how_long(left * 60)}" if left is not None else "")
                     + (f"\nМодель посмотрела {numbers['looked']}, не понравилось {numbers['refused']}." if numbers["looked"] else "")
                     + (f" Без просмотра, съёмками целиком, взято {trusted}." if trusted else "")
+                    + (f"\nВаши оценки сборщик учёл до: {day_time(numbers['live']['model'])}." if numbers["live"].get("model") else "")
                     + f"\nНачал {day_time(numbers['live'].get('started', now))}. {day}" + self.harvest_brake(numbers))
         elif running:
             text = "⏳ Сбор запускается: готовлю модель и открываю сайты…" + (f"\n{day}" if done else "")

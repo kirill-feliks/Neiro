@@ -2783,6 +2783,7 @@ def main(argv=None) -> int:
             live["time"] = shared.clock.read()
             live["net"] = {host: [round(v, 1) for v in row] for host, row in list(shared.pace.net.items())}
             if taste:                              # что тормозит: нейросеть или сайт
+                live["model"] = getattr(taste.judge, "stamp", 0)      # когда обучена модель, которая сейчас судит
                 live["judge"] = [round(taste.spent, 1), taste.count, round(time.time() - live["started"], 1), taste.crowd, taste.reused]
             data = json.dumps(live, ensure_ascii=False)
         try:

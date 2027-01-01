@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import random
@@ -4396,6 +4397,84 @@ class SmartModeTests(unittest.TestCase):
         self.assertTrue(Path(path(0)).exists())
         self.assertEqual(panel.recent_photos({"kind": "swept"})["items"], [])
         self.assertIn("Отсеял", panel.smart_info()["text"])
+
+    def test_photos_being_downloaded_are_shown_and_rated_before_any_scan(self):
+        panel, db, now = self.panel, self.app.store.db, time.time()
+        panel.start("scores")
+        self.assertIn("новых фото нет", panel.recent_photos({"kind": "live"})["note"])      # и пустоту не запоминает
+        home = self.root / "Harvest" / "a.example" / "part2"
+        rows = []
+        for i, age in enumerate((5, 20 * 60, 2 * 3600, 30 * 3600, 60)):
+            make_photo(home / f"n{i}.jpg", 0.5, 7000 + i)
+            with Image.open(home / f"n{i}.jpg") as img:
+                code = APP._harvest_module().dhash(img)
+            rows.append({"file": f"n{i}.jpg", "url": "x", "page": "https://www.a.example/g/1/", "ts": now - age, "dhash": code,
+                         "tags": ["beach"], **({"score": 7.5 + i / 10} if i != 1 else {})})
+        rows.append({"file": "gone.jpg", "ts": now - 3, "dhash": 12345})
+        journal = home / APP._harvest_module().MANIFEST
+        journal.write_text('ts": 1}\n' + "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        name = lambda x: Path(panel.recent_items[x["id"]]["path"]).name
+        page = panel.recent_photos({"kind": "live"})
+        self.assertEqual([name(x) for x in page["items"]], ["n0.jpg", "n4.jpg", "n1.jpg", "n2.jpg"])      # старше суток и пропавшие не здесь
+        self.assertEqual([x["score"] for x in page["items"]], [7.5, 7.9, None, 7.7])
+        self.assertEqual((page["items"][0]["ago"], page["items"][0]["from"]), (0, {"site": "a.example", "tags": [{"name": "beach", "like": False}]}))
+        self.assertEqual([name(x) for x in panel.recent_photos({"kind": "live", "band": "15m"})["items"]], ["n0.jpg", "n4.jpg"])
+        self.assertEqual([name(x) for x in panel.recent_photos({"kind": "live", "order": "best"})["items"]], ["n4.jpg", "n2.jpg", "n0.jpg", "n1.jpg"])
+        # оценка без сканирования: признаки считаются на месте, догадка модели до оценки сохранена
+        first = next(x for x in panel.recent_photos({"kind": "live"})["items"] if name(x) == "n0.jpg")
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM photos WHERE path LIKE '%part2%'").fetchone()[0], 0)
+        self.assertEqual(panel.recent_rate({"id": first["id"], "answer": "wow"})["mine"], "wow")
+        score, feats, pred = db.execute("SELECT score,feats,pred FROM ratings WHERE path=?", (str(home / "n0.jpg"),)).fetchone()
+        self.assertEqual((score, len(feats) > 50, pred), (10.0, True, 7.5))
+        self.assertEqual(panel.recent_rate({"id": first["id"], "answer": "wow"})["msg"], "Отменено.")
+        self.assertEqual(panel.recent_rate({"id": first["id"], "answer": "bad"})["mine"], "bad")
+        self.assertNotIn("n0.jpg", [name(x) for x in panel.recent_photos({"kind": "live"})["items"]])      # оценённое не возвращается
+        scan_quietly(self.app)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings WHERE path LIKE '%n0.jpg'").fetchone()[0], 1)
+        # экран открыт: сколько прибавилось; сам список при этом не сбрасывается
+        shown = dict(panel.recent_items)
+        with journal.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({**rows[2], "file": "n3.jpg", "ts": now + 5}) + "\n")
+        self.assertEqual(panel.recent_photos({"kind": "live", "since": page["live"]})["n"], 1)
+        self.assertEqual(panel.recent_items, shown)
+        lost = next(x for x in panel.recent_photos({"kind": "live"})["items"] if name(x) == "n3.jpg")
+        (home / "n3.jpg").unlink()
+        panel.recent_items[lost["id"]]["blob"] = None
+        self.assertIn("файла уже нет", panel.recent_rate({"id": lost["id"], "answer": "like"})["msg"])
+
+    def test_harvester_takes_the_retrained_model_without_a_restart(self):
+        panel, store = self.panel, self.app.store
+        with mock.patch.object(APP, "FLOOR_PAIRS", 0):
+            conf = panel.judge_conf(Path(self.app.db_path).parent)
+        judge = APP.Judge(conf)
+        old, data = judge.model, store.get("model")
+        self.assertFalse(judge.renew())                               # ничего не изменилось
+        APP.save_model(store, {**data, "stamp": judge.stamp + 100})
+        photo = next(r[0] for r in store.db.execute("SELECT path FROM photos"))
+        judge.score(Path(photo).read_bytes())
+        self.assertIs(judge.model, old)                               # проверяет раз в минуту
+        judge.look = 0
+        with contextlib.redirect_stdout(io.StringIO()):
+            judge.score(Path(photo).read_bytes())
+            for _ in range(200):
+                if judge.look:
+                    break
+                time.sleep(0.02)
+        self.assertIsNot(judge.model, old)
+        self.assertEqual(judge.stamp, data["stamp"] + 100)
+        # новой модели нужна другая нейросеть: судим прежней, сбор перезапустит панель
+        judge.net, kept = "emb2", judge.model
+        APP.save_model(store, {**data, "stamp": judge.stamp + 100, "emb2": {"share": 0}})
+        self.assertFalse(judge.renew())
+        self.assertIs(judge.model, kept)
+        # панель видит, что сборщик судит свежей моделью, и зря его не перезапускает
+        now = time.time()
+        live = {"started": now - 7 * 3600, "code": APP._harvest_module().CODE_MARK, "taste": 6}
+        with mock.patch.multiple(panel, harvest={"net": ""}, harvest_running=lambda: True, judge_conf=lambda folder: {"net": ""}), \
+                mock.patch.dict(panel.model.d, {"stamp": now - 60}):
+            for model, restart in ((0, True), (now - 60, False)):
+                with mock.patch.object(panel, "harvest_read", lambda: {**live, "model": model}):
+                    self.assertEqual(bool(panel.judge_stale(now)), restart)
 
     def test_harvester_gets_the_model_and_scores_like_the_panel(self):
         import numpy as np
