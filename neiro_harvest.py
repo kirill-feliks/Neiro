@@ -265,8 +265,11 @@ def outside_links(parser, page_url: str) -> dict[str, tuple[str, str]]:
     """Ссылки страницы на чужие сайты: {сайт: (адрес, подпись)}. Видит и адрес внутри «/out.php?url=…»."""
     here, found = site_key(page_url), {}
     for raw, text in parser.link_items:
+        named = re.fullmatch(r"(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,8})/?", text.strip(), re.I)      # «/out/15», а подпись «site.com»
         if "http" not in raw and not raw.startswith("//"):
-            continue
+            if not named or named[1].lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".html", ".htm", ".php", ".mp4", ".zip")):
+                continue
+            raw = f"https://{named[1].lower()}/"
         link = clean_url(page_url, raw)
         inner = link and re.search(r"=(https?(?::|%3A)(?:/|%2F){2}[^&]+)", link, re.I)
         link = clean_url(page_url, urllib.parse.unquote(inner.group(1))) if inner else link
@@ -561,7 +564,8 @@ class Pace:
 
 
 class Fetcher:
-    def __init__(self, delay: float, allow_local: bool, timeout: float = 20.0, workers: int = 1, pace: Pace | None = None):
+    def __init__(self, delay: float, allow_local: bool, timeout: float = 20.0, workers: int = 1, pace: Pace | None = None, tries: int = 3):
+        self.tries = tries
         self.delay, self.allow_local, self.timeout = delay, allow_local, timeout
         self.pace = pace or Pace()
         self._next: dict[str, float] = {}    # сайт → когда к нему можно обратиться снова
@@ -700,7 +704,7 @@ class Fetcher:
             headers["Referer"] = referer
         # Повторы при временных сбоях (429/5xx/таймаут) с нарастающей паузой.
         # Это честные повторы, а не обход защиты: 403/401 и запреты robots не обходятся.
-        for attempt in range(3):
+        for attempt in range(self.tries):
             began = time.monotonic()
             self._turn(host, light)
             asked, self._took.body = time.monotonic(), 0.0
@@ -717,12 +721,12 @@ class Fetcher:
                     except ValueError:
                         pause = None
                     self.tired = self.pace.slow(host, self.delay, pause, self.retry_scale) or self.tired
-                if exc.code not in (429, 500, 502, 503, 504) or attempt == 2 or self.tired:
+                if exc.code not in (429, 500, 502, 503, 504) or attempt == self.tries - 1 or self.tired:
                     raise
                 if exc.code not in (429, 503):
                     time.sleep(2.0 * (attempt + 1) * self.retry_scale)
             except (urllib.error.URLError, TimeoutError, socket.timeout):
-                if attempt == 2:
+                if attempt == self.tries - 1:
                     raise
                 time.sleep(2.0 * (attempt + 1) * self.retry_scale)
         if len(data) > limit:

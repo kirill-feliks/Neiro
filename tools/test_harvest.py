@@ -1988,7 +1988,7 @@ class SiteFinderTests(unittest.TestCase):
             self.assertEqual((good["seen"], good["good"], good["known"], len(good["shots"])), (8, 8, 0, 6))
             self.assertTrue((Path(tmp) / "shots" / good["shots"][0]).is_file())
             self.assertEqual(found["second"]["from"], [key(self.town["good"])])                # хороший сайт сам стал источником
-            self.assertEqual(found["blue"]["good"], 0)
+            self.assertEqual((found["blue"]["good"], found["blue"]["mark"]), (0, "weak"))         # пускает, но не по вкусу
             self.assertEqual(found["mine2"]["known"], found["mine2"]["seen"])                  # те же фото, что уже есть у вас
             self.assertIn("robots.txt", found["closed"]["text"])
             self.assertEqual([found[n]["mark"] for n in ("closed", "empty", "unsafe")], ["bad"] * 3)
@@ -2009,6 +2009,7 @@ class SiteFinderTests(unittest.TestCase):
             row = finder.checked[self.F.harvest.site_key(self.town["good"])]
             self.assertEqual((row["mark"], row["judged"], row["from"], row["places"][0]["url"]), ("ok", False, ["вы"], self.town["good"]))
             self.assertIn(self.F.harvest.site_key(self.town["second"]), finder.checked)
+            self.assertEqual(finder.live["given"], {self.F.harvest.site_key(self.town["good"]): 1})
 
     def test_without_internet_the_queue_is_kept(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2018,6 +2019,48 @@ class SiteFinderTests(unittest.TestCase):
                 finder.run(None)
             self.assertEqual((len(finder.queue), finder.checked), (30, {}))
             self.assertIn("нет интернета", finder.live["note"])
+
+    def test_dead_sites_are_not_taken_for_a_lost_connection(self):
+        """Многие старые сайты не открываются. Если ваш сайт отвечает, интернет есть: идём дальше, эти больше не трогаем."""
+        with tempfile.TemporaryDirectory() as tmp:
+            near = {f"s{i}.example": {"url": f"https://s{i}.example/", "from": ["a.example"]} for i in range(25)}
+            near[self.F.harvest.site_key(self.town["blue"])] = {"url": self.town["blue"], "from": ["b.example"]}
+            conf = self.conf(Path(tmp), near=near, limit=26, rates={"a.example": 0.9, "b.example": 0.1})
+            finder = self.F.Finder(conf)
+            finder.read = {self.F.harvest.site_key(self.town["mine"]): time.time()}                # ссылок больше не будет
+            with mock.patch.object(self.F.Visitor, "allowed", lambda _s, url: True if "127.0.0.1" in url else self.fail_net()):
+                finder.run(None)
+            self.assertEqual((finder.queue, finder.live["note"], finder.live["done"]), ({}, "", 26))
+            self.assertTrue(finder.checked["s1.example"]["net"])
+            self.assertEqual(finder.checked[self.F.harvest.site_key(self.town["blue"])]["mark"], "ok")
+            finder.offer({"s1.example": ("https://s1.example/", "")}, "c.example")
+            self.assertEqual(finder.queue, {})                                                    # неделю не трогаем
+            with mock.patch.object(self.F, "AGAIN_NET", -1):
+                finder.offer({"s1.example": ("https://s1.example/", "")}, "c.example")
+            self.assertIn("s1.example", finder.queue)
+
+    def test_an_old_site_without_https_is_opened_over_http(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            finder = self.F.Finder(self.conf(Path(tmp), seeds=[], skip=[], given=[self.town["second"].replace("http:", "https:")], tags={}))
+            finder.run(None)
+            row = finder.checked[self.F.harvest.site_key(self.town["second"])]
+            self.assertEqual((row["mark"], row["places"][0]["url"]), ("ok", self.town["second"]))
+
+    @staticmethod
+    def fail_net():
+        raise TimeoutError("timed out")
+
+    def test_rejected_by_the_old_check_get_a_second_chance_and_names_in_captions_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = {"a.example": "не вижу превью: скрипт", "b.example": "сайт запрещает программам сюда заходить (robots.txt)"}
+            (Path(tmp) / "found.json").write_text(json.dumps({"checked": {
+                site: {"mark": "bad", "text": text, "url": f"https://{site}/", "from": ["m"], "ts": 1} for site, text in rows.items()},
+                "read": {"https://www.mine.example/tag/": 5}}), encoding="utf-8")
+            finder = self.F.Finder(self.conf(Path(tmp)))
+            self.assertEqual((list(finder.queue), list(finder.checked), finder.read), (["a.example"], ["b.example"], {"mine.example": 5}))
+        page = H.PageParser()
+        page.feed('<a href="/out/15">Nice-Pics.com</a><a href="/f/1.jpg">photo.jpg</a><a href="/x">about us</a>')
+        self.assertEqual(H.outside_links(page, "https://my.example/"), {"nice-pics.com": ("https://nice-pics.com/", "Nice-Pics.com")})
 
     def test_names_of_sites_and_unsafe_words(self):
         key, bad = H.site_key, H.UNSAFE.search

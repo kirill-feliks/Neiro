@@ -4718,12 +4718,19 @@ class SmartModeTests(unittest.TestCase):
         shots = Path(self.app.db_path).parent / "sites_shots"
         shots.mkdir()
         (shots / "weak.jpg").write_bytes(b"x")
-        self.found(best={"good": 12}, weak={"good": 1, "shots": ["weak.jpg"]}, copy={"good": 12, "known": 16}, mine={}, broken={"mark": "bad"})
+        self.found(best={"good": 12}, weak={"good": 1, "shots": ["weak.jpg"]}, dull={"mark": "weak", "text": "модели нравится 1 из 16 превью", "ts": 200}, copy={"good": 12, "known": 16}, mine={}, broken={"mark": "bad", "text": "не открылся: timed out", "ts": 200},
+                   blank={"mark": "bad", "text": "не вижу превью: сайт рисует их скриптом", "ts": 200}, nasty={"mark": "bad", "text": "не подходит по правилам безопасности", "ts": 200})
         got = panel.finds({})
         self.assertEqual([r["site"] for r in got["rows"]], ["best.example", "copy.example", "weak.example"])
         self.assertIn("12 из 16", got["rows"][0]["text"])
         self.assertIn("x, y", got["rows"][0]["text"])
         self.assertIn("Ещё ждут проверки: 1", got["head"])
+        why = {title.split(":")[0]: names for title, _n, names in got["why"]}
+        self.assertEqual(why, {"Не открылись": "broken.example", "Модели почти ничего не понравилось": "dull.example",
+                               "Не видно крупных фото": "blank.example", "Отсеяны по опасным словам": ""})
+        panel.smart_set(finder_given=["https://best.example/", "https://mine.example/a", "https://blank.example/", "https://later.example/"])
+        self.assertEqual([(x["mark"], x["text"].split(",")[0].split(":")[0]) for x in panel.finds({})["given"]],
+                         [("ok", "подходит"), ("ok", "уже подключён"), ("bad", "не вижу превью"), ("wait", "ещё не проверен")])
         steps = [row for row in panel.trainer_steps(time.time()) if row["open"] == "find_open"]
         self.assertIn("best.example", steps[0]["text"])
         got = panel.finds({"do": "add", "site": "best.example"})
@@ -4773,14 +4780,16 @@ class SmartModeTests(unittest.TestCase):
         self.app.store.put("site_finds", {"no.example": "no", "again.example": "no"})
         (folder / "sites_near.json").write_text(json.dumps({"n.example": {"url": "https://n.example/", "from": ["mine.example"]}}), encoding="utf-8")
         with mock.patch.object(APP.subprocess, "Popen", return_value=SimpleNamespace(poll=lambda: None)) as run:
-            got = panel.finds({"do": "go", "from": "https://again.example/list мусор"})
+            got = panel.finds({"do": "go", "from": "https://again.example/list мусор plain.example/top и ещё a@b.example"})
         self.assertTrue(got["running"])
         self.assertIn("neiro_finder.py", run.call_args[0][0][2])
         conf = json.loads((folder / "finder.json").read_text(encoding="utf-8"))
         self.assertEqual(conf["seeds"][:2], ["https://www.mine.example/", "https://www.mine.example/tag/a/"])
-        self.assertEqual((conf["given"], conf["skip"]), (["https://again.example/list"], ["mine.example", "no.example", "old.example"]))
+        self.assertEqual((conf["given"], conf["skip"]), (["https://again.example/list", "https://plain.example/top"], ["mine.example", "no.example", "old.example"]))
         self.assertEqual((conf["tags"]["red dress"], list(conf["near"])), (1.0, ["n.example"]))
         self.assertTrue(Path(conf["known"]).is_file())
+        self.assertEqual([x["url"] for x in got["given"]], conf["given"])            # вставленное не пропадает
+        self.assertIn("проверю первыми", got["msg"])
         self.assertIn("Уже ищу", panel.finder_start())
 
     def test_photos_reach_the_gallery_while_the_harvest_is_still_running(self):
