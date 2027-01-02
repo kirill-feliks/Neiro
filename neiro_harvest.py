@@ -42,6 +42,7 @@ import http.client
 import ipaddress
 import json
 import os
+import random
 import re
 import selectors
 import socket
@@ -52,8 +53,8 @@ import urllib.parse
 import urllib.request
 import urllib.robotparser
 import zlib
-from collections import deque
-from html import escape
+from collections import Counter, deque
+from html import escape, unescape
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -281,6 +282,10 @@ UNSAFE = re.compile(r"teen|young|under-?\s?age|jail-?\s?bait|loli|shota|child|ki
                     r"undress-?\s?ai|слив|скрыт\w* камер|подгляд|\brape|\bforced|изнасил|насил|incest|инцест|bestial|zoophil|зоофил", re.I)
 # На этих именах у каждого свой сайт: name.blogspot.com, site.co.uk
 MANY_SITES = {"co", "com", "org", "net", "blogspot", "tumblr", "wordpress", "livejournal", "ucoz", "narod"}
+
+
+def site_host(url: str) -> str:
+    return urllib.parse.urlsplit(url).netloc.lower().removeprefix("www.")
 
 
 def site_key(url: str) -> str:
@@ -1249,36 +1254,268 @@ def variants(url: str) -> list[str]:
     return out
 
 
-def discover_sitemap(fetcher, start: str, limit: int, log=print) -> list[str]:
-    """Адреса страниц из sitemap.xml (обычного, который сайт сам публикует для роботов)."""
+MAP_MARK = "#map"                # «https://сайт/#map»: качать новое по карте сайта, а не листать списки
+MAP_FILE, MAP_INFO = "site_map.tsv", "site_map.json"
+MAP_DAYS, MAP_FILES, MAP_MOST, MAP_BYTES, MAP_SECONDS = 7, 150, 150_000, 15_000_000, 240.0
+MAP_LEAST, MAP_SEEDS = 30, 1500  # меньше стольких похожих адресов: это не съёмки; столько новых съёмок даём за один раз
+MAP_BORING, MAP_AHEAD = 2, 4     # обложки у карты обычно нет: столько неудачных первых кадров, и съёмку бросаем; сколько съёмок открывать заранее
+MAP_LATER = re.compile(r"tag|categor|model|star|author|user|news|blog|channel|page", re.I)      # такие части карты читаем последними
+MAP_LISTS = {"page", "pages", "search", "user", "users", "author", "blog", "news", "about", "channel", "channels", "site", "sites", "photographer", "studio"}
+LOC_RE = re.compile(r"<loc>\s*(?:<!\[CDATA\[)?\s*([^<\s\]]+)", re.I)
+
+
+def walk_sitemaps(fetcher, start: str, files: int = MAP_FILES, seconds: float = MAP_SECONDS, trouble=None):
+    """Адреса, которые сайт сам публикует для программ (sitemap.xml). По одному файлу: [(адрес, дата, обложка)].
+
+    trouble: сюда запишем сбои связи, чтобы не принять их за «карты нет»."""
+    def failed(exc):
+        if trouble is not None and not isinstance(exc, ValueError) and getattr(exc, "code", 599) in (429, *range(500, 600)):
+            trouble.append(str(exc))
     parts = urllib.parse.urlsplit(start)
     origin = f"{parts.scheme}://{parts.netloc}"
-    pending = [origin + "/sitemap.xml"]
+    pending, seen, until = [origin + "/sitemap.xml"], set(), time.monotonic() + seconds
     try:
         raw = fetcher._get(origin + "/robots.txt", 500_000, check_robots=False)[0]
         for line in raw.decode("utf-8", "replace").splitlines():
             if line.lower().startswith("sitemap:"):
                 pending.insert(0, line.split(":", 1)[1].strip())
-    except (urllib.error.URLError, OSError, ValueError):
-        pass
-    pages, seen = [], set()
-    while pending and len(pages) < limit and len(seen) < 20:
-        sitemap = pending.pop(0)
-        if sitemap in seen or not fetcher.allowed(sitemap):
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        failed(exc)
+    while pending and len(seen) < files and time.monotonic() < until:
+        url = clean_url(origin, pending.pop(0))
+        if not url or url in seen or not fetcher.allowed(url):
             continue
-        seen.add(sitemap)
+        seen.add(url)
         try:
-            text = fetcher._get(sitemap, 5_000_000, check_robots=False)[0].decode("utf-8", "replace")
-        except (urllib.error.URLError, OSError, ValueError):
+            data = fetcher._get(url, MAP_BYTES, check_robots=False, part=True)[0]
+            if data[:2] == b"\x1f\x8b":
+                data = inflate(data, "gzip", MAP_BYTES)
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            failed(exc)
             continue
-        for loc in re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", text):
-            loc = loc.replace("&amp;", "&")
-            if loc.lower().endswith(".xml") or "sitemap" in loc.lower() and loc.endswith(".xml.gz"):
-                pending.append(loc)
-            elif len(pages) < limit:
-                pages.append(loc)
+        text = data.decode("utf-8", "replace")
+        rows, blocks = [], re.findall(r"<url\b[^>]*>(.*?)</url>", text, re.S | re.I)
+        for block in blocks:
+            loc = LOC_RE.search(block)
+            if loc:
+                day = re.search(r"<lastmod>\s*(\d{4}-\d\d-\d\d)", block, re.I)
+                cover = re.search(r"<image:loc>\s*(?:<!\[CDATA\[)?\s*([^<\s\]]+)", block, re.I)
+                rows.append((unescape(loc[1]), day[1] if day else "", unescape(cover[1]) if cover else ""))
+        if not blocks:
+            found = [unescape(loc) for loc in LOC_RE.findall(text)] or (re.findall(r"(?m)^https?://\S+", text) if "<" not in text[:200] else [])
+            inner = [loc for loc in found if re.search(r"\.xml(?:\.gz)?(?:$|\?)|sitemap", loc, re.I)] if "<" in text[:200] else []
+            inner = [loc for loc in inner if not re.search(r"video|movie|clip", loc.rsplit("/", 1)[-1], re.I)]
+            pending = sorted(inner, key=lambda loc: bool(MAP_LATER.search(loc.rsplit("/", 1)[-1]))) + pending
+            rows = [(loc, "", "") for loc in found if loc not in set(inner)] if not inner else []
+        if rows:
+            yield rows
+
+
+def discover_sitemap(fetcher, start: str, limit: int, log=print) -> list[str]:
+    """Адреса страниц из sitemap.xml (обычного, который сайт сам публикует для роботов)."""
+    pages = []
+    for rows in walk_sitemaps(fetcher, start, files=20):
+        pages += [loc for loc, _day, _cover in rows[:limit - len(pages)]]
+        if len(pages) >= limit:
+            break
     log(f"  sitemap: найдено страниц {len(pages)}")
     return pages
+
+
+class SiteMap:
+    """Карта сайта: все его съёмки, какие у вас уже есть и какие новые.
+
+    Список адресов сайт публикует сам (sitemap). Вычитаем скачанное и то, что не понравилось модели: остаются новые съёмки,
+    и листать ради них ничего не нужно. Карта лежит в папке сайта и обновляется раз в MAP_DAYS."""
+
+    def __init__(self, folder: Path, log: "SiteLog"):
+        self.folder, self.log, self.rows, self.info = Path(folder), log, {}, {}
+        try:
+            self.info = json.loads((self.folder / MAP_INFO).read_text(encoding="utf-8"))
+            with (self.folder / MAP_FILE).open(encoding="utf-8") as handle:
+                for line in handle:
+                    path, day, cover = (line.rstrip("\n") + "\t\t").split("\t")[:3]
+                    self.rows[path] = (day, cover)
+        except (OSError, ValueError, AttributeError):
+            self.info = self.info if isinstance(self.info, dict) else {}
+
+    def old(self, now=None) -> bool:
+        age = ((now or time.time()) - float(self.info.get("ts") or 0)) / 86400
+        if self.info.get("way") == "fail":
+            return age > 1 / 24                   # сайт не открылся: попробуем ещё раз через час
+        return age > MAP_DAYS or age > 1 and self.info.get("way") == "map" and not self.info.get("left")
+
+    def build(self, fetcher, start: str, log=print):
+        host, rows, origin, trouble = site_host(start), {}, "", []
+        for part in walk_sitemaps(fetcher, start, trouble=trouble):
+            for loc, day, cover in part:
+                link = clean_url(start, loc)
+                if (not link or site_host(link) != host or is_image_link(link) or film_link(link)
+                        or UNSAFE.search(urllib.parse.unquote(link))):
+                    continue
+                parts = urllib.parse.urlsplit(link)
+                origin = origin or f"{parts.scheme}://{parts.netloc}"
+                rows[(parts.path or "/") + (f"?{parts.query}" if parts.query else "")] = (day, cover if cover.startswith("http") else "")
+            log(f"  карта сайта: адресов {len(rows)}")
+            if len(rows) >= MAP_MOST:
+                break
+        rows = self.galleries(rows)
+        if trouble and len(rows) < len(self.rows):        # связь пропала на середине: прежняя карта полнее
+            return
+        self.rows = rows
+        self.info = {"frames": self.info.get("frames") or [0, 0], "site": host, "ts": round(time.time()), "way": "map" if rows else "fail" if trouble else "none",
+                     "origin": origin, "more": len(rows) >= MAP_MOST}
+        self.write(MAP_FILE, "".join(f"{path}\t{day}\t{cover}\n" for path, (day, cover) in rows.items()))
+        self.count()
+
+    def write(self, name, text):
+        self.folder.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            part = self.folder / (name + ".part")
+            part.write_text(text, encoding="utf-8")
+            os.replace(part, self.folder / name)
+
+    @staticmethod
+    def shape(path, heads):
+        """Вид адреса: «/galleries/anna-red-12/» → ("galleries", "*"), «/2024/05/x» → ("#", "#", "*")."""
+        plain, _mark, query = path.partition("?")
+        parts = [part for part in plain.split("/") if part]
+        return tuple("#" if part.isdigit() else part if not n and len(parts) > 1 and part in heads else "*"
+                     for n, part in enumerate(parts)) + (("?",) if query else ())
+
+    def taken(self, rows):
+        """Съёмки карты, из которых фото уже у вас. Страница кадра лежит глубже, поэтому поднимаемся до адреса из карты."""
+        plain = {path.rstrip("/"): path for path in rows}
+        out = set()
+        for page in self.log.leaves():
+            while page:
+                if page in plain:
+                    above = page.rsplit("/", 1)[0]
+                    out.add(plain[above] if page.rsplit("/", 1)[1].isdigit() and above.count("/") >= 2 and above in plain else plain[page])
+                    break
+                page = page.rpartition("/")[0]
+        return out
+
+    def galleries(self, rows):
+        """Из всех адресов сайта оставить съёмки: тот же вид, что у страниц, откуда фото уже брали, а на новом сайте самый частый."""
+        first = Counter(path.split("/", 2)[1] for path in rows if path.count("/") > 1)
+        heads = {name for name, n in first.items() if n >= max(20, len(rows) / 100)}
+        known, kinds = Counter(self.shape(path, heads) for path in self.taken(rows)), Counter(self.shape(path, heads) for path in rows)
+        most = max(known.values(), default=0)
+        if most >= 3:
+            good = {kind for kind, n in known.items() if n >= max(3, most / 5)}
+        else:
+            fit = {kind: n for kind, n in kinds.items() if n >= MAP_LEAST and kind and str(kind[0]).lower() not in MAP_LISTS | TAG_SEGMENTS
+                   and not TAG_PATH_RE.search(f"/{kind[0]}/")}
+            good = {max(fit, key=fit.get)} if fit else set()
+        return {path: row for path, row in rows.items() if self.shape(path, heads) in good}
+
+    def link(self, path):
+        return self.info.get("origin", "") + path
+
+    def split(self):
+        """(уже у вас, не в вашем вкусе, новые): адреса съёмок."""
+        have, passed, left = self.taken(self.rows), set(), []
+        for path in self.rows:
+            if path in have:
+                continue
+            why = self.log.urls.get(url_key(self.link(path)))
+            if why is None:
+                left.append(path)
+            else:
+                (have if why == "dup" else passed).add(path)
+        return have, passed, left
+
+    def count(self, parts=None):
+        """Записать для панели, сколько всего, сколько есть и сколько осталось."""
+        have, passed, left = parts or self.split()
+        frames = [a + b for a, b in zip(self.info.get("frames") or [0, 0], self.log.frames)]
+        self.log.frames = [0, 0]
+        if frames[1] > 2000:
+            frames = [n / 2 for n in frames]
+        self.info.update(total=len(self.rows), have=len(have), passed=len(passed), left=len(left), frames=frames, at=round(time.time()))
+        self.write(MAP_INFO, json.dumps(self.info, ensure_ascii=False))
+
+    @staticmethod
+    def words(path):
+        return set(re.findall(r"[^\W\d_]{3,}", urllib.parse.unquote(path).casefold()))
+
+    def fresh(self, likes=None, limit=MAP_SEEDS):
+        """Новые съёмки, вероятно вкусные первыми: [(адрес, обложка)]. Каждая пятая наугад, чтобы находить новые вкусы.
+
+        По словам в адресе: что вы лайкали и что модель отвергла на этом же сайте, и ваши любимые теги."""
+        have, passed, left = parts = self.split()
+        self.count(parts)
+        likes = likes or {}
+        marks, tags = likes.get("marks") or {}, likes.get("tags") or {}
+        votes = {}
+        for page, name, judged in self.log.files:     # ваши оценки фото этой съёмки, а без них мнение модели
+            if name in marks or judged:
+                votes.setdefault(page, []).append(marks[name] if name in marks else 0.8)
+        plain = {path.rstrip("/"): path for path in have}
+        scored = {path: 0.0 for path in passed}
+        for page, own in votes.items():
+            while page and page not in plain:
+                page = page.rpartition("/")[0]
+            if page:
+                scored[plain[page]] = sum(own) / len(own)
+        base = sum(scored.values()) / len(scored) if scored else 0.0
+        seen, good = Counter(), Counter()
+        for path, value in scored.items():
+            for word in self.words(path):
+                seen[word] += 1
+                good[word] += value
+        worth = {word: (good[word] + 8 * base) / (n + 8) - base for word, n in seen.items() if n >= 3}
+        usual = float(likes.get("base") or 0)
+        loved = [(set(re.findall(r"[^\W\d_]{3,}", tag.casefold())), rate - usual) for tag, rate in tags.items()]
+        by_word = {}                                  # «red dress» ищем только среди адресов со словом red
+        for need, more in loved:
+            if need:
+                by_word.setdefault(min(need), []).append((need, more))
+
+        def value(path):
+            own = self.words(path)
+            strong = sorted((worth[word] for word in own if word in worth), key=abs)[-2:]
+            return sum(strong) + max((v for word in own if word in by_word for need, v in by_word[word] if need <= own), default=0.0)
+        rank = {path: value(path) for path in left}
+        newest = {path: self.rows[path][0] for path in left}
+        left.sort(key=lambda path: (rank[path], newest[path]), reverse=True)
+        best, rest = left[:limit - limit // 5], left[limit - limit // 5:]
+        try_out = random.sample(rest, min(len(rest), limit // 5))
+        order = []
+        for n, path in enumerate(best, 1):
+            order.append(path)
+            if n % 4 == 0 and try_out:
+                order.append(try_out.pop())
+        return [(self.link(path), self.rows[path][1]) for path in order + try_out]
+
+
+def list_size(numbers, per: int) -> dict:
+    """Сколько страниц в списке, судя по ссылкам на страницы: {last, per, sure}. sure: сайт показал последнюю («1 2 3 … 57»)."""
+    pages = sorted(set(numbers) | {1})
+    return {"last": pages[-1], "per": per, "sure": len(pages) > 1 and pages[-1] - pages[-2] > 1}
+
+
+def count_list(fetcher, url: str) -> dict | None:
+    """Размер одного тега или раздела по его первой странице."""
+    html = fetcher.page(url) if fetcher.allowed(url) else None
+    if not html:
+        return None
+    parser = PageParser()
+    with contextlib.suppress(Exception):
+        parser.feed(html)
+    base = clean_url(url, parser.base) if parser.base else url
+    tiles = page_view(html, url, True)["tiles"]
+    return list_size([page_number(link) for link in {clean_url(base or url, raw) or "" for raw in parser.links} if link and same_list(link, url)], len(tiles))
+
+
+def same_list(link: str, start: str) -> bool:
+    """Ссылка ведёт на другую страницу того же списка (/tag/x/2/, ?page=2), а не на чужой тег."""
+    if search_words(start):
+        return search_words(link) == search_words(start)          # страницы 2, 3… того же запроса
+    parts, folder = urllib.parse.urlsplit(link), urllib.parse.urlsplit(start).path.rstrip("/")
+    paged = "page" in parts.query.lower() or re.search(r"/(page/)?\d{1,3}/?$", parts.path) is not None
+    return paged and (parts.path.rstrip("/") == folder or parts.path.startswith(folder + "/"))
 
 
 class Manifest:
@@ -1543,6 +1780,7 @@ class SiteLog:
 
     def __init__(self, folder: Path, site_root: Path, taste: bool):
         self.urls, self.done, self.lock = {}, set(), threading.Lock()
+        self.files, self.frames = [], [0, 0]      # [(страница, файл, смотрела ли модель)] и сколько кадров было в скольких открытых съёмках: для карты сайта
         now = time.time()
         for row in self.rows({folder / self.NAME, site_root / self.NAME, *site_root.glob("part*/" + self.NAME),
                               site_root / "refused.jsonl", *site_root.glob("part*/refused.jsonl")}):
@@ -1555,7 +1793,7 @@ class SiteLog:
                 continue
         for row in self.rows([site_root / MANIFEST, *site_root.glob("part*/" + MANIFEST)]):
             try:
-                self.took(row.get("url") or "", row.get("page") or "")
+                self.took(row.get("url") or "", row.get("page") or "", row.get("file") or "", row.get("score") is not None)
             except (ValueError, TypeError, AttributeError):
                 continue
 
@@ -1572,11 +1810,12 @@ class SiteLog:
             except OSError:
                 continue
 
-    def took(self, url, page):
+    def took(self, url, page, file="", judged=False):
         """Фото скачано: его адрес больше не нужен, а его галерею следующие ссылки пропустят."""
         path = urllib.parse.urlsplit(page).path.rstrip("/")
         with self.lock:
             self.urls[url_key(url)] = "dup"
+            self.files.append((sys.intern(path), file, judged))
             while path.count("/") >= 2 and path not in self.done:      # в наборе уже есть и всё, что выше
                 self.done.add(path)
                 path = path.rsplit("/", 1)[0]
@@ -1584,6 +1823,11 @@ class SiteLog:
     def galleries(self):
         with self.lock:
             return set(self.done)
+
+    def leaves(self):
+        """Страницы, с которых взяты фото."""
+        with self.lock:
+            return {page for page, _file, _judged in self.files if page}
 
 
 class Seen:
@@ -2068,7 +2312,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             allow_local=False, log=print, fetcher: Fetcher | None = None,
             smart=False, deep=False, best=False, tags=False, per_tag=6, max_tags=30,
             exact_tag=False, stall_pages=80, workers=1, progress=None, shared=None, taste=None,
-            patience=0.0, waiting=None) -> dict:
+            patience=0.0, waiting=None, from_map=None) -> dict:
     """Скачать до max_photos картинок. Возвращает счётчики.
 
     tags=True — режим «теги → галереи»: стартовая страница это список тегов/категорий.
@@ -2078,6 +2322,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     самого сайта (обычно популярное выше); «топ» определяет он и фильтр качества, не вкус.
 
     patience: если за столько секунд почти ничего нового, а другие ссылки ждут (waiting()), уступить им: stats["later"].
+    from_map: [(адрес съёмки, обложка)] из карты сайта: открываем сразу их, списки не листаем.
     """
     fetcher = fetcher or Fetcher(delay, allow_local, workers=workers, pace=shared.pace if shared is not None else None)
     run_started = time.time()
@@ -2098,7 +2343,6 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     viewer_urls: set[str] = set()             # страницы одного фото внутри галереи («клик по фото»)
     gallery_root: dict[str, str] = {}         # url галереи -> её путь (чтобы не уйти в «похожие»)
     tag_pages = tags_found = 0
-    start_dir = urllib.parse.urlsplit(start).path.rstrip("/")
     inherited: dict[str, tuple[list, list]] = {}   # страница → (теги родителя, теги-источники)
     page_source_tag = slug_tag(start) if exact_tag or tags else ""
 
@@ -2108,12 +2352,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
 
     def own_pagination(link: str) -> bool:
         """exact_tag: ссылка принадлежит тому же тегу (его страницы 2, 3… или ?page=2), другие теги — нет."""
-        if search_words(start):
-            return search_words(link) == search_words(start)      # страницы 2, 3… того же запроса
-        parts = urllib.parse.urlsplit(link)
-        paged = ("page" in parts.query.lower()
-                 or re.search(r"/(page/)?\d{1,3}/?$", parts.path) is not None)
-        return paged and (parts.path.rstrip("/") == start_dir or parts.path.startswith(start_dir + "/"))
+        return same_list(link, start)
 
     if tags:
         depth = max(depth, 6)                  # границы задают max_pages / max_tags / per_tag
@@ -2165,6 +2404,21 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     relied: set[str] = set()                  # фото и страницы кадров, которые взяли так
     clock = shared.clock if shared is not None else Clock()
     site_tags: dict[str, str] = {}
+    boring, opened = MAP_BORING if from_map is not None else BORING, []      # opened: съёмки из карты, которые открыли
+    if from_map is not None:
+        queue.clear()
+        for link, cover in from_map:
+            parts = urllib.parse.urlsplit(link)
+            if link in seen_pages or parts.path.rstrip("/") in done_galleries or seen.why(link):
+                continue
+            seen_pages.add(link)
+            post_urls.add(link)
+            gallery_root[link] = parts.path.rstrip("/") + "/"
+            gallery_link[gallery_root[link]] = link
+            inherited[link] = ([], [])
+            if cover:
+                covers[link] = cover
+            queue.append((link, 1))
 
     def follow(root, url, good):
         """Посмотрели кадр. Если перед ним в съёмке был удачный, это проверка: можно ли брать следующие не глядя."""
@@ -2182,7 +2436,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
         if bulk:
             follow(root, url, False)
         if (root in gallery_link and root not in dry_galleries
-                and bad_run[root] >= (BORING_LATER if saved_in.get(root) else BORING)):
+                and bad_run[root] >= (BORING_LATER if saved_in.get(root) else boring)):
             dry_galleries.add(root)
             if not saved_in.get(root):
                 seen.add(gallery_link[root], "taste")
@@ -2225,6 +2479,15 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                 suspect.add(root)
             else:
                 taste.warm(data, slack, None if only_look else functools.partial(good, data), lambda: root not in dry_galleries)
+        return then
+
+    def first_frames(link):
+        """Съёмка из карты, обложки нет: вместо неё заранее смотрим первые кадры, пока идёт предыдущая съёмка."""
+        def then(html):
+            for tile in page_view(html, link, True)["tiles"][:MAP_BORING]:
+                if tile["src"] and tile["src"] != tile["url"] and not seen.why(tile["url"]) and fetcher.allowed(tile["src"]):
+                    fetcher.prefetch_image(tile["src"], link, room=5, light=True, then=glance(tile["url"], taste.THUMB_SLACK, link, only_look=True))
+            return ()
         return then
 
     def glance_full(key):
@@ -2337,15 +2600,25 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             except OSError:
                 pass
 
+    def mine(link):
+        """Съёмка из карты: занять её для этого потока. Нет, если её уже взял поток, который листает тег."""
+        if link not in claimed and gallery_link.get(gallery_root.get(link)) == link:
+            parts = urllib.parse.urlsplit(link)
+            claimed[link] = shared is None or shared.claim_gallery(parts.netloc, parts.path)
+        return claimed.get(link, True)
+    claimed: dict[str, bool] = {}
     marks = Marks(site_root)
     pager = Pager(start, marks.get(start))
+    size = {key: marks.get(start)[key] for key in ("last", "per", "sure") if key in marks.get(start)}      # сколько всего в этом списке
     counted_at = (time.monotonic(), 0)
 
     def turn_page(number, state):
         """Страница списка разобрана: поставить в очередь следующую нужную."""
         follow = pager.after(number, state)
-        if pager.shape and pager.far > 1:
-            marks.put(start, pager.keep())
+        if pager.high and pager.high - pager.low <= 1:          # дошли до конца списка
+            size.update(last=pager.high - 1, sure=True)
+        if pager.shape and pager.far > 1 or size:
+            marks.put(start, {**size, **pager.keep()})
         if follow is not None and pager.shape:
             open_list(pager.url(follow))
 
@@ -2399,6 +2672,8 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                 counted_at = (time.monotonic(), stats["saved"])
             page_url, level = queue.popleft()
             queue_before = len(queue)
+            if from_map is not None and not mine(page_url):
+                continue                                # её уже открыл другой поток, который листает тег
             if gallery_root.get(page_url) in dry_galleries and (page_url in post_urls or page_url in viewer_urls):
                 continue                                # галерея уже скачана раньше: не открываем её страницы
             if tags and page_url != start:
@@ -2421,9 +2696,11 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                 for ahead, _lvl in list(itertools.islice(queue, fetcher.workers * 2)):
                     if gallery_root.get(ahead) in dry_galleries:
                         continue
+                    if from_map is not None and not mine(ahead):
+                        continue
                     if taste and ahead in post_urls:    # до дальних галерей дело может и не дойти: не занимаем очередь к сайту
                         galleries += 1
-                        if galleries > 1:
+                        if galleries > (1 if from_map is None else MAP_AHEAD):
                             break
                     if taste and ahead in viewer_urls and trust.get(gallery_root.get(ahead), 0) > free:
                         free += 1                       # этот кадр возьмём без просмотра: сразу его страница и фото
@@ -2442,7 +2719,8 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                     if gallery_root.get(ahead) not in dry_galleries and fetcher.allowed(ahead):
                         # с моделью фото галереи сначала смотрим по превью, вслепую не качаем
                         fetcher.prefetch_page(ahead, viewer_images(ahead)
-                                              if ahead in viewer_urls or ahead in post_urls and not taste else None)
+                                              if ahead in viewer_urls or ahead in post_urls and not taste else
+                                              first_frames(ahead) if from_map is not None and ahead in post_urls else None)
             try:
                 with clock.of("site"):
                     html = fetcher.page(page_url)
@@ -2469,6 +2747,8 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                     if not (gone and (pager.trying and page_url == pager.trying[1] or pager.number(page_url) > 1)):      # дальше конца списка: это не ошибка
                         stats["errors"] += 1
                         log(f"  страница не открылась ({exc}): {page_url}")
+                    if gone and from_map is not None and page_url in post_urls:
+                        seen.add(page_url, "broken")       # в карте есть, а на сайте уже нет
             if html is None:
                 if pager.trying and page_url == pager.trying[1]:
                     guess_page(page_url)
@@ -2628,6 +2908,14 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             if progress:
                 progress(stats)
             root_of = gallery_root.get(page_url)
+            if root_of and gallery_link.get(root_of) == page_url:      # сколько кадров в съёмке: панель прикинет, сколько фото на сайте
+                inner = {clean_url(base or page_url, raw) for raw in parser.thumb_links} - {None, page_url}
+                count = (len({raw for weight, raw in parser.images if weight == 4})           # превью ведёт сразу на фото
+                         + sum(urllib.parse.urlsplit(link).path.startswith(root_of) for link in inner))      # или на страницу кадра
+                if count:
+                    journal.frames = [journal.frames[0] + count, journal.frames[1] + 1]
+                if from_map is not None and not failed:
+                    opened.append(root_of)
             if tags and root_of and (page_url in post_urls or page_url in viewer_urls):
                 done = gallery_progress.setdefault(root_of, [0, 0])
                 done[0] += not failed
@@ -2729,6 +3017,10 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                         for link in sorted({clean_url(base or page_url, raw) or "" for raw in parser.links}, key=page_number):
                             if link and page_number(link) > 1 and own_pagination(link):
                                 pager.learn(link)
+                        if page_url == start and met and not per_tag:
+                            shown = list_size([page_number(link) for link in {clean_url(base or page_url, raw) or "" for raw in parser.links}
+                                               if link and own_pagination(link)], met)
+                            size.update(shown if shown["last"] >= size.get("last", 0) or shown["sure"] else {"per": met})
                         met += stats["saved"] + stats["skipped"] + stats["duplicates"] - counted      # фото прямо на странице списка
                         face = frozenset(parser.thumb_links)
                         state = "none" if not met or face in pager.faces else "new" if taken or stats["saved"] > saved_before else "old"
@@ -2787,6 +3079,10 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
         log("\nОстановлено вручную — то, что скачано, сохранено.")
     finally:
         fetcher.close()
+        busy = {gallery_root.get(link) for link, _level in queue}
+        for root in opened[:-1]:                  # открыли, а брать нечего: в следующий раз карта их не предложит
+            if not saved_in.get(root) and root not in busy and not seen.why(gallery_link[root]):
+                seen.add(gallery_link[root], "taste" if root in tasteless else "dup" if gallery_dups.get(root) else "small")
         host = urllib.parse.urlsplit(start).netloc.lower()
         save_tag_links(site_root, {name: link for name, link in site_tags.items()
                                    if urllib.parse.urlsplit(link).netloc.lower() == host}, shared.lock if shared else None)
@@ -2963,7 +3259,7 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
                   **({"tags": list(tags)} if tags else {}),
                   **({"source_tags": list(source_tags)} if source_tags else {})})
     if seen is not None:
-        seen.log.took(url, page_url)
+        seen.log.took(url, page_url, name, score is not None)
     if shared is not None and value is not None:
         with shared.lock:
             shared.known.add(mark)                 # второй раз это фото узнаем уже по превью
@@ -3049,7 +3345,7 @@ def is_single_tag(url: str) -> bool:
 
 def run_one(url, folder, number, depth, pages, side, delay, stay, allow_local,
             smart=True, deep=False, best=False, tags=False, per_tag=6, max_tags=30, exact_tag=False,
-            log=print, stall_pages=80, workers=1, progress=None, shared=None, taste=None, patience=0.0, waiting=None):
+            log=print, stall_pages=80, workers=1, progress=None, shared=None, taste=None, patience=0.0, waiting=None, from_map=None):
     try:
         return harvest(url, folder, max_photos=number, depth=max(0, min(depth, 6)),
                        max_pages=max(1, min(pages, 2000)), min_side=max(0, side),
@@ -3057,7 +3353,7 @@ def run_one(url, folder, number, depth, pages, side, delay, stay, allow_local,
                        smart=smart, deep=deep, best=best, tags=tags,
                        per_tag=max(0, min(per_tag, 1000)), max_tags=max(0, min(max_tags, 5000)),
                        exact_tag=exact_tag, log=log, stall_pages=stall_pages,
-                       workers=workers, progress=progress, shared=shared, taste=taste, patience=patience, waiting=waiting)
+                       workers=workers, progress=progress, shared=shared, taste=taste, patience=patience, waiting=waiting, from_map=from_map)
     except ValueError as exc:
         print(f"Ошибка: {exc}")
         return {"saved": 0, "folder": str(folder), "pages": 0, "small": 0, "duplicates": 0,
@@ -3069,7 +3365,7 @@ def read_links(args) -> list[str]:
     raw = list(args.url or [])
     if args.list:
         for line in Path(args.list).expanduser().read_text(encoding="utf-8").splitlines():
-            line = line.split("#", 1)[0].strip()
+            line = line.split("#", 1)[0].strip() + (MAP_MARK if line.strip().endswith("/" + MAP_MARK) else "")
             if line:
                 raw.append(line)
     links, seen = [], set()
@@ -3093,6 +3389,65 @@ def print_summary(stats):
     print(f"  Папка: {stats['folder']}")
     print("  Дальше: панель NEIRO → «🔄 Найти новые фото и папки» → выберите эту папку "
           "→ «⭐ Лучшие фото».\n")
+
+
+def map_seeds(url, folder, shared, args, log):
+    """Новые съёмки сайта для «https://сайт/#map»: карту, если её нет или она устарела, сначала строим."""
+    site_root = folder.parent if folder.name.startswith("part") else folder
+    journal = shared.once(("site", str(site_root)), lambda: SiteLog(folder, site_root, bool(args.judge)))
+
+    def load():
+        site = SiteMap(site_root, journal)
+        if site.old():
+            log("Строю карту сайта: беру список страниц, который сайт сам публикует для программ.")
+            fetcher = Fetcher(args.delay, args.allow_local, pace=shared.pace)
+            try:
+                site.build(fetcher, url, log)
+            finally:
+                fetcher.close()
+        return site
+    site = shared.once(("map", str(site_root)), load)
+    if not site.rows:
+        log("Сайт не открылся, карту построю в другой раз." if site.info.get("way") == "fail"
+            else "Сайт не публикует список своих съёмок: новое ищу по тегам и разделам.")
+        return site, []
+    likes = {}
+    if args.likes:
+        with contextlib.suppress(OSError, ValueError):
+            likes = json.loads(Path(args.likes).read_text(encoding="utf-8"))
+    seeds = site.fresh(likes)
+    log(f"Карта сайта: съёмок {site.info['total']}, у вас {site.info['have']}, не в вашем вкусе {site.info['passed']}, новых {site.info['left']}. Иду сразу к новым.")
+    return site, seeds
+
+
+def run_count(links, args) -> int:
+    """Только посчитать: карта каждого сайта и размер каждой ссылки. Фото не качаются."""
+    sites = {}
+    for url in links:
+        sites.setdefault(urllib.parse.urlsplit(url).netloc.lower(), []).append(url)
+
+    def one(urls):
+        folder = Path(args.root).expanduser() / "Harvest" / safe_name(urllib.parse.urlsplit(urls[0]).netloc)
+        fetcher, marks = Fetcher(args.delay if args.delay is not None else 1.0, args.allow_local), Marks(folder)
+        try:
+            site = SiteMap(folder, SiteLog(folder, folder, True))
+            site.build(fetcher, urls[0], lambda *_: None)
+            print(f"{site_host(urls[0])}: " + (f"съёмок {site.info['total']}, новых {site.info['left']}" if site.rows else "списка страниц нет"), flush=True)
+            for url in urls:
+                if url.endswith(MAP_MARK):
+                    continue
+                with contextlib.suppress(urllib.error.URLError, OSError, ValueError):
+                    size = count_list(fetcher, url)
+                    if size and size["per"] >= 3:
+                        folder.mkdir(parents=True, exist_ok=True)
+                        marks.put(url, {**marks.get(url), **size})
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            print(f"{site_host(urls[0])}: не получилось посчитать ({exc})", flush=True)
+        finally:
+            fetcher.close()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(one, sites.values()))
+    return 0
 
 
 def run_list_tags(links, args) -> int:
@@ -3154,6 +3509,8 @@ def main(argv=None) -> int:
                         help="ссылки — конкретные теги (из списка): ходить только по ним и их страницам")
     parser.add_argument("--list-tags", action="store_true",
                         help="только найти теги/категории по ссылке и вывести список, фото не скачивать")
+    parser.add_argument("--count", action="store_true", help="только посчитать, сколько на сайтах съёмок и сколько ещё не скачано")
+    parser.add_argument("--likes", help="файл JSON от панели: ваши оценки и любимые теги, чтобы по карте сайта сначала идти к похожему")
     parser.add_argument("--out-json", help="куда записать список тегов (для --list-tags)")
     parser.add_argument("--shares", help="файл JSON {ссылка: сколько фото}: своё число для каждой ссылки вместо --max")
     parser.add_argument("--judge", help="файл JSON от панели: качать только то, что понравится по мнению вашей модели")
@@ -3174,6 +3531,8 @@ def main(argv=None) -> int:
     links = read_links(args)
     if args.list_tags:
         return run_list_tags(links, args)
+    if args.count:
+        return run_count(links, args)
     known = load_known(args.known)
     if known:
         print(f"Учтено фото вашей галереи (не буду скачивать копии): {known}")
@@ -3267,6 +3626,12 @@ def main(argv=None) -> int:
 
     near_file = Path(args.stats).with_name(NEAR_SITES) if args.stats else None
 
+    def count_maps():
+        """Сколько нового осталось на сайтах, где идём по карте: панель показывает это и во время сбора."""
+        for key, (_lock, site_map) in list(shared.journals.items()):
+            if key[0] == "map" and site_map is not None and site_map.rows:
+                site_map.count()
+
     def writer():
         turn = 0
         while not stop_writer.wait(2.0):
@@ -3274,6 +3639,8 @@ def main(argv=None) -> int:
             turn += 1
             if turn % 30 == 0:                 # сбор могут остановить в любую минуту
                 shared.keep_sites(near_file)
+            if turn % 30 == 10:
+                count_maps()
     if args.stats:
         threading.Thread(target=writer, daemon=True).start()
 
@@ -3293,11 +3660,14 @@ def main(argv=None) -> int:
                     return
                 number, url, had = waiting.popleft()
             say(f"\n=== [{number}/{len(links)}] {url} ===")
-            tags = args.tags or (not args.no_tags and looks_like_tag_index(url))
+            by_map = url.endswith(MAP_MARK)
+            tags = args.tags or by_map or (not args.no_tags and looks_like_tag_index(url))
             # ссылка на один тег: качаем именно его, в соседние теги не уходим
-            exact = args.exact_tags or (tags and not args.tags and is_single_tag(url))
+            exact = args.exact_tags or by_map or (tags and not args.tags and is_single_tag(url))
             per_tag = args.per_tag or (2 if args.spread and tags and not exact else 0)
-            if exact and not args.exact_tags:
+            if by_map:
+                pass
+            elif exact and not args.exact_tags:
                 say("Это один тег: качаю только его.")
             elif tags:
                 say("Режим «теги → галереи»: захожу в теги, открываю галереи по превью "
@@ -3315,6 +3685,9 @@ def main(argv=None) -> int:
                         row[name] += stats.get(name, 0) - prev.get(name, 0)
                     base_saved[url] = {n: stats.get(n, 0) for n in SITE_COUNTS}
                     live["full"] = live.get("full") or stats.get("full", 0)
+            site_map, seeds = map_seeds(url, site_folder, shared, args, say) if by_map else (None, None)
+            if by_map and not seeds:
+                continue
             with shared.clock.lane():
                 stats = run_one(url, site_folder, max(1, shares.get(url, args.max) - had), depth, max(pages, 2000) if tags else pages,
                                 side, args.delay, True if tags else not whole, args.allow_local,
@@ -3322,7 +3695,9 @@ def main(argv=None) -> int:
                                 tags=tags, per_tag=per_tag, max_tags=args.max_tags,
                                 exact_tag=exact, log=say, stall_pages=args.stall_pages,
                                 workers=speed["workers"], progress=on_progress, shared=shared, taste=taste,
-                                patience=PATIENCE, waiting=lambda: bool(waiting))
+                                patience=PATIENCE, waiting=lambda: bool(waiting), from_map=seeds)
+            if by_map:
+                site_map.count()
             with lock:
                 if stats.get("later") and (stats["saved"] or url not in left):      # дважды подряд пусто: в этом сборе не возвращаемся
                     waiting.append((number, url, had + stats["saved"]))
@@ -3354,6 +3729,7 @@ def main(argv=None) -> int:
     if taste:
         taste.close()
     stop_writer.set()
+    count_maps()
     live["done"] = True
     write_live()
     if near_file:

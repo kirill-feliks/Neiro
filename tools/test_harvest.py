@@ -1716,6 +1716,191 @@ class InstantDuplicateTests(unittest.TestCase):
         fetcher.close()
 
 
+class SiteMapTests(unittest.TestCase):
+    """Карта сайта: новые съёмки видно сразу, списки листать не нужно."""
+    WORDS = ("red", "beach", "office", "garden")
+
+    def setUp(self):
+        self.asked, self.gone, self.sitemap, self.packed = [], set(), True, False
+        names = self.names = [f"{self.WORDS[n % 4]}-look-{1000 + n}" for n in range(60)]
+        test = self
+
+        class Site(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                path, kind, body = self.path, "text/html", None
+                test.asked.append(path)
+                gallery, photo = re.fullmatch(r"/gallery/(\w+)-look-(\d+)/", path), re.fullmatch(r"/([ft])/(\d+)_(\d)\.jpg", path)
+                if path == "/robots.txt":
+                    body, kind = f"User-agent: *\nDisallow: /gallery/garden-look-1003/\nSitemap: {test.base}/index.xml".encode(), "text/plain"
+                elif path == "/index.xml" and test.sitemap:
+                    body = (f"<sitemapindex><sitemap><loc>{test.base}/tags-1.xml</loc></sitemap><sitemap><loc>{test.base}/videos.xml</loc></sitemap>"
+                            f"<sitemap><loc>{test.base}/posts-1.xml.gz</loc></sitemap></sitemapindex>").encode()
+                elif path == "/posts-1.xml.gz":
+                    urls = [*(f"/gallery/{name}/" for name in names), "/gallery/school-look-1900/", "/video/clip-1/"]
+                    body = gzip.compress(("<urlset>" + "".join(f"<url><loc><![CDATA[{test.base}{u}]]></loc><lastmod>2026-01-{n % 28 + 1:02}T00:00:00Z</lastmod></url>"
+                                                                for n, u in enumerate(urls)) + "</urlset>").encode())
+                elif path == "/tags-1.xml":
+                    body = ("<urlset>" + "".join(f"<url><loc>{test.base}/tag/t{n}/</loc></url>" for n in range(80)) + "</urlset>").encode()
+                elif path == "/tag/t1/":
+                    body = ("".join(f'<a href="/gallery/{name}/"><img src="/t/{name[-4:]}_0.jpg"></a>' for name in names[:12])
+                            + "".join(f'<a href="/tag/t1/page/{n}/">{n}</a>' for n in (2, 3, 9))).encode()
+                elif gallery and gallery[2] not in test.gone:
+                    body = "".join(f'<a href="/f/{gallery[2]}_{k}.jpg"><img src="/t/{gallery[2]}_{k}.jpg"></a>' for k in range(1, 5)).encode()
+                elif photo:
+                    good, rnd = int(photo[2]) % 4 == 0, random.Random(path[3:])      # нравятся съёмки со словом red
+                    image = Image.new("RGB", (48, 56))
+                    image.putdata([tuple(v + rnd.randrange(50) for v in ((200, 60, 20) if good else (20, 60, 200))) for _ in range(48 * 56)])
+                    out = io.BytesIO()
+                    image.resize((60, 70) if photo[1] == "t" else (600, 700), Image.Resampling.BICUBIC).save(out, "JPEG", quality=92)
+                    body, kind = out.getvalue(), "image/jpeg"
+                if body is None:
+                    return self.send_error(404)
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.base = f"http://127.0.0.1:{server.server_port}"
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.folder = self.root / "Harvest" / H.safe_name(self.base.split("//")[1])
+        self.folder.mkdir(parents=True)
+
+    def rows(self, name, rows):
+        with (self.folder / name).open("a", encoding="utf-8") as handle:
+            handle.writelines(json.dumps(row) + "\n" for row in rows)
+
+    def have(self, numbers, **more):
+        self.rows(H.MANIFEST, [{"page": f"{self.base}/gallery/{self.names[n]}/", "url": f"{self.base}/f/{1000 + n}_1.jpg", "sha256": str(n),
+                                "file": f"site_{n:05}_abcdef12.jpg", **more} for n in numbers])
+
+    def map(self, build=True):
+        site = H.SiteMap(self.folder, H.SiteLog(self.folder, self.folder, True))
+        if build:
+            fetcher = H.Fetcher(0, True)
+            site.build(fetcher, self.base + "/#map", lambda *_: None)
+            fetcher.close()
+        return site
+
+    def run_map(self, **kw):
+        shared, args = H.RunShared(), mock.Mock(judge="x", delay=0, allow_local=True, likes=None)
+        taste = H.Taste(RedJudge(), 6, 4)
+        site, seeds = H.map_seeds(self.base + "/#map", self.folder, shared, args, lambda *_: None)
+        stats = H.harvest(self.base + "/#map", self.folder, from_map=seeds, **{
+            "max_photos": 500, "delay": 0, "min_side": 300, "min_bytes": 1000, "allow_local": True, "log": lambda *_: None, "tags": True,
+            "exact_tag": True, "per_tag": 0, "max_tags": 0, "max_pages": 400, "shared": shared, "taste": taste, **kw})
+        site.count()
+        return stats, site.info
+
+    def test_map_keeps_only_photo_sets_and_subtracts_what_you_have(self):
+        self.have([0, 4, 8])
+        self.rows("seen.jsonl", [{"url": f"{self.base}/gallery/{self.names[1]}/", "why": "taste", "ts": time.time()}])
+        site = self.map()
+        self.assertEqual(len(site.rows), 60)                                       # теги, ролики и запрещённое слово не вошли
+        self.assertEqual({k: site.info[k] for k in ("way", "total", "have", "passed", "left")}, {"way": "map", "total": 60, "have": 3, "passed": 1, "left": 56})
+        self.assertNotIn("/videos.xml", self.asked)
+        again = self.map(build=False)                                              # карта прочитана с диска
+        self.assertEqual((again.rows, again.old()), (site.rows, False))
+        self.assertTrue(again.old(time.time() + 8 * 86400))
+
+    def test_new_site_without_downloads_is_counted_too(self):
+        self.assertEqual(self.map().info["total"], 60)                             # тегов 80, но это списки, а не съёмки
+
+    def test_likely_favourites_come_first_and_some_at_random(self):
+        self.have(range(0, 20, 4))
+        self.have(range(1, 20, 4))
+        site = self.map()
+        marks = {f"site_{n:05}_abcdef12.jpg": 1.0 if n % 4 == 0 else 0.0 for n in range(20)}
+        first = [link for link, _cover in site.fresh({"marks": marks}, limit=10)]
+        self.assertEqual(len(first), 10)
+        self.assertGreaterEqual(sum("/red-" in link for link in first), 8)
+        self.assertLess(sum("/beach-" in link for link in first[:8]), 2)
+        loved = [link for link, _cover in site.fresh({"tags": {"office": 0.9}, "base": 0.2}, limit=10)]
+        self.assertGreaterEqual(sum("/office-" in link for link in loved), 8)
+        self.assertEqual(len(site.fresh({})), 50)                                  # без подсказок идут все новые
+
+    def test_harvest_goes_straight_to_new_sets_and_does_not_offer_them_again(self):
+        self.have(range(0, 40, 4))
+        self.gone.add("1040")
+        for workers in (1, 4):
+            with self.subTest(workers=workers):
+                self.asked.clear()
+                stats, info = self.run_map(workers=workers)
+                if workers == 1:
+                    self.assertEqual((stats["saved"], stats["errors"]), (4 * 4, 1))          # 5 новых red, одной на сайте уже нет
+                    self.assertEqual(info["frames"][0] / info["frames"][1], 4)
+                self.assertFalse([path for path in self.asked if path.startswith("/tag/")])
+                self.assertNotIn("/gallery/garden-look-1003/", self.asked)                   # запрет сайта действует и на карту
+                self.assertLessEqual(info["left"], 2)                                        # запрещённая и последняя открытая
+                self.assertFalse([p for p in self.asked if p.startswith("/gallery/")] and workers == 4 and len(
+                    [p for p in self.asked if p.startswith("/gallery/")]) > 2)               # второй раз то же самое не открываем
+
+    def test_site_without_a_list_says_so(self):
+        self.sitemap = False
+        site = self.map()
+        self.assertEqual((site.info["way"], site.rows, site.old()), ("none", {}, False))
+        seeds = H.map_seeds(self.base + "/#map", self.folder, H.RunShared(), mock.Mock(judge="", delay=0, allow_local=True, likes=None), lambda *_: None)[1]
+        self.assertEqual(seeds, [])
+
+    def test_broken_connection_is_not_taken_for_a_missing_map(self):
+        def answer(url, *_args, **_kw):
+            if url.endswith("robots.txt"):
+                return b"", "text/plain"
+            raise urllib.error.HTTPError(url, 503, "busy", {}, None)
+        broken = mock.Mock(_get=answer, allowed=lambda url: True)
+        site = self.map(build=False)
+        site.build(broken, self.base + "/#map", lambda *_: None)
+        self.assertEqual((site.info["way"], site.old(), site.old(time.time() + 7200)), ("fail", False, True))      # через час попробуем снова
+        good = self.map()
+        good.build(broken, self.base + "/#map", lambda *_: None)
+        self.assertEqual((len(good.rows), good.info["way"]), (60, "map"))          # прежняя карта цела
+
+    def test_shape_of_the_address_is_learned_from_photos_you_have(self):
+        rows = {**{f"/{name}/": ("", "") for name in self.names}, **{f"/model/m{n}/": ("", "") for n in range(90)}}
+        self.rows(H.MANIFEST, [{"page": f"{self.base}/{name}/{k}/", "url": f"{self.base}/f/{name}{k}.jpg", "sha256": name + str(k)} for name in self.names[:5] for k in (1, 2)])
+        site = self.map(build=False)
+        self.assertEqual(len(site.galleries(rows)), 60)
+        self.assertEqual(len(site.taken(rows)), 5)                                 # страница кадра лежит глубже съёмки
+        numbered = {**{f"/set/{n}/": ("", "") for n in range(50)}, **{f"/set/{n}/{k}/": ("", "") for n in range(50) for k in (1, 2, 3)}}
+        self.rows(H.MANIFEST, [{"page": f"{self.base}/set/{n}/{k}/", "url": f"{self.base}/f/s{n}{k}.jpg", "sha256": f"s{n}{k}"} for n in range(5) for k in (1, 2)])
+        self.assertEqual(len(self.map(build=False).galleries(numbered)), 50)       # съёмки, а не отдельные кадры
+
+    def test_size_of_one_tag(self):
+        self.assertEqual(H.list_size([2, 3, 9], 12), {"last": 9, "per": 12, "sure": True})
+        self.assertEqual(H.list_size([2, 3, 4], 12)["sure"], False)
+        self.assertEqual(H.list_size([], 12)["last"], 1)
+        code = H.main([self.base + "/tag/t1/", self.base + "/#map", "--count", "--root", str(self.root), "--allow-local", "--delay", "0"])
+        self.assertEqual(code, 0)
+        self.assertEqual({k: H.Marks(self.folder).get(self.base + "/tag/t1/")[k] for k in ("last", "per", "sure")}, {"last": 9, "per": 12, "sure": True})
+        self.assertEqual(json.loads((self.folder / H.MAP_INFO).read_text(encoding="utf-8"))["total"], 60)
+        self.assertFalse(list(self.folder.glob("*.jpg")))
+
+    def test_program_takes_the_map_link_from_the_list_file(self):
+        self.have(n for n in range(60) if n not in (0, 4, 48, 52, 56))             # две новые съёмки видны и на странице тега
+        listed, live = self.root / "links.txt", self.root / "live.json"
+        listed.write_text(f"{self.base}/#map\n{self.base}/tag/t1/  # любимый\n", encoding="utf-8")
+        with mock.patch.dict(H.SPEEDS, {"max": {"delay": 0.0, "workers": 2, "lanes": 2}}):
+            code = H.main(["--list", str(listed), "--root", str(self.root), "--allow-local", "--speed", "max", "--max", "400", "--min-side", "300",
+                           "--stats", str(live), "--no-filter"])
+        self.assertEqual(code, 0)
+        links = json.loads(live.read_text(encoding="utf-8"))["by_link"]
+        self.assertEqual(set(links), {self.base + "/#map", self.base + "/tag/t1/"})
+        self.assertGreaterEqual(links[self.base + "/#map"]["saved"], 3 * 4)
+        self.assertEqual(sum(row["saved"] for row in links.values()), 5 * 4)
+        starts = {json.loads(line).get("start") for path in self.folder.rglob(H.MANIFEST) for line in path.read_text(encoding="utf-8").splitlines()}
+        self.assertIn(self.base + "/#map", starts)                                 # панель увидит, сколько удачных дала карта
+        pages = [path for path in self.asked if path.startswith("/gallery/")]
+        self.assertEqual(len(pages), len(set(pages)))                              # поток по тегу и поток по карте не открывают одно и то же
+
+
 class SharedRunTests(unittest.TestCase):
     """Один запуск — одна память на все потоки; второй сбор рядом не запускается."""
 

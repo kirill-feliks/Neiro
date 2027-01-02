@@ -5166,11 +5166,116 @@ class SmartModeTests(unittest.TestCase):
         (Path(self.app.db_path).parent / "harvest_live.json").write_text(json.dumps({"started": 99.0, "sites": {"a.example": {"saved": 7, "skipped": 900}}}), encoding="utf-8")
         self.assertGreater(panel.site_repeats(panel.site_counts()["a.example"]), 0.8)                    # новый сбор весит больше старого
 
+    def site_map(self, host, lists=None, **info):
+        folder = self.root / "Harvest" / host
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "site_map.json").write_text(json.dumps({"site": host, "ts": time.time(), "way": "map", "origin": f"https://{host}", **info}), encoding="utf-8")
+        (folder / "pages.json").write_text(json.dumps({url: {"ts": time.time(), **row} for url, row in (lists or {}).items()}), encoding="utf-8")
+
+    def test_sites_page_shows_how_much_is_left_on_the_site(self):
+        panel, tag = self.panel, "https://a.example/tag/x/"
+        panel.smart_settings({"links": f"{tag} https://b.example/ https://c.example/"})
+        self.site_photos("a.example", tag, 40, 9.0)
+        panel.harvest_log_add({"started": 50.0, "sites": {"a.example": {"saved": 5, "looked": 5, "skipped": 900, "pages": 9}}}, 90.0)
+        self.site_map("a.example", {tag: {"last": 50, "per": 20, "sure": True, "page": 30, "back": [7, 8]}, "https://a.example/tag/y/": {"last": 4, "per": 20, "sure": False}},
+                      total=1500, have=900, passed=200, left=400, frames=[300, 20], at=time.time())
+        self.site_map("b.example", way="none")
+        rows = {row["site"]: row for row in panel.sites({})["rows"]}
+        a = rows["a.example"]
+        self.assertIn("примерно 1 500, новых осталось 400", a["map"])
+        self.assertIn("около 22 500 фото", a["size"])                              # 15 кадров на съёмку
+        self.assertEqual([link["url"] for link in a["links"]], [tag, "https://a.example/#map"])
+        self.assertEqual(a["links"][0]["size"], "≈1 000 съёмок, ещё не смотрела ≈440")
+        self.assertEqual(panel.list_say({"last": 4, "per": 20, "sure": False}), "не меньше 80 съёмок")
+        self.assertEqual(("", ""), (panel.list_say({"last": 1, "per": 20, "sure": False}), panel.list_say(None)))
+        self.assertIn("новых съёмок ещё 400", a["say"])                            # повторов много, но сайт не кончился
+        self.assertIn("не публикует", rows["b.example"]["size"])
+        self.assertEqual((rows["c.example"]["map"], rows["c.example"]["size"]), ("", ""))
+        self.site_map("a.example", way="fail")
+        self.assertIn("не открылся", {row["site"]: row for row in panel.sites({})["rows"]}["a.example"]["map"])
+
+    def test_map_link_joins_the_harvest_and_can_be_switched_off(self):
+        panel, tag = self.panel, "https://a.example/tag/x/"
+        self.site_map("a.example", total=100, left=60)
+        self.site_map("b.example", way="none")
+        links = [tag, "https://b.example/", "https://new.example/"]
+        a_map, new_map = "https://a.example/#map", "https://new.example/#map"
+        self.assertEqual(panel.map_links(links, True), [a_map, new_map])           # у b списка нет, new ещё не считали
+        self.assertEqual(panel.map_links(links, False), [new_map])                 # по кнопке: только где отмечен сайт целиком
+        self.assertEqual(panel.map_links([tag, a_map], True), [])                  # уже отмечена вами
+        self.site_map("a.example", total=100, left=0)
+        self.assertEqual(panel.map_links([tag], True), [])                         # новое кончилось: заглянем через день
+        self.site_map("a.example", total=100, left=0, ts=time.time() - 2 * 86400)
+        self.assertEqual(panel.map_links([tag], True), [a_map])
+        self.site_map("a.example", total=100, left=60)
+        panel.smart_settings({"links": tag})
+        panel.smart_set(pilot=True)
+        row = lambda got: {link["url"]: link["on"] for link in got["rows"][0]["links"]}
+        self.assertEqual(row(panel.sites({})), {tag: True, a_map: True})
+        self.assertEqual(row(panel.sites({"do": "tick", "urls": [a_map], "on": False})), {tag: True, a_map: False})
+        self.assertEqual((panel.my_links(), panel.map_links(panel.my_links(), True)), ([tag], []))
+        panel.sites({"do": "tick", "urls": [a_map], "on": True})
+        asked = []
+        with mock.patch.object(panel, "harvest_start", side_effect=lambda r: asked.append(r["links"].split()) or "Сбор запущен"), \
+                mock.patch.object(panel, "smart_free_gb", return_value=50.0), mock.patch.object(panel, "fresh_places", return_value=[]):
+            panel.smart_harvest(time.time())
+        self.assertEqual(asked, [[tag, a_map]])
+
+    def test_map_gets_a_bigger_share_where_tags_are_used_up(self):
+        panel, tag, link = self.panel, "https://a.example/tag/x/", "https://a.example/#map"
+
+        def share(known):
+            with mock.patch.object(panel, "site_repeats", return_value=known):
+                got = panel.source_shares([tag, link], 1000)[0]
+            return got[link] / got[tag]
+        self.assertLess(share(0.05), 0.5)
+        self.assertGreater(share(0.95), 2)
+
+    def test_harvester_gets_your_marks_and_tags_for_the_map(self):
+        panel = self.panel
+        add = lambda name, score: self.app.store.db.execute("INSERT INTO ratings(fkey,dhash,path,score,ts,origin) VALUES(?,?,?,?,1,'manual')", (name, name, name, score))
+        add("/x/a.example_00001_abcdef12.jpg", 9)
+        add("/x/a.example_00002_abcdef12.jpg", 1)
+        add("/x/mine.jpg", 9)
+        with mock.patch.object(panel, "fav_tags", return_value={"tags": [{"name": "beach", "rate": 60}, {"name": "sea", "rate": None}]}):
+            got = panel.map_likes()
+        self.assertEqual(got["marks"], {"a.example_00001_abcdef12.jpg": 1.0, "a.example_00002_abcdef12.jpg": 0.0})
+        self.assertEqual(got["tags"]["beach"], 0.6)
+        self.assertGreater(got["tags"]["sea"], got["base"])
+
+    def test_sites_are_counted_one_batch_at_a_time(self):
+        panel, started = self.panel, []
+        busy = SimpleNamespace(poll=lambda: None)
+        with mock.patch.object(APP.subprocess, "Popen", side_effect=lambda command, **_kw: started.append(command) or busy):
+            panel.map_count(["https://a.example/"])
+            panel.map_count(["https://b.example/"])
+            self.assertEqual(len(started), 1)
+            self.assertIn("--count", started[0])
+            self.assertTrue(panel.counting("a.example", None) and panel.counting("b.example", None))
+            self.assertFalse(panel.counting("c.example", None) or panel.counting("a.example", {"ts": time.time() + 5}))
+            busy.poll = lambda: 0
+            panel.map_count()
+            self.assertEqual(len(started), 2)
+            self.assertEqual(Path(started[1][started[1].index("--list") + 1]).read_text(encoding="utf-8"), "https://b.example/\n")
+            panel.map_count()
+        self.assertEqual(len(started), 2)                                          # ждать больше некого
+
+    def test_reddit_is_not_added_and_the_reason_is_told(self):
+        panel = self.panel
+        with mock.patch.object(panel, "probe"), mock.patch.object(panel, "map_count"):
+            got = panel.sites({"text": "https://www.reddit.com/r/pics/comments/1/x/"})
+            self.assertTrue(got["refused"])
+            self.assertIn(str(self.app.source), got["msg"])
+            got = panel.sites({"text": "https://i.redd.it/x.jpg https://a.example/"})
+            self.assertIn("Reddit не добавила", got["msg"])
+        self.assertEqual(panel.my_links(), ["https://a.example/"])
+
     def test_ticks_decide_what_is_harvested(self):
         panel, a, b = self.panel, "https://a.example/tag/x", "https://b.example/"
         asked = []
         with mock.patch.object(panel, "harvest_start", side_effect=lambda r: asked.append(r["links"].split()) or "Сбор запущен"), \
-                mock.patch.object(panel, "probe") as probe, mock.patch.object(panel, "smart_free_gb", return_value=50.0):
+                mock.patch.object(panel, "probe") as probe, mock.patch.object(panel, "smart_free_gb", return_value=50.0), \
+                mock.patch.object(panel, "map_count"):
             panel.harvest = {"proc": SimpleNamespace(poll=lambda: 0)}
             got = panel.sites({"text": f"{a}\nb.example, {a}"})
             self.assertEqual((panel.my_links(), [r["on"] for r in got["rows"]]), ([a, b], [True, True]))

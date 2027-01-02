@@ -6763,7 +6763,7 @@ h3{font-size:14px;font-weight:600;color:var(--mute);margin:18px 2px 8px}.meter{b
 <small>Топ: ваши 🔥 и 👍 и неоценённые, которым модель даёт 8/10 и выше. Удачных: сколько из 100 понравилось вам, а неоценённые модель ставит в лучшие 10%. В минуту: сколько новых фото даёт сайт, когда с него качаю.</small></div>
 <div class="card"><h2>Как идёт сбор</h2><div id="smart_text" class="pre"></div><div id="h_state" class="pre"></div></div>
 <div class="list"><button id="v_open" class="item"><b>Смотреть сайты и лайкать</b><small>Понравилось: фото сразу скачается</small></button>
-<button id="st_check" class="item"><b>Проверить все сайты</b><small>Открываются ли и можно ли с них качать</small></button>
+<button id="st_check" class="item"><b>Проверить и посчитать все сайты</b><small>Можно ли с них качать и сколько там ещё нового</small></button>
 <button id="find_open" class="item"><b>Найти новые сайты</b><small>Ищет только по этой кнопке</small></button></div>
 <div id="find_box" class="card" style="display:none"><h2>Новые сайты</h2><p id="find_head"></p>
 <label>Любые теги через запятую. Пусто: ищу сама по вашему вкусу<input class="sin" id="find_q" type="search" enterkeyhint="search" maxlength="400" placeholder="red dress, чулки, latex…"></label>
@@ -7379,10 +7379,10 @@ function siteTick(on,change){const i=mk('input');i.type='checkbox';i.checked=on;
 function siteRow(x){const d=mk('div','st'+(x.on?'':' off')),box=mk('label'),more=mk('details'),head=mk('summary'),cells=mk('dl'),all=x.links.map(l=>l.url);
  const tick=siteTick(x.on,on=>sitesGo({do:'tick',urls:all,on}));tick.setAttribute('aria-label','Качать с '+x.site);tick.indeterminate=x.on&&x.links.some(l=>!l.on);box.appendChild(tick);
  for(const [value,name] of [[x.n,'скачано'],[x.top,'топ'],[x.good,'удачных'],[x.pace,'в минуту']]){const c=mk('div');c.append(mk('dt','',name),mk('dd',name==='в минуту'&&x.live?'now':'',value===null?'–':value.toLocaleString('ru')));cells.appendChild(c)}
- const say=mk('p','say',x.say);say.dataset.mark=x.mark;head.append(mk('b','',(x.loved?'💖 ':'')+x.site),cells,say);more.append(head);if(x.more)more.append(mk('p','',x.more));
- x.links.forEach(l=>{const row=mk('div','lnk'),name=mk('span'),c=l.check,rest=[l.n?'фото: '+l.n:'',l.good===null?'':'удачных '+l.good+' из 100',c===null?'⏳ проверяю…':c?readyMarks[c.mark]+' '+c.text:''].filter(Boolean).join(' · ');
-  name.append(l.url.replace(/^https?:\\/\\/(www\\.)?/,''));if(rest)name.append(mk('small','',rest));const t=siteTick(l.on,on=>sitesGo({do:'tick',urls:[l.url],on}));t.setAttribute('aria-label','Качать: '+l.url);
-  const b=mk('button','','✕');b.setAttribute('aria-label','Убрать ссылку '+l.url);b.onclick=()=>sitesGo({do:'drop',urls:[l.url]});row.append(t,name,b);more.appendChild(row)});
+ const say=mk('p','say',x.say);say.dataset.mark=x.mark;head.append(mk('b','',(x.loved?'💖 ':'')+x.site),cells,say);if(x.map)head.append(mk('p','say',x.map));more.append(head);if(x.size)more.append(mk('p','',x.size));if(x.more)more.append(mk('p','',x.more));
+ x.links.forEach(l=>{const row=mk('div','lnk'),name=mk('span'),c=l.check,rest=[l.size,l.n?'фото: '+l.n:'',l.good===null?'':'удачных '+l.good+' из 100',c===null?'⏳ проверяю…':c?readyMarks[c.mark]+' '+c.text:''].filter(Boolean).join(' · ');
+  name.append(l.url.endsWith('/#map')?'🗺 Новое по карте сайта':l.url.replace(/^https?:\\/\\/(www\\.)?/,''));if(rest)name.append(mk('small','',rest));const t=siteTick(l.on,on=>sitesGo({do:'tick',urls:[l.url],on}));t.setAttribute('aria-label','Качать: '+l.url);
+  const b=mk('button','','✕');b.hidden=l.url.endsWith('/#map');b.setAttribute('aria-label','Убрать ссылку '+l.url);b.onclick=()=>sitesGo({do:'drop',urls:[l.url]});row.append(t,name,b);more.appendChild(row)});
  if(x.tags.length){const tags=mk('div','tabs');x.tags.forEach(t=>{const b=mk('button','','+ '+(t.mine?'💖 ':'')+t.name+(t.rate===null?'':' · '+t.rate+'%'));b.onclick=()=>sitesGo({do:'tick',urls:[t.url],on:true});tags.appendChild(b)});more.append(mk('p','','Здесь есть теги по вашему вкусу. Нажмите, чтобы качать и их:'),tags)}
  const acts=mk('div','row'),act=(name,go)=>{const b=mk('button','',name);b.onclick=go;acts.appendChild(b)};
  act('Смотреть и лайкать',()=>siteLook(x.links.map(l=>l.url)));act('Топ отсюда',()=>{freshF={...sieveNew(),site:x.site};freshOpen('top')});
@@ -7604,6 +7604,7 @@ class Panel:
         self.fresh_queue, self.low_queue, self.kept_queue, self.mine_queue, self.low_bands = [], [], [], [], []
         self.fresh_weak = self.fresh_waiting = 0
         self._tag_files = (0.0, {}, {})
+        self._maps, self.map_proc, self.count_wait = {}, None, []      # карты сайтов; кто сейчас считает, сколько там съёмок, и кто ждёт
         self.sweep_items, self.sweep_queue = {}, []      # сетка «Уборка папки»
         self.lesson_on, self.best_opened = False, time.time()
         self.versus, self.versus_queue, self.versus_refs, self.versus_rows = {}, [], None, {}      # режим «Сравнение»
@@ -8101,6 +8102,10 @@ class Panel:
             judge_file = folder / "harvest_judge.json"
             judge_file.write_text(json.dumps(judge, ensure_ascii=False), encoding="utf-8")
             command += ["--judge", str(judge_file)]
+        if any(link.endswith("/#map") for link in links):
+            with contextlib.suppress(OSError):
+                (folder / "harvest_likes.json").write_text(json.dumps(self.map_likes(), ensure_ascii=False), encoding="utf-8")
+                command += ["--likes", str(folder / "harvest_likes.json")]
         if "share_total" in data:                         # автопилот: больше фото с удачных ссылок
             shares, value = self.source_shares(links, data["share_total"] or number * len(links))
             share_file = folder / "harvest_shares.json"
@@ -9283,6 +9288,98 @@ class Panel:
         links.pop("", None)
         return links, sites, (total[1] + 1) / (total[0] + 10)
 
+    def site_maps(self):
+        """Сколько всего на сайтах: ({сайт: итог карты}, {ссылка: размер списка}). Файлы пишет сборщик, читаем изменившиеся."""
+        module, maps, lists, now = _harvest_module(), {}, {}, {}
+        for name in (module.MAP_INFO, module.Marks.NAME):
+            for path in Path(self.app.source).glob("Harvest/*/" + name):
+                try:
+                    mark = path.stat().st_mtime_ns
+                    old = self._maps.get(path)
+                    now[path] = old if old and old[0] == mark else (mark, json.loads(path.read_text(encoding="utf-8")))
+                    data = now[path][1]
+                    if name == module.MAP_INFO:
+                        maps[data["site"]] = data
+                    else:
+                        lists.update({url: row for url, row in data.items() if row.get("per")})
+                except (OSError, ValueError, KeyError, AttributeError, TypeError):
+                    continue
+        self._maps = now
+        return maps, lists
+
+    @staticmethod
+    def map_say(info):
+        """Размер сайта: (коротко, подробно)."""
+        show = lambda n: f"{n:,}".replace(",", " ")
+        if not info:
+            return "", ""
+        if info.get("way") == "fail":
+            return "🗺 Не смогла посчитать съёмки: сайт не открылся.", ""
+        if info.get("way") != "map":
+            return "", "🗺 Сайт не публикует список своих съёмок, поэтому общее число неизвестно. Размер отмеченных ссылок показан ниже."
+        total, (shots, seen) = info.get("total", 0), info.get("frames") or (0, 0)
+        about = "не меньше " if info.get("more") else "примерно "
+        photos = round(total * shots / seen, -2 if total * shots / seen >= 1000 else -1) if seen >= 5 else 0
+        return (f"🗺 Съёмок на сайте {about}{show(total)}, новых осталось {show(info.get('left', 0))}.",
+                "🗺 " + (f"Это около {show(int(photos))} фото. " if photos else "") + f"Вы уже брали фото из {show(info.get('have', 0))} съёмок, "
+                f"не в вашем вкусе {show(info.get('passed', 0))}. Посчитано {day_time(info.get('at') or info.get('ts', 0))}.")
+
+    @staticmethod
+    def list_say(row):
+        """Размер одного тега или раздела."""
+        if not row or not row.get("last") or row["last"] * row["per"] < row["per"] + 1:
+            return ""
+        total, seen = row["last"] * row["per"], row.get("page", 0) - len(row.get("back") or [])
+        left = (row["last"] - seen) * row["per"] if row.get("sure") and 1 < seen <= row["last"] else None
+        show = lambda n: f"{n:,}".replace(",", " ")
+        return (f"{'≈' if row.get('sure') else 'не меньше '}{show(total)} съёмок" + (f", ещё не смотрела ≈{show(left)}" if left else ""))
+
+    def map_links(self, links, pilot):
+        """«https://сайт/#map» для отмеченных сайтов: сборщик берёт новые съёмки по карте сайта, не листая списки.
+
+        У автопилота для всех отмеченных сайтов, по кнопке только там, где отмечен сайт целиком."""
+        maps, out, off, now = self.site_maps()[0], {}, set(self.links_off()), time.time()
+        for url in links:
+            parts, site = urlparse(url), site_host(url)
+            info, link = maps.get(site) or {}, f"{parts.scheme}://{parts.netloc}/#map"
+            whole = parts.path in ("", "/") and not parts.query and not parts.fragment
+            rest = {"none": 7, "fail": 1 / 24}.get(info.get("way"), 0 if info.get("left") else 1)      # нечего брать: когда заглянуть снова
+            if (pilot or whole) and link not in links and link not in off and now - info.get("ts", 0) >= rest * 86400:
+                out.setdefault(site, link)
+        return list(out.values())[:20]
+
+    def map_likes(self):
+        """Чем помочь сборщику выбирать съёмки по карте: ваши оценки скачанных фото и теги по вашему вкусу."""
+        name, marks = re.compile(r"_\d{5,}_[0-9a-f]{8}\.\w+$"), {}
+        for path, score in self.app.store.db.execute("SELECT path,score FROM ratings WHERE path!=''"):
+            if name.search(path or ""):
+                marks[os.path.basename(path)] = 1.0 if score >= STRONG_PLUS else 0.4 if score >= LIKE_LINE else 0.0
+        base = (self.tag_info() or {}).get("base") or 0.25
+        tags = {tag["name"]: tag["rate"] / 100 if tag["rate"] is not None else base + 0.15 for tag in self.fav_tags()["tags"]}
+        return {"marks": marks, "tags": tags, "base": base}
+
+    def map_count(self, links=()):
+        """Посчитать, сколько на сайтах съёмок: отдельный процесс, фото не качает. Если уже считает, ссылки подождут."""
+        self.count_wait = list(dict.fromkeys([*self.count_wait, *links]))[:500]
+        if not self.count_wait or self.map_proc and self.map_proc["proc"].poll() is None:
+            return
+        script, folder = Path(__file__).resolve().parent / "neiro_harvest.py", Path(self.app.db_path).parent
+        (folder / "logs").mkdir(parents=True, exist_ok=True)
+        todo, self.count_wait = self.count_wait, []
+        listed = folder / "count_links.txt"
+        listed.write_text("\n".join(todo) + "\n", encoding="utf-8")
+        command = [sys.executable, "-u", str(script), "--count", "--list", str(listed), "--root", str(self.app.source)]
+        if os.environ.get("NEIRO_TEST_LOCAL"):
+            command.append("--allow-local")
+        with contextlib.suppress(OSError), open(folder / "logs" / "count.log", "w", encoding="utf-8") as log:
+            self.map_proc = {"proc": subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT),
+                            "ts": time.time(), "sites": {site_host(url) for url in todo}}
+
+    def counting(self, site, info):
+        """Считает ли программа этот сайт прямо сейчас."""
+        busy = self.map_proc and self.map_proc["proc"].poll() is None and site in self.map_proc["sites"]
+        return bool(busy and (info or {}).get("ts", 0) < self.map_proc["ts"] - 1 or any(site_host(url) == site for url in self.count_wait))
+
     def source_shares(self, urls, total):
         """Сколько фото взять с каждой ссылки: удачным больше, но пятая часть делится поровну, чтобы не застрять."""
         links, sites, base = self.source_stats()
@@ -9293,8 +9390,9 @@ class Panel:
             n, good = links.get(url, (0, 0))
             value[url] = (good + 20 * site) / (n + 20) + (0.1 if site_host(url) in loved else 0)
         counts, pull = self.site_counts(), {}
-        for url, v in value.items():              # где почти всё уже есть у вас, нового столько не набрать
-            pull[url] = (v * (1 - 0.7 * (self.site_repeats(counts.get(site_host(url))) or 0))) ** 2
+        for url, v in value.items():              # где почти всё уже есть у вас, нового столько не набрать; карта, наоборот, там и нужна
+            known = self.site_repeats(counts.get(site_host(url))) or 0
+            pull[url] = (v * (0.4 + 0.6 * known if url.endswith("/#map") else 1 - 0.7 * known)) ** 2
         weight = sum(pull.values()) or 1.0
         return {url: max(1, round(total * (0.2 / len(urls) + 0.8 * v / weight))) for url, v in pull.items()}, value
 
@@ -9340,8 +9438,10 @@ class Panel:
         request = {"count": settings["count"], "speed": settings["speed"], "after": False, "marked": now}
         if "http" in settings["links"]:
             more = self.fresh_places(settings["links"], bool(state.get("pilot")))
-            request.update(links="\n".join([settings["links"], *more]), tags=settings["tags"], spread=True)
-            where = "по вашим ссылкам" + (f" и ещё {len(more)} местам по вашему вкусу" if more else "")
+            maps = self.map_links(self.my_links(), bool(state.get("pilot")))
+            request.update(links="\n".join([settings["links"], *maps, *more]), tags=settings["tags"], spread=True)
+            where = ("по вашим ссылкам" + (f" и ещё {len(more)} местам по вашему вкусу" if more else "")
+                     + (", новое беру по картам сайтов" if maps else ""))
             if more:
                 used = {**(self.app.store.get("place_used") or {}), **dict.fromkeys(more, now)}
                 self.app.store.put("place_used", dict(sorted(used.items(), key=lambda kv: -kv[1])[:2000]))
@@ -9458,7 +9558,8 @@ class Panel:
             site = site_host(url)
             if site and site not in mine and site not in gone and len(groups.get(site, ())) < 3:
                 groups.setdefault(site, []).append((url, False))
-        likes, unsafe = self.fav_tags()["tags"], _harvest_module().UNSAFE
+        likes, unsafe, (maps, lists) = self.fav_tags()["tags"], _harvest_module().UNSAFE, self.site_maps()
+        auto = set(self.map_links(self.my_links(), bool(self.smart_get().get("pilot"))))
         self.site_tags()
         rows = []
         for site, links in groups.items():
@@ -9470,23 +9571,30 @@ class Panel:
             more = [f"Сегодня скачано {cell['day']}." if cell["day"] else "", f"В этом сборе уже {run['saved']}." if run.get("saved") else "",
                     f"Прошлый сбор, {day_time(count['ts'])}: {last.get('saved', 0)} фото." if count.get("ts") else "",
                     f"Из 100 встреченных {repeats * 100:.0f} уже есть у вас." if repeats is not None else ""]
-            row = {"site": site, "on": any(on for _url, on in links), "old": site not in mine, "loved": site in loved, "n": max(cell["n"], run.get("saved", 0)), "top": cell["top"],
+            info = maps.get(site)
+            if site in mine and (info or {}).get("way") == "map" and not any(url.endswith("/#map") for url, _on in links):
+                parts = urlparse(links[0][0])
+                url = f"{parts.scheme}://{parts.netloc}/#map"
+                links.append((url, url in auto))
+            short, long = ("⏳ Считаю, сколько там фото…", "") if self.counting(site, info) else self.map_say(info)
+            row = {"site": site, "map": short, "size": long, "on": any(on for _url, on in links), "old": site not in mine, "loved": site in loved, "n": max(cell["n"], run.get("saved", 0)), "top": cell["top"],
                    "good": round(100 * cell["good"] / cell["seen"]) if cell["seen"] >= 20 else None,
                    "pace": round(flow[site]) if flow.get(site) else round(cell["pace"]) if cell["pace"] else None, "live": bool(flow.get(site)),
                    "more": " ".join(filter(None, more)), "tags": tags,
-                   "links": [{"url": url, "on": on, "n": starts.get(url, (0, 0))[0], "check": self.probes.get(url, False),
+                   "links": [{"url": url, "on": on, "n": starts.get(url, (0, 0))[0], "check": self.probes.get(url, False), "size": self.list_say(lists.get(url)),
                               "good": round(100 * starts[url][1] / starts[url][0]) if starts.get(url, (0, 0))[0] >= 20 else None} for url, on in links]}
-            row["mark"], row["say"], row["want"] = self.site_say(row, cell, base, repeats, last)
+            row["mark"], row["say"], row["want"] = self.site_say(row, cell, base, repeats, last, (info or {}).get("left", 0))
             row["value"] = (cell["good"] + 20 * base) / (cell["seen"] + 20) * (1 - 0.7 * (repeats or 0))
             rows.append(row)
         return sorted(rows, key=lambda row: (not row["on"], row["mark"] == "bad", -row["value"])), base
 
     @staticmethod
-    def site_say(row, cell, base, repeats, last):
+    def site_say(row, cell, base, repeats, last, left=0):
         """Совет по одному сайту: (метка, слова, ставить ли галочку; None: решайте сами)."""
-        checks = [link["check"] for link in row["links"] if link["check"]]
+        own = [link for link in row["links"] if not link["url"].endswith("/#map")] or row["links"]
+        checks = [link["check"] for link in own if link["check"]]
         rate, usual = (cell["good"] + 20 * base) / (cell["seen"] + 20), f"обычно {base * 100:.0f}"
-        if checks and len(checks) == len(row["links"]) and all(x["mark"] == "bad" for x in checks) and not row["live"]:
+        if checks and len(checks) == len(own) and all(x["mark"] == "bad" for x in checks) and not row["live"]:
             return "bad", f"Не получится: {checks[0]['text']}", False
         if last and not last.get("saved") and not last.get("pages") and not row["live"] and not any(x["mark"] == "ok" for x in checks):
             if last.get("robots"):
@@ -9499,6 +9607,9 @@ class Panel:
             return "new", "Ещё не качала. Один сбор, и станет видно, стоит ли.", True
         if cell["seen"] >= 60 and rate < 0.5 * base and not row["loved"]:
             return "weak", f"Удачных мало: {row['good']} из 100, {usual}. Снимите галочку, время уйдёт на сайты получше.", False
+        if repeats is not None and repeats >= 0.8 and left >= 50:
+            return "ok", (f"Что на ваших ссылках, почти всё скачано, но на самом сайте новых съёмок ещё {left}. "
+                          "Их качает строка «Новое по карте сайта» внутри, проверьте её галочку."), None
         if repeats is not None and repeats >= 0.8:
             return "dry", f"Почти всё уже скачано: из 100 встреченных {repeats * 100:.0f} есть у вас. " + (
                 "Возьмите другие теги, они внутри." if row["tags"] else "Впишите другой раздел или тег этого сайта."), None
@@ -9547,6 +9658,12 @@ class Panel:
             return "Не вижу здесь адреса. Пример: https://сайт/tag/название"
         if not safe:
             return "Такое не качаю: это запрещают правила безопасности программы."
+        closed = [url for url in safe if re.search(r"(?:^|\.)(?:reddit\.com|redd\.it)$", site_host(url))]
+        fresh = [url for url in fresh if url not in closed]
+        if closed and not fresh:
+            return ("Reddit не пускает программы: ни ходить по нему, ни качать. Фото оттуда можно взять самим: сохраните его в приложении Reddit на телефон "
+                    f"и перенесите в папку {self.app.source}. Программа найдёт его, когда будет искать новые фото, и спросит оценку. "
+                    "Если автор указал свой сайт, впишите сюда этот сайт.")
         if not fresh:
             return "Это уже есть в списке и отмечено."
         if len("\n".join(on + fresh)) > SITES_WHOLE:
@@ -9555,7 +9672,9 @@ class Panel:
         self.app.store.put("sites_gone", sorted(gone))
         self.links_put(on + fresh, off)
         self.probe(fresh)
-        return f"Добавлено ссылок: {len(fresh)}. Проверяю, можно ли с них качать."
+        self.map_count(fresh)
+        return f"Добавлено ссылок: {len(fresh)}. Проверяю, можно ли с них качать, и считаю, сколько там фото." + (
+            " Reddit не добавила: он не пускает программы." if closed else "")
 
     def sites(self, data):
         """Страница «Сайты»: галочки, добавить, убрать, проверить, качать отмеченные. В ответ строки со счётом и советы."""
@@ -9564,7 +9683,7 @@ class Panel:
         refused = False
         if str(data.get("text") or "").strip():
             msg = self.sites_add(data["text"])
-            refused = msg.startswith(("Не вижу", "Такое", "Список"))
+            refused = msg.startswith(("Не вижу", "Такое", "Список", "Reddit"))
         on, off, gone = self.my_links(), self.links_off(), store.get("sites_gone") or []
         keep = lambda: setattr(self, "_sites_before", (on, off, gone))
         if do == "tick" and urls:
@@ -9603,6 +9722,8 @@ class Panel:
             msg = "Вернула как было."
         elif do == "check":
             self.probe(urls or on + off)
+            self.map_count(urls or on)
+            msg = "Проверяю, можно ли качать, и считаю, сколько там фото. Большой сайт это минута-две."
         elif do == "go" and not refused:
             self._sites_before = None
             if not self.harvest_running():
@@ -9613,6 +9734,7 @@ class Panel:
                 self.harvest_stop("перезапущен с новыми галочками")
                 self.smart_set(sites_go=True, once=True, once_ts=time.time())
                 msg = "Останавливаю прежний сбор и сразу начинаю с отмеченных сайтов."
+        self.map_count()                          # ждали своей очереди, пока считались другие
         rows, base = self.site_rows()
         lines, plan = self.site_plan(rows)
         marked = sum(row["on"] for row in rows)
@@ -9620,7 +9742,7 @@ class Panel:
                 if rows else "Впишите сайт, раздел или тег. Проверю, можно ли с него качать, и буду показывать, что он даёт.")
         return {"msg": msg, "head": head, "rows": [{k: v for k, v in row.items() if k not in ("want", "value")} for row in rows], "advice": lines,
                 "plan": any(plan.values()), "undo": bool(self._sites_before), "refused": refused,
-                "wait": any(link["check"] is None for row in rows for link in row["links"])}
+                "wait": any(link["check"] is None for row in rows for link in row["links"]) or any(row["map"].startswith("⏳") for row in rows)}
 
     # ── Искатель новых сайтов: отдельный процесс neiro_finder.py, сюда приходят его находки ──
     def finder_state(self):
