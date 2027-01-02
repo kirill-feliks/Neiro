@@ -761,7 +761,7 @@ class UsabilityFixTests(unittest.TestCase):
     def test_autopilot_queues_scan_import_and_train(self):
         started = []
         with mock.patch.object(self.panel, "start",
-                               side_effect=lambda act, extra=(): started.append(act) or ""):
+                               side_effect=lambda act, extra=(), **_hand: started.append(act) or ""):
             self.panel.act({"mode": "teach", "act": "autopilot"})
         self.assertEqual(started, ["scan"])
         self.assertEqual([w[0] for w in self.panel.waiting], ["import", "train"])
@@ -1243,7 +1243,8 @@ class ModelHealthTests(unittest.TestCase):
         self.fill(150, 0.0, start=150)
         report = APP.model_health(self.app)
         self.assertEqual(report["trend"], "flat")
-        self.assertIn("потолок", report["text"])
+        self.assertIn("Рост замедлился", report["text"])
+        self.assertIn("«Тренер»", report["text"])
         self.assertIn("Мало ваших лайков", report["text"])      # лайков вручную меньше 300
 
     def test_constant_predictions_are_not_scored(self):
@@ -3357,6 +3358,242 @@ class DeepEyesTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(row["v"]), vec.tobytes())
 
 
+class InstantPanelTests(unittest.TestCase):
+    """Кнопки не ждут: списки готовы заранее, долгое считается в стороне, ваша задача первая. И раздел «Тренер»."""
+
+    def setUp(self):
+        PhoneVectorTests.reset()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "JuicyVault"
+        make_gallery(self.root)
+        self.app = make_app(Path(self.tmp.name), self.root)
+        self.addCleanup(lambda: self.app.store.db.close())
+        scan_quietly(self.app)
+        self.app.vision = FakeVision()
+        train_on_gallery(self.app, 14)
+        with silence():
+            APP.score_all(self.app, APP.load_model(self.app.store))
+        self.panel = APP.Panel(self.app, SimpleNamespace(db=str(self.app.db_path), threshold=7.0, workers=2, liked_from=None, port=0))
+        self.addCleanup(PhoneVectorTests.reset)
+
+    def rate(self, path, score, ts=None, pred=5.0):
+        code = self.app.store.db.execute("SELECT dhash FROM photos WHERE path=?", (path,)).fetchone()[0]
+        with self.app.store.db as db:
+            db.execute("INSERT OR REPLACE INTO ratings(fkey,dhash,path,score,feats,session,ts,pred,origin,ver) VALUES(?,?,?,?,?,1,?,?,'manual',?)",
+                       (path, code, path, score, b"", ts or time.time(), pred, APP.FEATURE_VERSION))
+        return code
+
+    def wait(self, ready):
+        until = time.time() + 20
+        while not ready() and time.time() < until:
+            time.sleep(0.02)
+        self.assertTrue(ready())
+
+    def test_lists_are_ready_before_you_open_them_and_follow_your_ratings(self):
+        panel, patch = self.panel, mock.patch.object(APP, "TOP_SHOW", 3)
+        patch.start()
+        self.addCleanup(patch.stop)
+        usual = [i["path"] for i in panel.top_items()]
+        panel.ready_round()
+        self.assertTrue(panel.ready)
+        with mock.patch.object(APP, "candidates", side_effect=AssertionError("список должен быть готов")):
+            shown = [i["path"] for i in panel.top_items()]
+            self.assertEqual(shown, usual)
+            self.rate(shown[0], 2)
+            self.assertNotIn(shown[0], [i["path"] for i in panel.top_items()])      # оценённое сразу уходит
+        made = panel.ready
+        panel.ready_round()
+        self.assertIs(panel.ready, made)                          # ничего не изменилось: заново не считаем
+        panel.scores = dict(panel.scores)
+        made["ts"] -= APP.READY_IDLE + 1
+        panel.ready_round()
+        self.assertIsNot(panel.ready, made)                       # новые баллы: пересчитали
+        panel.settings_rev += 1
+        self.assertIsNone(panel.ready_for({}))                    # другие настройки: прежний список не годится
+
+    def test_results_of_a_job_are_read_aside(self):
+        panel, gate, load = self.panel, threading.Event(), APP.load_scores
+        panel.later = panel.pending = True
+        panel.job_act, panel.worker = "scores", None
+        before = panel.scores
+
+        def slow(store):
+            gate.wait(20)
+            return load(store)
+        with mock.patch.object(APP, "load_scores", side_effect=slow):
+            began = time.time()
+            panel.collect()
+            self.assertLess(time.time() - began, 1.0)             # кнопки не ждут, пока читаются баллы
+            self.assertIs(panel.scores, before)
+            gate.set()
+            self.wait(lambda: panel.loaded is not None)
+            panel.collect()
+        self.assertFalse(panel.pending)
+        self.assertIsNot(panel.scores, before)
+        self.assertEqual(panel.scores, before)
+
+    def test_your_button_goes_before_what_the_autopilot_queued(self):
+        panel, store = self.panel, self.app.store
+        panel.pending, panel.job_act = True, "scan"
+        with mock.patch.object(panel, "busy", return_value=True):
+            panel.start("phone-vec")
+            self.assertFalse(store.get("hurry"))
+            text = panel.start("train", hand=True)
+            panel.start("scores", hand=True)
+            self.assertEqual([w[0] for w in panel.waiting], ["train", "scores", "phone-vec"])
+            self.assertTrue(store.get("hurry"))                   # скан уступит сейчас, а не через десять минут
+            self.assertIn("следующая", text)
+            panel.start("phone-vec", hand=True)
+            self.assertEqual([w[0] for w in panel.waiting], ["train", "scores", "phone-vec"])
+        started = []
+        with mock.patch.object(APP.subprocess, "Popen", side_effect=lambda cmd, **kw: started.append(cmd[cmd.index("--act") + 1]) or SimpleNamespace(poll=lambda: None, pid=0)):
+            store.put("hurry", True)
+            panel.collect()
+        self.assertEqual(started, ["train"])
+        self.assertEqual([w[0] for w in panel.waiting], ["scores", "phone-vec", "scan"])      # прерванный скан досмотрит потом
+
+    def test_take_button_does_not_wait_in_the_queue(self):
+        panel = self.panel
+        panel.pending, panel.job_act = True, "big-vec"
+        with mock.patch.object(panel, "busy", return_value=True), mock.patch.object(APP, "take_look", side_effect=AssertionError("смотреть некогда")), silence():
+            self.assertIn("Отбираю", panel.take({"count": 10}, hand=True))
+        self.assertEqual(panel.waiting, [])
+        self.assertTrue(list(self.app.best_dir.glob("Авто/*")))
+        panel.collect()
+        self.assertEqual(panel.job_act, "big-vec")
+        self.assertTrue(self.app.store.get("take_done"))
+
+    def test_vectors_are_topped_up_not_reread(self):
+        store, known, mark = self.app.store, {}, [-1]
+        vec = lambda x: __import__("numpy").array([x, 1.0], dtype="float16").tobytes()
+        put = lambda n, x: store.db.execute("INSERT OR REPLACE INTO photo_vectors(dhash,vec,model) VALUES(?,?,'m')", (f"{n:016x}", vec(x)))
+        with store.db:
+            store.db.execute("DELETE FROM photo_vectors")
+            put(1, 1.0), put(2, 2.0)
+        self.assertIs(APP.top_up(store, "photo_vectors", known, mark), known)
+        first = known[1]
+        with store.db:
+            put(3, 3.0), put(2, 5.0)
+        APP.top_up(store, "photo_vectors", known, mark)
+        self.assertEqual(sorted(known), [1, 2, 3])
+        self.assertIs(known[1], first)                            # прежние не перечитаны
+        self.assertEqual(float(known[2][0]), 5.0)
+        with store.db:
+            store.db.execute("DELETE FROM photo_vectors WHERE dhash=?", (f"{1:016x}",))
+        APP.top_up(store, "photo_vectors", known, mark)
+        self.assertEqual(sorted(known), [2, 3])
+
+    def test_autopilot_folder_opens_without_reading_every_photo(self):
+        panel = self.panel
+        with silence():
+            panel.take({"count": 10}, hand=True)
+        with mock.patch.object(APP, "extract", side_effect=AssertionError("фото разбираем только при оценке")):
+            got = panel.recent_photos({"kind": "auto"})
+        self.assertTrue(got["items"])
+
+    def test_answers_to_buttons_are_light_when_details_are_not_visible(self):
+        panel = self.panel
+        with mock.patch.object(panel, "health_info", side_effect=AssertionError("лишний расчёт")):
+            got = panel.act({"mode": "teach", "act": "pilot-toggle", "light": 1})
+        self.assertEqual(set(got), {"light", "msg"})
+        self.assertFalse(panel.light)
+        self.assertIn("health", panel.act({"mode": "teach", "act": "pilot-toggle"}))
+
+    def test_cleanup_covers_the_folders_of_picked_photos(self):
+        panel, best = self.panel, self.app.best_dir
+        with silence():
+            panel.take({"count": 10}, hand=True)
+        files = sorted((best / "Авто").glob("*.jpg"))
+        source = {str(f): code for f, code in panel.kept_files("auto")}
+        path_of = dict(self.app.store.db.execute("SELECT dhash,path FROM photos"))
+        liked, bad = files[0], files[1]
+        self.rate(path_of[source[str(liked)]], 9)
+        self.rate(path_of[source[str(bad)]], 1)
+        mine = make_photo(best / "Авто" / "моё.jpg", 0.9, 777) or best / "Авто" / "моё.jpg"      # о таком фото в базе ничего нет
+        got = panel.sweep_list({})
+        self.assertEqual(got["folders"][:2], [APP.BEST_DIR_NAME, f"{APP.BEST_DIR_NAME}/Авто"])
+        self.assertEqual(got["names"][f"{APP.BEST_DIR_NAME}/Авто"], "Папка автопилота")
+        for folder in got["folders"][:2]:
+            with mock.patch.object(APP, "MIN_BEST_QUALITY", -1), mock.patch.object(panel, "fresh_line", return_value=-5.0):
+                got = panel.sweep_list({"folder": folder, "fresh": True})
+            why = {Path(panel.sweep_items[x["id"]]["path"]).name: x["why"] for x in got["items"]}
+            self.assertIn("ваш 👎", why[bad.name])
+            self.assertNotIn(liked.name, why)
+        with mock.patch.object(APP, "safe_extract", side_effect=AssertionError("уже разобрано")), mock.patch.object(panel, "fresh_line", return_value=11.0):
+            got = panel.sweep_list({"folder": f"{APP.BEST_DIR_NAME}/Авто", "fresh": True})      # модель поумнела и этого уже не взяла бы
+        why = {Path(panel.sweep_items[x["id"]]["path"]).name: (x["id"], x["why"]) for x in got["items"]}
+        self.assertNotIn(liked.name, why)
+        self.assertTrue(any("модель передумала" in text for _id, text in why.values()))
+        self.assertIn("Убрал фото: 1", panel.sweep_go({"ids": [why[bad.name][0]]})["msg"])
+        moved = self.root / APP.SWEEP_DIR / APP.BEST_DIR_NAME / "Авто" / bad.name
+        self.assertTrue(moved.is_file() and not bad.exists())
+        self.assertIn("Вернул на место фото: 1", panel.sweep_go({"undo": True})["msg"])
+        self.assertTrue(bad.is_file() and Path(mine).is_file())
+
+    def test_harvest_gives_way_to_the_training_of_the_fast_network(self):
+        panel, now = self.panel, time.time()
+        panel.smart_on = True
+        panel.smart_set(pilot=True, fast_pause=now, harvest_next=0)
+        panel.smart_settings({"links": "https://a.example/tag/x/"})
+        quiet = dict(harvest_running=lambda: False, busy=lambda: True, start=lambda *a, **k: "")
+        with mock.patch.multiple(panel, **quiet), mock.patch.object(panel, "smart_harvest") as go:
+            panel.smart_tick()
+            self.assertFalse(go.called)
+            self.assertIn("в разы быстрее", panel.trainer_auto(now)[0]["text"])
+            panel.job_act, panel.done = "train", "Ошибка: мало памяти"
+            panel.smart_collect()                                 # обучение закончилось, пусть и неудачей: сбор идёт дальше
+            panel.smart_tick()
+            self.assertTrue(go.called)
+
+    def test_trainer_picks_the_step_by_what_is_missing_now(self):
+        panel, store, now = self.panel, self.app.store, time.time()
+
+        def first():
+            panel._trainer = (0.0, {})
+            got = panel.trainer()
+            return next((row for row in got["steps"] if not row["done"]), None), got
+        self.assertEqual(first()[0]["open"], "grid_btn")          # оценок меньше 30
+        for path in panel.scores:
+            self.rate(path, 9 if len(path) % 2 else 1, now - 90000, None)
+        with store.db as db:
+            for n in range(40):
+                db.execute("INSERT INTO ratings(fkey,dhash,path,score,feats,session,ts,pred,origin,ver) VALUES(?,?,'',9,?,1,100,NULL,'manual',?)",
+                           (f"x{n}", f"{n + 1:016x}", b"", APP.FEATURE_VERSION))
+        self.assertEqual(first()[0]["open"], "p_btn")             # автопилот выключен: остальное потом
+        panel.smart_on = True
+        panel.smart_set(pilot=True)
+        panel.smart_settings({"links": "https://a.example/tag/x/ https://b.example/tag/y/"})
+        facts = {"line": 6, "today": 0, "low": (0.05, 90), "low_today": 0, "top_today": 0, "doubt_today": 0, "lessons_today": 0, "met": 1000, "repeats": 0.1,
+                 "hosts": 2, "links_new": False, "suspects": 0, "own": None, "guess": 0.84, "top10": 0.91, "growth": None}
+        steps = lambda **kw: [row["open"] for row in panel.trainer_steps(now, {**facts, **kw}) if not row["done"]]
+        self.assertEqual(steps()[0], "l_open")
+        self.assertEqual(steps(repeats=0.48, lessons_today=0)[0], "nav_sites")         # половина фото уже есть
+        self.assertNotIn("nav_sites", steps(repeats=0.48, links_new=True))            # ссылки только что добавили: ждём сбора
+        self.assertEqual(steps(low=(0.44, 100))[0], "low_open")                       # модель теряет хорошее
+        self.assertNotIn("low_open", steps(low=(0.44, 100), low_today=APP.TRAIN_LOW))  # на сегодня хватит
+        self.assertNotIn("l_open", steps(lessons_today=APP.TRAIN_LESSONS))
+        self.assertIn("c_open", steps(suspects=40, own=(0.72, 0.08)))
+        ids = set(re.findall(r'id="([^"]+)"', APP.PANEL))
+        self.assertLessEqual({"nav_sites", "low_open", "l_open", "t_open", "u_open", "c_open", "y_open", "s_night", "live_open", "p_btn"}, ids)
+        got = first()[1]
+        self.assertEqual([row["title"] for row in got["auto"]], ["Качает", "Смотрит", "Учится", "Отбирает", "Ночная учёба"])
+        self.assertTrue(got["have"])
+        panel._home_cache = (0.0, {})
+        self.assertEqual(panel.status()["home"]["next"]["open"], first()[0]["open"])   # главная советует то же самое
+
+    def test_slow_answers_are_named_in_the_log(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(APP, "SLOW_NOTE", 0.01):
+            with APP.slow_note("/recent"):
+                time.sleep(0.03)
+        self.assertIn("/recent", out.getvalue())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), APP.slow_note("/recent"):
+            pass
+        self.assertEqual(out.getvalue(), "")
+
+
 class SmartModeTests(unittest.TestCase):
     """«Умный режим»: сам решает, что делать дальше; человек только лайкает и скачивает."""
 
@@ -3764,6 +4001,7 @@ class SmartModeTests(unittest.TestCase):
             for n in range(40):
                 db.execute("INSERT INTO ratings(fkey,dhash,path,score,feats,session,ts,pred,origin,ver) VALUES(?,?,?,?,?,1,?,5,'manual',?)",
                            (f"x{n}", f"{n + 1:016x}", "", 9.0 if n % 2 else 1.0, b"", 100.0, APP.FEATURE_VERSION))
+            db.execute("UPDATE ratings SET pred=NULL")            # прогнозов ещё не было: об ошибках модели судить рано
         self.assertGreater(len(kept), 0)
         self.assertEqual(step(), "p_btn")
         panel.smart_on = True
@@ -3771,8 +4009,8 @@ class SmartModeTests(unittest.TestCase):
         self.assertEqual(step(), "nav_sites")
         panel.smart_settings({"links": "https://a.example/tag/x/"})
         self.assertEqual(step(), "l_open")
-        store.put("lessons", [{"ts": time.time(), "top": [1, 2], "new": [0, 1]}])
-        self.assertEqual(step(), "live_open")
+        store.put("lessons", [{"ts": time.time(), "top": [1, 2], "new": [0, 1]}] * APP.TRAIN_LESSONS)
+        self.assertEqual(step(), "u_open")                        # уроков на сегодня хватит: спорные
         with mock.patch.object(panel, "fresh_good", return_value=(40, 15)):
             self.assertEqual(step(), "t_open")
             self.assertIn("15", panel.status()["home"]["next"]["text"])
@@ -4246,9 +4484,10 @@ class SmartModeTests(unittest.TestCase):
             store.put("phone_vec", queue)
             with short, eye, mock.patch.multiple(
                     self.panel, judge_busy=lambda now: True, judge_stale=lambda now: "", harvest_running=lambda: True, harvest_waiting=lambda now: False,
-                    take_due=lambda now: False, busy=lambda: False, start=lambda act, *a: started.append(act), start_full=lambda: started.append("full")):
+                    take_due=lambda now: False, busy=lambda: False, start=lambda act, *a: started.append(act), start_full=lambda: started.append("full"),
+                    harvest_stop=lambda who: started.append("пауза")):
                 self.panel.smart_tick()
-            self.assertEqual(started, [want] if want else [], (seen, queue))
+            self.assertEqual(started, {"full": ["пауза", "full"], "phone-vec": ["phone-vec"]}[want], (seen, queue))      # на время обучения сбор уступает
             started.clear()
         self.panel.fast_left = (200, 1000)
         self.assertIn("посмотрела 200 оценённых фото из 1000", self.panel.smart_info()["text"])
@@ -4258,7 +4497,7 @@ class SmartModeTests(unittest.TestCase):
         panel.smart_on = panel.autotrain_on = True
         panel.smart_set(harvest_next=now + 9999, sighted=True, sighted_big=True, full_ts=now)
         quiet = dict(judge_busy=lambda now: True, judge_stale=lambda now: "", harvest_running=lambda: True, harvest_waiting=lambda now: True,
-                     busy=lambda: False, start=lambda act, *a: started.append(act), start_full=lambda: started.append("full"))
+                     busy=lambda: False, start=lambda act, *a: started.append(act), start_full=lambda: started.append("full"), harvest_stop=lambda who: None)
 
         def tick(seen, **state):
             started.clear()

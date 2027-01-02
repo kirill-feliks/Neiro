@@ -15,6 +15,7 @@ import random
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -1697,6 +1698,33 @@ class SharedRunTests(unittest.TestCase):
         self.assertTrue(shared.claim_dhash(0b1111))
         self.assertFalse(shared.claim_dhash(0b1110))       # почти то же фото
         self.assertTrue(shared.claim_dhash((1 << 63) | 0xFFFF0000))
+
+    def test_journals_of_a_site_are_read_once_for_all_lanes(self):
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            site, lane = Path(tmp) / "a.test", Path(tmp) / "a.test" / "part2"
+            lane.mkdir(parents=True)
+            (site / "seen.jsonl").write_text("\n".join(json.dumps(row) for row in (
+                {"url": "https://a.test/f/1.jpg?sig=1", "why": "small", "ts": now}, {"url": "https://a.test/f/2.jpg", "why": "junk", "ts": now - 90 * 86400},
+                {"url": "https://a.test/f/3.jpg", "why": "taste", "ts": now})) + "\nобрыв{", encoding="utf-8")
+            shared, made = H.RunShared(), []
+            read = lambda: made.append(1) or H.SiteLog(site, site, True)
+            first, second = (H.Seen(folder, site, True, shared.once(("site", str(site)), read)) for folder in (site, lane))
+            self.assertEqual(len(made), 1)
+            self.assertEqual([first.why(f"https://a.test/f/{n}.jpg?sig=9") for n in (1, 2, 3)], ["small", "", "taste"])
+            first.add("https://a.test/f/5.jpg", "dup")
+            self.assertEqual(second.why("https://A.test/f/5.jpg?x=2"), "dup")      # соседний поток узнаёт сразу, без чтения файла
+            self.assertEqual(H.SiteLog(site, site, False).urls.get(H.url_key("https://a.test/f/3.jpg")), None)
+
+    def test_quick_address_key_is_the_same_as_the_full_one(self):
+        def full(url):
+            parts = urllib.parse.urlsplit(url)
+            if Path(parts.path).suffix.lower() in H.IMAGE_EXT:
+                return f"{parts.netloc.lower()}{parts.path}"
+            return f"{parts.netloc.lower()}{parts.path.rstrip('/')}?{parts.query}"
+        for url in ("https://A.test/f/1.JPG", "https://a.test/f/1.jpg?x=1", "https://a.test", "https://a.test/", "http://a.test:80/tag/x/", "https://a.test/tag/x?page=2",
+                    "https://a.test/g/1#top", "https://a.test/f;v=1/2.webp", "/only/path.jpg", "https://a.test/ф/фото.png", "https://a.test//x//"):
+            self.assertEqual(H.url_key(url), full(url), url)
 
     def test_two_lanes_of_one_site_do_not_download_the_same_gallery_twice(self):
         server, _hits = build_preview_site(previews=6)

@@ -766,6 +766,7 @@ class Fetcher:
 
 
 # ───────────────────────────── вспомогательное ─────────────────────────────
+@functools.lru_cache(maxsize=20000)          # одну и ту же ссылку страницы разбираем по три-четыре раза
 def clean_url(base: str, link: str) -> str | None:
     link = (link or "").strip()
     if not link or link.startswith(("javascript:", "mailto:", "tel:", "data:", "#")):
@@ -853,6 +854,13 @@ def in_gallery(img, shared=None, value=None) -> bool:
 
 def url_key(url: str) -> str:
     """Адрес без того, что меняется от раза к разу: у файла картинки параметры — это подпись или размер кэша."""
+    scheme, mark, rest = url.partition("://")
+    if mark and "?" not in rest and "#" not in rest and rest.isprintable() and scheme.isalpha() and " " not in rest:
+        host, slash, path = rest.partition("/")       # обычный адрес: в журнале их десятки тысяч, urlsplit втрое дольше
+        if "[" not in host and "]" not in host:
+            if os.path.splitext(path)[1].lower() in IMAGE_EXT:
+                return f"{host.lower()}{slash}{path}"
+            return f"{host.lower()}{(slash + path).rstrip('/')}?"
     parts = urllib.parse.urlsplit(url)
     if os.path.splitext(parts.path)[1].lower() in IMAGE_EXT:
         return f"{parts.netloc.lower()}{parts.path}"
@@ -1182,39 +1190,78 @@ class Rejected:
             pass                                   # это лишь подсказка для человека: сбор из-за неё не прерываем
 
 
-class Seen:
-    """Память сайта о том, что скачивать незачем: дубли, мелочь, оформление и то, что не понравилось модели.
+class SiteLog:
+    """Что по журналам уже было на сайте: адреса, которые качать незачем, и галереи, из которых фото взяты.
 
-    Такие адреса пропускаются сразу, без единого запроса, и в следующих сборах тоже."""
+    Читается один раз за запуск и на все потоки. Раньше каждый поток перечитывал журналы на каждой ссылке:
+    на десятках тысяч адресов телефон тратил на это три четверти времени сбора."""
     DAYS = {"dup": 365, "small": 60, "junk": 60, "broken": 7, "taste": 30}    # потом вкус модели или сайт уже другие
     NEAR_DAYS = 5                        # не хватило меньше балла: модель за это время поумнеет, пусть посмотрит ещё раз
     NAME = "seen.jsonl"
 
     def __init__(self, folder: Path, site_root: Path, taste: bool):
-        self.path, self.urls = folder / self.NAME, {}
-        for journal in {self.path, site_root / self.NAME, *site_root.glob("part*/" + self.NAME),
-                        site_root / "refused.jsonl", *site_root.glob("part*/refused.jsonl")}:
+        self.urls, self.done, self.lock = {}, set(), threading.Lock()
+        now = time.time()
+        for row in self.rows({folder / self.NAME, site_root / self.NAME, *site_root.glob("part*/" + self.NAME),
+                              site_root / "refused.jsonl", *site_root.glob("part*/refused.jsonl")}):
             try:
-                lines = journal.read_text(encoding="utf-8", errors="replace").splitlines()
+                why = row.get("why", "taste")
+                days = self.NEAR_DAYS if row.get("near") else self.DAYS[why]
+                if now - float(row["ts"]) < days * 86400 and (taste or why != "taste"):
+                    self.urls[url_key(row["url"])] = why
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+        for row in self.rows([site_root / MANIFEST, *site_root.glob("part*/" + MANIFEST)]):
+            try:
+                self.took(row.get("url") or "", row.get("page") or "")
+            except (ValueError, TypeError, AttributeError):
+                continue
+
+    @staticmethod
+    def rows(journals):
+        for journal in journals:
+            try:
+                with journal.open(encoding="utf-8", errors="replace") as handle:
+                    for line in handle:
+                        try:
+                            yield json.loads(line)
+                        except ValueError:
+                            continue
             except OSError:
                 continue
-            for line in lines:
-                try:
-                    row = json.loads(line)
-                    why = row.get("why", "taste")
-                    days = self.NEAR_DAYS if row.get("near") else self.DAYS[why]
-                    if time.time() - float(row["ts"]) < days * 86400 and (taste or why != "taste"):
-                        self.urls[url_key(row["url"])] = why
-                except (ValueError, KeyError, TypeError, AttributeError):
-                    continue
+
+    def took(self, url, page):
+        """Фото скачано: его адрес больше не нужен, а его галерею следующие ссылки пропустят."""
+        path = urllib.parse.urlsplit(page).path.rstrip("/")
+        with self.lock:
+            self.urls[url_key(url)] = "dup"
+            while path.count("/") >= 2 and path not in self.done:      # в наборе уже есть и всё, что выше
+                self.done.add(path)
+                path = path.rsplit("/", 1)[0]
+
+    def galleries(self):
+        with self.lock:
+            return set(self.done)
+
+
+class Seen:
+    """Память сайта о том, что скачивать незачем: дубли, мелочь, оформление и то, что не понравилось модели.
+
+    Такие адреса пропускаются сразу, без единого запроса, и в следующих сборах тоже."""
+
+    def __init__(self, folder: Path, site_root: Path, taste: bool, log: SiteLog | None = None):
+        self.path = folder / SiteLog.NAME
+        self.log = log or SiteLog(folder, site_root, taste)
+        self.urls = self.log.urls
 
     def why(self, url):
         return self.urls.get(url_key(url), "")
 
     def add(self, url, why, score=None, near=False):
-        if self.urls.get(url_key(url)) == why:
+        key = url_key(url)
+        if self.urls.get(key) == why:
             return
-        self.urls[url_key(url)] = why
+        self.urls[key] = why
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps({"url": url, "why": why, "ts": time.time(),
                                      **({"near": True} if near else {}),
@@ -1370,6 +1417,16 @@ class RunShared:
         self.urls: set[str] = set()
         self.hashes: set[str] = set()
         self.dhashes, self.known = Near(4), Near(KNOWN_LIMIT)
+        self.journals: dict[tuple, list] = {}      # журналы сайтов и папок: читаем один раз на запуск
+
+    def once(self, key, load):
+        """Прочитать один раз и отдать всем потокам; остальные ждут первого, а не читают то же самое."""
+        with self.lock:
+            slot = self.journals.setdefault(key, [threading.Lock(), None])
+        with slot[0]:
+            if slot[1] is None:
+                slot[1] = load()
+            return slot[1]
 
     def claim_gallery(self, host: str, path: str) -> bool:
         """True — галерея наша (никто её ещё не открывал); False — её уже открыл другой поток."""
@@ -1656,7 +1713,8 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
         raise ValueError("Нужна ссылка вида https://сайт/путь")
     fetcher._check_host(start)
     out_dir.mkdir(parents=True, exist_ok=True)
-    manifest = Manifest(out_dir)
+    once = shared.once if shared is not None else lambda _key, load: load()
+    manifest = once(("folder", str(out_dir)), lambda: Manifest(out_dir))      # папка у каждого потока своя
     manifest.start = start_url
     stats = {"pages": 0, "saved": 0, "small": 0, "duplicates": 0, "broken": 0,
              "robots": 0, "errors": 0, "junk": 0, "chrome": 0, "below_top": 0, "looked": 0, "refused": 0, "skipped": 0,
@@ -1705,24 +1763,9 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
         log(f"  Тег «{slug_tag(start)}» был исчерпан раньше; вы выбрали его снова, проверяю заново.")
         dry_tags.pop(slug_tag(start), None)
     # Галереи, из которых фото уже скачаны (по журналам этого сайта): их не открываем, а идём глубже в тег.
-    done_galleries: set[str] = set()
     site_root = out_dir.parent if out_dir.name.startswith("part") else out_dir
-    seen = Seen(out_dir, site_root, bool(taste))
-    for journal in [site_root / MANIFEST, *site_root.glob("part*/" + MANIFEST)]:
-        try:
-            with journal.open(encoding="utf-8") as handle:
-                for line in handle:
-                    try:
-                        row = json.loads(line)
-                        page = urllib.parse.urlsplit(row.get("page") or "").path.rstrip("/")
-                        seen.urls[url_key(row.get("url") or "")] = "dup"      # уже скачано, в том числе соседним потоком
-                    except (ValueError, AttributeError):
-                        continue
-                    while page.count("/") >= 2:
-                        done_galleries.add(page)
-                        page = page.rsplit("/", 1)[0]
-        except OSError:
-            continue
+    journal = once(("site", str(site_root)), lambda: SiteLog(out_dir, site_root, bool(taste)))
+    seen, done_galleries = Seen(out_dir, site_root, bool(taste), journal), journal.galleries()
     covers: dict[str, str] = {}               # страница (галерея или кадр) → превью, по которому решаем, открывать ли
     look_limit = max(200, max_photos * 12)    # вкусного мало: не перебирать сайт до бесконечности
     tasteless: set[str] = set()               # галереи, где фото были, но не понравились (это не «всё скачано»)
@@ -2404,7 +2447,8 @@ def _move_site_chrome(out_dir, manifest, page_hits, stats, log):
     if pages < 4:
         return
     limit = max(3, int(pages * 0.3))
-    rows = [r for r in _manifest_rows(out_dir) if page_hits.get(r.get("url"), 0) >= limit]
+    often = {url for url, count in page_hits.items() if count >= limit}
+    rows = [r for r in _manifest_rows(out_dir) if r.get("url") in often] if often & manifest.urls else []
     if rows:
         _move_aside(out_dir, rows, "_site_chrome", "repeats-on-many-pages")
         stats["chrome"] = len(rows)
@@ -2526,6 +2570,8 @@ def save_image(fetcher, url, page_url, out_dir, manifest, domain, min_side, min_
                   **({"score": round(score, 1)} if score is not None else {}),
                   **({"tags": list(tags)} if tags else {}),
                   **({"source_tags": list(source_tags)} if source_tags else {})})
+    if seen is not None:
+        seen.log.took(url, page_url)
     if shared is not None and value is not None:
         with shared.lock:
             shared.known.add(mark)                 # второй раз это фото узнаем уже по превью
@@ -2728,6 +2774,9 @@ def main(argv=None) -> int:
         started = time.time()
         print(json.dumps({"score": round(judge.score(data), 2), "seconds": round(time.time() - started, 2)}))
         return 0
+    if args.stats:                            # запущен из панели: её кнопки важнее, сбор берёт свободное время процессора
+        with contextlib.suppress(OSError, AttributeError):
+            os.nice(5)
     links = read_links(args)
     if args.list_tags:
         return run_list_tags(links, args)
