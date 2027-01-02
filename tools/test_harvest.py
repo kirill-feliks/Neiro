@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
 import re
 import time
 import contextlib
@@ -2136,6 +2137,75 @@ class SiteFinderTests(unittest.TestCase):
             self.assertLess(time.time() - began, 20)
             self.assertGreaterEqual(len(list(Path(tmp).glob("Harvest/*/*.jpg"))), 7)
         self.assertEqual(hits, [])
+
+    def test_query_is_searched_on_every_site(self):
+        key, tiles = self.F.harvest.site_key, lambda name, n=6: "".join(f'<a href="/f/{name}{i}.jpg"><img alt="{name} {i}" src="/t/{name}{i}.jpg"></a>' for i in range(n))
+        form = '<form action="/search"><input type="text" name="q"></form>'
+        by_tag = self.small_site({"/": '<a href="/tag/red-dresses/">Red Dresses</a>' + tiles("usual"), "/tag/red-dresses/": tiles("red dress")})
+        by_form = self.small_site({"/": form + tiles("usual"), "/search?q=red+dress": tiles("red dress")})
+        deaf = self.small_site({"/": form + tiles("usual"), "/search?q=red+dress": tiles("popular")})            # на любой запрос одно и то же
+        closed_hits = []
+        closed = self.small_site({"/": form + tiles("usual"), "/robots.txt": b"User-agent: *\nDisallow: /search", "/search?q=red+dress": tiles("red dress")}, closed_hits)
+        mine = self.small_site({"/": '<a href="/tag/red-dress/">red dress</a>' + tiles("mine"), "/tag/red-dress/": tiles("red dress")})
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = self.conf(Path(tmp), seeds=[mine], skip=[key(mine)], tags={"latex": 1.0}, goal=1, limit=100)
+            first = self.F.Finder({**conf, "goal": 9, "given": [by_form]})                     # хороший сайт нашли раньше, без запроса
+            first.run()
+            self.assertEqual(first.checked[key(by_form)]["query"], "")
+            phrase, ask = self.F.harvest.ask_words("красное платье")
+            finder = self.F.Finder({**conf, "phrase": phrase, "ask": ask, "own": [mine], "found": [by_tag, deaf, closed, "https://duckduckgo.com/"]})
+            finder.run()
+            hits = {site: [(p["url"], p["name"]) for p in row["places"]] for site, row in finder.checked.items() if row.get("query") == "red dress"}
+            self.assertEqual(hits, {key(by_tag): [(by_tag + "tag/red-dresses/", "red dresses")], key(by_form): [(by_form + "search?q=red+dress", "red dress")],
+                                    key(mine): [(mine + "tag/red-dress/", "red dress")]})
+            self.assertEqual((finder.live["good"], finder.live["done"]), (3, 5))               # цель 1, но сайты из поисковика и ваши проверены все
+            self.assertEqual({finder.checked[key(u)]["mark"] for u in (deaf, closed)}, {"ok"})
+            self.assertFalse([path for path in closed_hits if path.startswith("/search")])
+            self.assertNotIn("duckduckgo.com", {**finder.queue, **finder.checked})
+            with mock.patch.object(self.F.harvest.Fetcher, "page", side_effect=urllib.error.URLError("нет")):
+                broken = self.F.Finder({**conf, "phrase": phrase, "ask": ask, "own": [], "found": []})
+                broken.run()
+            self.assertEqual(broken.checked[key(by_form)]["mark"], "ok")                       # не ответил сейчас: хороший ответ не потерян
+
+    def test_query_goes_to_the_search_service_only_with_a_key(self):
+        good, asked = self.small_site({"/": self.GRID}), []
+
+        def answer(request, timeout=0):
+            asked.append((request.full_url, request.get_header("X-subscription-token")))
+            return io.BytesIO(json.dumps({"web": {"results": [{"url": good + "x/", "title": "Latex gallery"}, {"url": "https://teen.example/", "title": "t"}]}}).encode())
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(self.F.urllib.request, "urlopen", side_effect=answer):
+            conf = self.conf(Path(tmp), seeds=[], phrase="latex", ask={"latex": 1.0}, goal=5)
+            self.F.Finder(conf).run()
+            self.assertEqual(asked, [])
+            with mock.patch.dict(os.environ, {"NEIRO_SEARCH_KEY": "k" * 20}):
+                finder = self.F.Finder(conf)
+                finder.run()
+                self.assertEqual(list(finder.checked), [self.F.harvest.site_key(good)])
+                self.assertEqual(([token for _url, token in asked], "q=latex+photo+gallery" in asked[0][0]), (["k" * 20], True))
+                self.assertNotIn("k" * 20, (Path(tmp) / "found.json").read_text(encoding="utf-8"))
+                with mock.patch.object(self.F.urllib.request, "urlopen", side_effect=urllib.error.HTTPError("u", 401, "no", {}, None)):
+                    finder = self.F.Finder(conf)
+                    finder.run()
+                self.assertIn("не принял ключ", finder.live["web"])
+
+    def test_search_result_link_is_harvested_as_one_topic(self):
+        sets = {f"/set-{i}/": self.GRID.replace("/f/", f"/f/{i}").replace("/t/", f"/t/{i}") for i in range(4)}
+        cell = lambda i: f'<a href="/set-{i}/"><img src="/t/c{i}.jpg"></a>'
+        hits = []
+        site = self.small_site({"/": cell(3), "/?s=red+dress": '<a href="/">home</a><a href="/?s=blue">blue</a>' + cell(0) + cell(1) + '<a rel="next" href="/page/2/?s=red+dress">Next</a>',
+                                "/page/2/?s=red+dress": cell(2), "/?s=blue": cell(3), **sets}, hits)
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([sys.executable, str(ROOT / "neiro_harvest.py"), site + "?s=red+dress", "--max", "60", "--delay", "0", "--speed", "max", "--root", tmp,
+                            "--allow-local"], capture_output=True, timeout=60)
+            self.assertEqual(len(list(Path(tmp).glob("Harvest/*/*.jpg"))), 24)
+        self.assertFalse({"/set-3/", "/?s=blue"} & set(hits))
+
+    def test_russian_queries_and_typos_become_tags(self):
+        words = lambda text: H.ask_words(text, ["fishnet", "body suit"])[0]
+        for text, want in (("красное платье", "red dress"), ("чюлки", "stockings"), ("stockngs", "stockings"), ("фото блондинки на пляже", "blonde beach"),
+                           ("latex", "latex"), ("сарафан", "сарафан"), ("", "")):
+            self.assertEqual(words(text), want)
+        self.assertEqual(H.ask_words("red dress")[1], {"red dress": 1.0, "dress": 0.4})
 
     def test_vpn_with_stand_in_addresses_is_not_taken_for_the_home_network(self):
         def check(*addresses):

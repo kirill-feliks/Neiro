@@ -18,8 +18,9 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.request
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import neiro_harvest as harvest
 from PIL import Image
@@ -51,6 +52,8 @@ JUNK = re.compile(r"click|traffic|adserv|adsby|banner|webmaster|^awm|affiliat|si
 PHOTO_NAME = re.compile(r"photo|foto|pics?(?![a-z])|pictur|galler|image|album|babes|nude|erotic|model|lingerie", re.I)
 OTHER_NAME = re.compile(r"tube|video|movie|vids?(?![a-z])|xvid|stream|game|stor(?:y|ies)|toon|hentai|comic|anime|manga|rule34", re.I)
 UNSAFE = harvest.UNSAFE
+SEARCH_API = "https://api.search.brave.com/res/v1/web/search"      # официальный поиск для программ, по ключу человека
+ASK_SEARCH, ASK_MINE, ASK_KNOWN = 50, 30, 20      # очередь по запросу: найденное поисковиком, ваши сайты, уже найденные хорошие
 
 
 class Refused(Exception):
@@ -144,19 +147,56 @@ def gather(fetcher, page, links, friends=0):
             links.setdefault(site, (goal[:300], text))
 
 
+def stems(name):
+    """Слова без окончаний множественного числа: dresses → dress, cars → car."""
+    return frozenset(re.sub(r"(?<=ss|sh|ch)es$|(?<=x)es$|(?<=[^s])s$", "", re.sub(r"ies$", "y", word)) for word in re.findall(r"[^\W_]+", name.casefold()))
+
+
 def pick_tags(tags, wanted):
     """Теги сайта, похожие на ваши любимые: [(имя, адрес)], самые близкие первыми."""
-    one = lambda word: re.sub(r"(?<=ss|sh|ch)es$|(?<=x)es$|(?<=[^s])s$", "", re.sub(r"ies$", "y", word))      # dresses → dress, cars → car
-    words = lambda name: frozenset(one(word) for word in re.findall(r"\w+", name.casefold()))
-    mine, out = [(words(name), weight) for name, weight in wanted.items() if not UNSAFE.search(name)], []
+    mine, out = [(stems(name), weight) for name, weight in wanted.items() if not UNSAFE.search(name)], []
     for name, url in tags.items():
         if UNSAFE.search(name + " " + url):
             continue
-        have = words(name)
+        have = stems(name)
         value = max((weight * (1.0 if want == have else 0.7) for want, weight in mine if want and want <= have), default=0)
         if value:
             out.append((-value, len(name), name, url))
     return [(name, url) for _v, _n, name, url in sorted(out)]
+
+
+def find_tags(fetcher, page, wanted):
+    """pick_tags по главной, а если там мало, то и по страницам со списком всех тегов."""
+    picked = pick_tags(page["tags"], wanted)
+    for address in page["index"][:2]:
+        if len(picked) >= PLACES:
+            break
+        if fetcher.allowed(address):
+            page["tags"].update(read_page(fetcher.page(address) or "", address)["tags"])
+            picked = pick_tags(page["tags"], wanted)
+    return picked
+
+
+def site_search(fetcher, home, phrase):
+    """Поиск самого сайта: адрес ответа на запрос. None: поиска нет, он закрыт для программ или показывает не то."""
+    html, need = fetcher.page(home) or "", stems(phrase)
+    for form in re.findall(r"<form\b.*?</form>", html, re.I | re.S)[:10]:
+        head = form[:form.find(">") + 1]
+        field = re.search(r"<input\b[^>]*\bname\s*=\s*[\"']?(q|query|search|search_query|keywords?|s)\b", form, re.I)
+        if not field or re.search(r"method\s*=\s*[\"']?post", head, re.I):
+            continue
+        action = re.search(r"action\s*=\s*[\"']([^\"']*)", head, re.I)
+        url = (harvest.clean_url(home, action[1]) if action and action[1] else home) or home
+        url = url.split("?")[0] + "?" + urlencode({field[1]: phrase})
+        if harvest.site_key(url) != harvest.site_key(home) or not fetcher.allowed(url):
+            continue
+        answer = fetcher.page(url) or ""
+        usual = {t["url"] for t in harvest.page_view(html, home, True)["tiles"]}
+        tiles = [t for t in harvest.page_view(answer, url, True)["tiles"] if t["url"] not in usual]
+        named = sum(need <= stems(t["text"] + " " + urlsplit(t["url"]).path) for t in tiles)
+        if len(tiles) >= 4 and (named >= 2 or not any(t["text"] for t in tiles) and need <= stems(read_page(answer, url)["title"])):
+            return url
+    return None
 
 
 def look(fetcher, place, taste, line, seen, best):
@@ -198,13 +238,15 @@ def examine(fetcher, site, row, conf, taste, links, hungry=False):
         raise Refused("не подходит по правилам безопасности")
     if row.get("given") or len(page["away"]) >= 10 or len(harvest.page_view(fetcher.page(home) or "", home, True)["tiles"]) >= 4:
         gather(fetcher, page, links, 2 if hungry else 0)      # сайт по теме: его соседи пригодятся, даже если сам не подойдёт
-    picked = pick_tags(page["tags"], conf["tags"])
-    for address in page["index"][:2]:
-        if len(picked) >= PLACES:
-            break
-        if fetcher.allowed(address):
-            page["tags"].update(read_page(fetcher.page(address) or "", address)["tags"])
-            picked = pick_tags(page["tags"], conf["tags"])
+    phrase, asked = conf.get("phrase"), []
+    if phrase:                                      # что просили: тег, поиск самого сайта, страница из поисковика
+        asked = find_tags(fetcher, page, conf["ask"])
+        with contextlib.suppress(urllib.error.URLError, OSError, ValueError):
+            url = None if asked else site_search(fetcher, home, phrase)
+            asked = asked or ([(phrase, url)] if url else [])
+        if not asked and row["url"] != home and stems(phrase) <= stems(row.get("text", "") + " " + parts.path):
+            asked = [(phrase, row["url"])]
+    picked = asked or find_tags(fetcher, page, conf["tags"])
     places, verdict, why = [], None, []
     for name, url in [*picked[:PLACES], *(("", u) for u in dict.fromkeys([home, row["url"], *page["photos"][:2]]))]:
         if places and not name:                     # теги по вкусу нашлись: главная не нужна
@@ -214,7 +256,7 @@ def examine(fetcher, site, row, conf, taste, links, hungry=False):
             if verdict["mark"] == "bad":
                 why.append(verdict["text"])
                 continue
-        places.append({"url": url, "name": name})
+        places.append({"url": url, "name": name, **({"ask": True} if (name, url) in asked else {})})
     if not places:
         raise Refused(next((text for text in why if text.startswith("превью")), why[0]))
     seen, best = set(), []
@@ -226,7 +268,8 @@ def examine(fetcher, site, row, conf, taste, links, hungry=False):
             place.setdefault("seen", 0)
     places.sort(key=lambda p: -(p.get("good", 0) + 1) / (p["seen"] + 4))
     total = {key: sum(p.get(key, 0) for p in places) for key in ("seen", "good", "known")}
-    if taste and total["seen"] >= WEAK_SEEN and total["good"] < WEAK * total["seen"]:
+    hit = any(p.get("ask") for p in places)          # нашла то, что просили: показываем, даже если модели не по вкусу
+    if taste and not hit and total["seen"] >= WEAK_SEEN and total["good"] < WEAK * total["seen"]:
         return {"mark": "weak", "text": f"модели нравится {total['good']} из {total['seen']} превью", "title": page["title"], "places": places, **total}
     shots = []
     for number, (_score, _n, small) in enumerate(sorted(best, key=lambda b: b[:2])[:SHOTS]):
@@ -234,7 +277,7 @@ def examine(fetcher, site, row, conf, taste, links, hungry=False):
         small.save(Path(conf["shots"]) / name, "JPEG", quality=82)
         shots.append(name)
     return {"mark": verdict["mark"], "text": verdict["text"], "title": page["title"], "places": places, "judged": bool(taste),
-            "tags": len(page["tags"]), "shots": shots, **total}
+            "tags": len(page["tags"]), "shots": shots, "query": phrase if hit else "", **total}
 
 
 class Finder:
@@ -252,8 +295,17 @@ class Finder:
             if row["mark"] == "bad" and (row.get("v", 1) < CHECK_VER and not closed or conf.get("again") and row.get("net")):
                 del self.checked[site]
                 self.queue.setdefault(site, {"url": row["url"], "text": "", "from": row.get("from") or []})
-        self.skip, self.busy, self.points = set(conf["skip"]), {}, {}
-        self.live = {"reading": 0, "done": 0, "total": 0, "good": 0, "goal": conf.get("goal") or 1000, "left": 0, "given": {}, "started": time.time(), "pid": os.getpid(), "note": ""}
+        self.skip, self.busy, self.points, self.phrase = set(conf["skip"]), {}, {}, conf.get("phrase") or ""
+        self.queue = {site: {k: v for k, v in row.items() if k != "must"} for site, row in self.queue.items()
+                      if (self.checked.get(site) or {"mark": "bad"})["mark"] == "bad"}
+        if self.phrase:                              # запрос проверяем и на ваших сайтах, и на уже найденных
+            for site, row in self.checked.items():
+                if row["mark"] != "bad" and site not in self.skip:
+                    self.queue[site] = {"url": row["url"], "text": "", "from": row.get("from") or [], "must": ASK_KNOWN}
+            for url in conf.get("own") or []:
+                self.skip.discard(harvest.site_key(url))
+                self.queue[harvest.site_key(url)] = {"url": url, "text": "", "from": ["ваш сайт"], "must": ASK_MINE}
+        self.live = {"reading": 0, "done": 0, "total": 0, "good": 0, "ask": self.phrase, "web": "", "goal": conf.get("goal") or 1000, "left": 0, "given": {}, "started": time.time(), "pid": os.getpid(), "note": ""}
         self.delay, self.local = conf.get("delay", 0.3), bool(os.environ.get("NEIRO_TEST_LOCAL"))
         self.reached = self.saved = 0.0              # когда последний раз отвечал хоть один сайт; когда писали файл
 
@@ -271,17 +323,17 @@ class Finder:
 
     def rank(self, site, row):
         """worth, посчитанный один раз: очередь длинная, а выбираем из неё часто."""
-        key = len(row["from"]), row["url"], row.get("given")
+        key = len(row["from"]), row["url"], row.get("given"), row.get("must")
         if self.points.get(site, (None,))[0] != key:
             self.points[site] = key, self.worth(row)
         return self.points[site][1]
 
     def worth(self, row):
         """Кого проверять раньше: данное вами, потом сайты, на которые ссылаются ваши удачные, и с вашим тегом в названии."""
-        points = sum(10 if source == "вы" else self.rate(source) for source in row["from"])
+        points = row.get("must", 0) + sum(10 if source == "вы" else 2 if source == "поиск" else self.rate(source) for source in row["from"])
         text = (row.get("text", "") + " " + row["url"]).casefold()
         points += 0.4 * bool(PHOTO_NAME.search(text)) - 0.4 * bool(OTHER_NAME.search(text))
-        return points + 100 * bool(row.get("given")) + any(len(tag) > 3 and tag in text for tag in self.conf["tags"])
+        return points + 100 * bool(row.get("given")) + any(len(tag) > 3 and tag in text for tag in [*self.conf["tags"], *(self.conf.get("ask") or {})])
 
     def rate(self, source):
         """Насколько хороши соседи этого сайта: у любимых лучше, у негодных хуже."""
@@ -290,7 +342,25 @@ class Finder:
             return self.conf["rates"].get(source, 0.5)
         return 0.4 + row.get("good", 0) / max(8, row.get("seen", 0)) if row["mark"] in ("ok", "warn") else 0.15
 
-    def offer(self, found, source):
+    def web(self, key):
+        """Сайты из поисковика по ключу. Возвращает, что сказать человеку, если не вышло."""
+        for page in range(3):
+            url = SEARCH_API + "?" + urlencode({"q": self.phrase + " photo gallery", "count": 20, "offset": page, "safesearch": "off"})
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json", "X-Subscription-Token": key}), timeout=15) as response:
+                    rows = (json.loads(response.read(4_000_000)).get("web") or {}).get("results") or []
+            except urllib.error.HTTPError as exc:
+                return ("Лимит поиска по ключу кончился." if exc.code in (402, 429) else f"Поисковик не принял ключ (ошибка {exc.code}).") if not page else ""
+            except (urllib.error.URLError, OSError, ValueError):
+                return "Поисковик не ответил." if not page else ""
+            self.offer({harvest.site_key(r["url"]): (r["url"][:300], str(r.get("title") or "")[:80]) for r in rows
+                        if str(r.get("url")).startswith("http")}, "поиск", ASK_SEARCH)
+            if len(rows) < 20:
+                break
+            time.sleep(1.1)                           # не чаще раза в секунду: так просит поисковик
+        return ""
+
+    def offer(self, found, source, must=0):
         """Ссылки на чужие сайты в очередь на проверку. Сколько новых."""
         fresh = 0
         with self.lock:
@@ -306,6 +376,8 @@ class Finder:
                     row["from"] = (row["from"] + [source])[-20:]
                 if source == "вы":
                     row["url"] = url
+                if must:
+                    row.update(url=url, text=text, must=must)
         return fresh
 
     def seed(self, urls, given=False):
@@ -364,7 +436,7 @@ class Finder:
         except Refused as exc:
             text, online = str(exc), not str(exc).startswith("не открылся")
         except urllib.error.HTTPError as exc:
-            text, online = f"сайт не пускает программы (ошибка {exc.code})", True
+            text, online = f"сайт не пускает программы (ошибка {exc.code})" if exc.code in (401, 403, 429, 503) else f"страница не открылась (ошибка {exc.code})", True
         except (urllib.error.URLError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
             if row["url"].startswith("https://") and (isinstance(reason, ConnectionRefusedError) or "WRONG_VERSION" in str(reason)):
@@ -393,6 +465,7 @@ class Finder:
             self.offer({harvest.site_key(url): (url, "")}, "вы")
             if harvest.site_key(url) in self.queue:
                 self.queue[harvest.site_key(url)]["given"] = True
+        self.offer({harvest.site_key(url): (url, "") for url in conf.get("found") or []}, "поиск", ASK_SEARCH)      # вы скопировали их из поисковика
         mine = {}
         if len(self.queue) < HUNGRY:                            # проверять есть что: ваши сайты перечитаем в другой раз
             for url in [*conf["seeds"], *(row["url"] for row in self.checked.values() if row["mark"] != "bad")]:
@@ -402,12 +475,14 @@ class Finder:
         limit, jobs, began, reading, failed, offline = conf["limit"], {}, 0, 0, [], False
         goal, until = self.live["goal"], self.live["started"] + conf.get("budget", 900)
         with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            if self.phrase and os.environ.get("NEIRO_SEARCH_KEY"):
+                jobs[pool.submit(self.web, os.environ["NEIRO_SEARCH_KEY"])] = "", {}
             while True:
                 with self.lock:
                     while len(jobs) < WORKERS and not offline and time.time() < until:
                         site = max(self.queue, key=lambda name: self.rank(name, self.queue[name])) if self.queue and began < limit else None
                         enough = self.live["good"] >= goal       # нашли сколько просили: доделываем только то, что вы дали сами
-                        ready = site and (not enough or self.queue[site].get("given"))
+                        ready = site and (not enough or self.queue[site].get("given") or self.queue[site].get("must"))
                         if seeds and (seeds[0][1] or not enough) and (not ready or reading < READERS):      # читаем ваши и тут же проверяем найденное
                             urls, given = seeds.popleft()
                             reading += 1
@@ -427,6 +502,9 @@ class Finder:
                         reading, opened = reading - 1, job.result()
                         self.reached = time.time() if opened else self.reached
                         self.read[harvest.site_key(row[0])] = now if opened else now - READ_REST + 86400       # не открылся: завтра
+                        continue
+                    if not site:
+                        self.live["web"] = job.result()
                         continue
                     found, answered, links = job.result()
                     with self.lock:
@@ -460,10 +538,13 @@ class Finder:
     def keep(self, site, row, found):
         """Записать ответ о сайте."""
         self.busy.pop(site, None)
+        old = self.checked.get(site)
+        if row.get("must") and old and old["mark"] != "bad" and found["mark"] == "bad":
+            return                                              # был хорошим, сейчас не ответил: прежний ответ не теряем
         self.checked[site] = {"ts": time.time(), **found, "from": row["from"], "v": CHECK_VER}
         self.read[site] = time.time()                           # на кого он ссылается, уже видели
         good = found["mark"] in ("ok", "warn")
-        self.live["good"] += good and (not found.get("judged") or found["good"] >= STRONG * max(1, found["seen"]) and found["known"] * 2 <= found["seen"])
+        self.live["good"] += bool(found.get("query")) if self.phrase else good and (not found.get("judged") or found["good"] >= STRONG * max(1, found["seen"]) and found["known"] * 2 <= found["seen"])
         print(f"{site}: {found['mark']}, {found['text']}", flush=True)
         if good:
             self.save(force=True)                               # хорошее показываем сразу

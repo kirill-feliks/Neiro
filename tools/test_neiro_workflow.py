@@ -4712,6 +4712,42 @@ class SmartModeTests(unittest.TestCase):
         path.write_text(json.dumps({"live": live, "queue": {"q.example": {}}, "checked": checked}), encoding="utf-8")
         os.utime(path, ns=(int(ended * 1e9),) * 2)
 
+    def test_sites_are_searched_by_query(self):
+        panel, folder = self.panel, Path(self.app.db_path).parent
+        panel.smart_settings({"links": "https://mine.example/tag/x/"})
+        conf = lambda: json.loads((folder / "finder.json").read_text(encoding="utf-8"))
+        self.assertIn("правила безопасности", panel.finder_start(query="школьница"))
+        self.assertIn("нет адресов", panel.finder_start(query="latex", paste="просто текст 12.05.2024"))
+        with mock.patch.object(APP.subprocess, "Popen", return_value=SimpleNamespace(poll=lambda: None)) as run:
+            got = panel.finds({"do": "go", "q": "красное платье", "paste": "Red dress pics\nhttps://www.one.example › gallery\ntwo.example\n12.05.2024"})
+            self.assertIn("Скопировано сайтов: 2", got["msg"])
+            self.assertEqual((conf()["phrase"], conf()["found"], conf()["own"]), ("red dress", ["https://www.one.example", "https://two.example"], ["https://mine.example/"]))
+            self.assertEqual(run.call_args.kwargs["env"]["NEIRO_SEARCH_KEY"], "")
+            panel.finder = None
+            self.assertTrue(panel.finds({"do": "key", "key": "A" * 24})["key"])
+            panel.finder_start(query="latex")
+            self.assertEqual(run.call_args.kwargs["env"]["NEIRO_SEARCH_KEY"], "A" * 24)
+            self.assertNotIn("A" * 24, (folder / "finder.json").read_text(encoding="utf-8"))
+            panel.finder = None
+            self.assertFalse(panel.finds({"do": "key", "key": ""})["key"])
+        place = lambda url, **more: {"url": url, "name": "red dress", "seen": 8, "good": 1, **more}
+        self.found(liked={"good": 16}, late={"query": "red dress", "ts": 20, "good": 9, "places": [place("https://late.example/?s=red+dress", ask=True)]},
+                   early={"query": "red dress", "ts": 10, "good": 0, "places": [place("https://early.example/tag/red/", ask=True)]},
+                   mine={"query": "red dress", "ts": 15, "places": [place("https://mine.example/tag/red/", ask=True)]}, old={"query": "latex"})
+        state = json.loads((folder / "sites_found.json").read_text(encoding="utf-8"))
+        for live, order in (({"ask": "red dress"}, ["early", "mine", "late", "liked", "old"]), ({"ask": "red dress", "ended": 30}, ["late", "mine", "early", "liked", "old"])):
+            state["live"] = {"done": 5, "total": 5, "good": 3, "pid": 1, **live}
+            (folder / "sites_found.json").write_text(json.dumps(state), encoding="utf-8")
+            os.utime(folder / "sites_found.json", ns=(len(live) * 10**9,) * 2)
+            got = panel.finds({})
+            self.assertEqual([r["site"].split(".")[0] for r in got["rows"]], order)
+        self.assertIn("«red dress» нашла на 3", got["head"])
+        self.assertIn("red%20dress", got["web"])
+        self.assertEqual([r["own"] for r in got["rows"]], [False, True, False, False, False])
+        panel.finds({"do": "add", "site": "mine.example"})
+        self.assertIn("https://mine.example/tag/red/", panel.my_links())
+        self.assertNotIn("mine.example", [r["site"] for r in panel.finds({})["rows"]])
+
     def test_found_sites_are_ranked_and_added_with_one_tap(self):
         panel = self.panel
         panel.smart_settings({"links": "https://mine.example/"})
@@ -4731,9 +4767,10 @@ class SmartModeTests(unittest.TestCase):
         self.assertEqual(why, {"Не открылись": "broken.example", "Модели почти ничего не понравилось": "dull.example",
                                "На странице нет превью": "blank.example",
                                "Превью есть, но крупных фото за ними не нашла (в скобках самое большое)": "small.example (320×180)", "Отсеяны по опасным словам": ""})
-        panel.smart_set(finder_given=["https://best.example/", "https://mine.example/a", "https://blank.example/", "https://later.example/"])
+        panel.smart_set(finder_given=["https://best.example/", "https://mine.example/a", "https://blank.example/", "https://q.example/", "https://facebook.com/x"])
         self.assertEqual([(x["mark"], x["text"].split(",")[0].split(":")[0]) for x in panel.finds({})["given"]],
-                         [("ok", "подходит"), ("ok", "уже подключён"), ("bad", "не вижу превью"), ("wait", "ещё не проверен")])
+                         [("ok", "подходит"), ("ok", "уже подключён"), ("bad", "не вижу превью"), ("wait", "ещё не проверен"),
+                          ("bad", "такие не проверяю")])
         steps = [row for row in panel.trainer_steps(time.time()) if row["open"] == "find_open"]
         self.assertIn("best.example", steps[0]["text"])
         got = panel.finds({"do": "add", "site": "best.example"})

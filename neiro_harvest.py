@@ -261,6 +261,48 @@ def site_key(url: str) -> str:
     return ".".join(parts[-3 if len(parts) > 2 and parts[-2] in MANY_SITES else -2:])
 
 
+# Запрос по-русски → как это называют теги на сайтах: начало слова → тег
+ASK_WORDS = {
+    "чулк": "stockings", "чулок": "stockings", "колгот": "pantyhose", "бель": "lingerie", "купальник": "bikini", "бикини": "bikini", "плать": "dress",
+    "юбк": "skirt", "каблук": "heels", "туфл": "heels", "сапог": "boots", "сапож": "boots", "джинс": "jeans", "шорт": "shorts", "трус": "panties",
+    "лифчик": "bra", "корсет": "corset", "сетк": "fishnet", "латекс": "latex", "кож": "leather", "прозрачн": "sheer", "очк": "glasses", "тату": "tattoo",
+    "блондин": "blonde", "брюнет": "brunette", "рыж": "redhead", "азиат": "asian", "латин": "latina", "мулат": "ebony", "пышн": "curvy", "стройн": "slim",
+    "зрел": "mature", "милф": "milf", "модел": "model", "девуш": "babes", "женщин": "women", "волос": "hair", "ног": "legs", "ножк": "legs",
+    "груд": "boobs", "сись": "boobs", "попк": "ass", "попа": "ass", "попу": "ass", "поп": "ass", "жоп": "ass", "голы": "nude", "голая": "nude", "обнаж": "nude", "ню": "nude",
+    "эрот": "erotic", "секс": "sexy", "порн": "porn", "косплей": "cosplay", "пляж": "beach", "мор": "beach", "бассейн": "pool", "душ": "shower", "ванн": "bath",
+    "спорт": "fitness", "фитнес": "fitness", "йог": "yoga", "зеркал": "mirror", "селфи": "selfie", "природ": "outdoor", "улиц": "outdoor", "спальн": "bedroom",
+    "черн": "black", "красн": "red", "бел": "white", "син": "blue", "розов": "pink", "больш": "big", "длинн": "long", "коротк": "short"}
+ASK_SKIP = {"фото", "фотки", "фотографии", "картинки", "сайт", "сайты", "с", "со", "в", "во", "на", "и", "the", "a", "with", "in", "and", "photo", "photos", "pics", "pictures"}
+ASK_PLAIN = {"black", "red", "white", "blue", "pink", "big", "long", "short", "sexy", "hair", "babes", "women", "model", "nude"}      # отдельно от остальных слов ничего не уточняют
+
+
+def ask_words(text: str, known=()) -> tuple[str, dict[str, float]]:
+    """Запрос человека → (как искать, {тег: вес}). Русские слова переводит, опечатки правит по известным тегам."""
+    import difflib
+    words, tags = [], {w for name in known for w in re.findall(r"\w+", name.casefold())} | {w for v in ASK_WORDS.values() for w in v.split()}
+    for word in re.findall(r"\w+", str(text).casefold().replace("ё", "е"))[:6]:
+        if word in ASK_SKIP:
+            continue
+        if re.search("[а-я]", word):
+            alike = {s: difflib.SequenceMatcher(None, word[:len(s)], s).ratio() for s in ASK_WORDS if len(s) > 3}
+            near = max(alike, key=alike.get)
+            stem = max((s for s in ASK_WORDS if word.startswith(s)), key=len, default=near if alike[near] > 0.74 else None)
+            words.append(ASK_WORDS.get(stem, word))
+        else:
+            near = [] if word in tags or word.rstrip("s") in tags else difflib.get_close_matches(word, tags, 1, 0.85)
+            words.append(near[0] if near else word)
+    words = list(dict.fromkeys(words))
+    phrase = " ".join(words)
+    return phrase, {**({w: 0.4 for w in words if w not in ASK_PLAIN} if len(words) > 1 else {}), **({phrase: 1.0} if phrase else {})}
+
+
+def search_words(url: str) -> str:
+    """Что искали на странице поиска сайта: «/?s=red+dress», «/search?q=red+dress» → «red dress». Иначе пусто."""
+    found = re.search(r"[?&](?:q|query|search|search_query|keywords?|s)=([^&#]{2,80})", url, re.I)
+    words = urllib.parse.unquote_plus(found[1]).casefold().strip() if found else ""
+    return "" if re.fullmatch(r"[\W\d_]*|[0-9a-f]{8,}", words) else words
+
+
 def leads_away(link: str) -> bool:
     """«/out/15», «/go.php?id=3»: счётчик переходов на чужой сайт. Чужие сайты проверяет искатель, сбор туда не ходит."""
     return bool(re.search(r"(?:^|/)(?:out|go|goto|visit|away|exit|jump|redirect|trade|link)(?:\.\w+)?(?:/|$)", urllib.parse.urlsplit(link).path, re.I))
@@ -592,6 +634,7 @@ class Pace:
             return {host: round(row["delay"], 1) for host, row in self.sites.items()}
 
 
+SAFE_URL = "%/:=&?~#+!$,;'@()*[]|"
 VPN_FAKE, VPN_FAKE6 = ipaddress.ip_network("198.18.0.0/15"), ipaddress.ip_network("fc00::/7")
 
 
@@ -666,7 +709,9 @@ class Fetcher:
     def _open(self, url, headers, limit, jump=False):
         """Скачать не больше limit+1 байт: (данные, тип). Соединение с сайтом остаётся открытым для следующего фото."""
         for _hop in range(6):
-            parts = urllib.parse.urlsplit(url)
+            parts = urllib.parse.urlsplit(url)      # пробелы и русские буквы в имени файла сайты не кодируют, а просить надо закодированное
+            parts = parts._replace(path=urllib.parse.quote(parts.path, safe=SAFE_URL), query=urllib.parse.quote(parts.query, safe=SAFE_URL))
+            url = urllib.parse.urlunsplit(parts)
             proxied = parts.scheme in urllib.request.getproxies() and not urllib.request.proxy_bypass(parts.netloc)
             if jump and proxied:
                 raise ValueError("через прокси перенаправление само не видно")
@@ -1711,6 +1756,8 @@ def clean_tag(text: str) -> str:
 
 def slug_tag(url: str) -> str:
     """Имя тега из адреса /tag/big-boobs/ → «big boobs»."""
+    if search_words(url):
+        return search_words(url)[:40]
     path = urllib.parse.unquote(urllib.parse.urlsplit(url).path.rstrip("/"))
     parts = [p for p in path.split("/") if p]
     while parts and (parts[-1].isdigit() or parts[-1].lower() in ("page", "all")):
@@ -1847,8 +1894,14 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     inherited: dict[str, tuple[list, list]] = {}   # страница → (теги родителя, теги-источники)
     page_source_tag = slug_tag(start) if exact_tag or tags else ""
 
+    def is_list(link: str) -> bool:
+        """Список (тег, раздел, ответ поиска), а не галерея."""
+        return bool(search_words(link)) if search_words(start) else same_scope(link, start, True)
+
     def own_pagination(link: str) -> bool:
         """exact_tag: ссылка принадлежит тому же тегу (его страницы 2, 3… или ?page=2), другие теги — нет."""
+        if search_words(start):
+            return search_words(link) == search_words(start)      # страницы 2, 3… того же запроса
         parts = urllib.parse.urlsplit(link)
         paged = ("page" in parts.query.lower()
                  or re.search(r"/(page/)?\d{1,3}/?$", parts.path) is not None)
@@ -2436,7 +2489,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                         parts = urllib.parse.urlsplit(link)
                         if parts.netloc.lower() != here.netloc.lower():
                             continue
-                        if same_scope(link, start, True):
+                        if is_list(link):
                             continue                   # это другой тег/страница списка, не галерея
                         # 0 = все галереи тега; с моделью берём с запасом и откроем лучшие по обложке
                         if per_tag and taken >= per_tag * (COVERS_PER_PICK if taste else 1):
@@ -2767,11 +2820,13 @@ TAG_PATH_RE = re.compile(r"/(tags?|categories|category|cats?|topics?|collections
 
 def looks_like_tag_index(url: str) -> bool:
     """Ссылка вида https://сайт/tag/ или /categories/ — список тегов, а не одна галерея."""
-    return bool(TAG_PATH_RE.search(urllib.parse.urlsplit(url).path))
+    return bool(TAG_PATH_RE.search(urllib.parse.urlsplit(url).path) or search_words(url))
 
 
 def is_single_tag(url: str) -> bool:
     """https://сайт/tag/blonde — один тег (а /tag/ и /tag/?page=2 — список всех)."""
+    if search_words(url):                          # ответ поиска самого сайта: такой же список на одну тему
+        return True
     parts = [p for p in urllib.parse.urlsplit(url).path.split("/") if p]
     for i, part in enumerate(parts):
         if TAG_PATH_RE.search(f"/{part}/"):
