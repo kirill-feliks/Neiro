@@ -28,6 +28,7 @@ from PIL import Image
 WORKERS, READERS = 16, 4          # столько сайтов открываем сразу; из них под чтение ваших сайтов, когда есть что проверять
 TIMEOUT = 8.0                     # дольше незнакомый сайт не ждём
 PLACES, SHOTS = 4, 6              # тегов взять с сайта; превью сохранить для экрана
+SEARCHES = 3                      # сколько тегов спросить у поиска самого сайта
 THUMB_MIN = 100                   # мельче этого превью судить нельзя
 READ_REST = 7 * 86400             # страницы ваших сайтов перечитываем раз в неделю
 AGAIN, AGAIN_NET = 45 * 86400, 7 * 86400      # негодный сайт проверяем снова через столько; не открывшийся раньше
@@ -240,15 +241,18 @@ def examine(fetcher, site, row, conf, taste, links, hungry=False):
         gather(fetcher, page, links, 2 if hungry else 0)      # сайт по теме: его соседи пригодятся, даже если сам не подойдёт
     phrase, asked = conf.get("phrase"), []
     if phrase:                                      # что просили: тег, поиск самого сайта, страница из поисковика
-        asked = find_tags(fetcher, page, conf["ask"])
-        with contextlib.suppress(urllib.error.URLError, OSError, ValueError):
-            url = None if asked else site_search(fetcher, home, phrase)
-            asked = asked or ([(phrase, url)] if url else [])
-        if not asked and row["url"] != home and stems(phrase) <= stems(row.get("text", "") + " " + parts.path):
-            asked = [(phrase, row["url"])]
+        asks = phrase.split(", ")
+        same = [find_tags(fetcher, page, {ask: 1.0}) for ask in asks]      # сначала по одному на каждый тег, потом остальные похожие
+        asked = list(dict.fromkeys([*(tags[0] for tags in same if tags), *(t for tags in same for t in tags), *find_tags(fetcher, page, conf["ask"])]))
+        for ask in [] if asked else asks[:SEARCHES]:
+            with contextlib.suppress(urllib.error.URLError, OSError, ValueError):
+                url = site_search(fetcher, home, ask)
+                asked += [(ask, url)] if url else []
+        if not asked and row["url"] != home:
+            asked = [(ask, row["url"]) for ask in asks if stems(ask) <= stems(row.get("text", "") + " " + parts.path)][:1]
     picked = asked or find_tags(fetcher, page, conf["tags"])
     places, verdict, why = [], None, []
-    for name, url in [*picked[:PLACES], *(("", u) for u in dict.fromkeys([home, row["url"], *page["photos"][:2]]))]:
+    for name, url in [*picked[:max(PLACES, len(phrase.split(", ")) if phrase else 0)], *(("", u) for u in dict.fromkeys([home, row["url"], *page["photos"][:2]]))]:
         if places and not name:                     # теги по вкусу нашлись: главная не нужна
             break
         if verdict is None or verdict["mark"] == "bad":
@@ -344,20 +348,22 @@ class Finder:
 
     def web(self, key):
         """Сайты из поисковика по ключу. Возвращает, что сказать человеку, если не вышло."""
-        for page in range(3):
-            url = SEARCH_API + "?" + urlencode({"q": self.phrase + " photo gallery", "count": 20, "offset": page, "safesearch": "off"})
+        asks = self.phrase.split(", ")
+        for number, (page, ask) in enumerate((page, ask) for page in range(max(1, 3 // len(asks))) for ask in asks):
+            if number:
+                time.sleep(1.1)                       # не чаще раза в секунду: так просит поисковик
+            url = SEARCH_API + "?" + urlencode({"q": ask + " photo gallery", "count": 20, "offset": page, "safesearch": "off"})
             try:
                 with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json", "X-Subscription-Token": key}), timeout=15) as response:
                     rows = (json.loads(response.read(4_000_000)).get("web") or {}).get("results") or []
             except urllib.error.HTTPError as exc:
-                return ("Лимит поиска по ключу кончился." if exc.code in (402, 429) else f"Поисковик не принял ключ (ошибка {exc.code}).") if not page else ""
+                return ("Лимит поиска по ключу кончился." if exc.code in (402, 429) else f"Поисковик не принял ключ (ошибка {exc.code}).") if not number else ""
             except (urllib.error.URLError, OSError, ValueError):
-                return "Поисковик не ответил." if not page else ""
+                return "Поисковик не ответил." if not number else ""
             self.offer({harvest.site_key(r["url"]): (r["url"][:300], str(r.get("title") or "")[:80]) for r in rows
                         if str(r.get("url")).startswith("http")}, "поиск", ASK_SEARCH)
-            if len(rows) < 20:
+            if len(rows) < 20 and len(asks) == 1:
                 break
-            time.sleep(1.1)                           # не чаще раза в секунду: так просит поисковик
         return ""
 
     def offer(self, found, source, must=0):

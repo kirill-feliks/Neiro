@@ -6433,7 +6433,7 @@ h3{font-size:14px;font-weight:600;color:var(--mute);margin:18px 2px 8px}.meter{b
 <button id="v_open" class="item"><b>Смотреть сайт и лайкать</b><small>Понравилось: фото сразу скачается</small></button>
 <button id="q_open" class="item"><b>Проверить сайты</b><small>Можно ли с них качать и есть ли там новое</small></button></div>
 <div id="find_box" class="card" style="display:none"><h2>Новые сайты</h2><p id="find_head"></p>
-<label>Что искать (пусто: всё по вашему вкусу)<input class="sin" id="find_q" type="search" enterkeyhint="search" maxlength="80" placeholder="red dress, чулки, latex…"></label>
+<label>Любые теги через запятую. Пусто: ищу сама по вашему вкусу<input class="sin" id="find_q" type="search" enterkeyhint="search" maxlength="400" placeholder="red dress, чулки, latex…"></label>
 <div id="find_tags" class="tabs"></div>
 <div class="row"><button id="find_go" class="on">Искать</button><button id="find_stop">Остановить</button></div>
 <div id="find_msg" class="pre"></div>
@@ -6966,6 +6966,9 @@ async function probeGo(links){const run=links===undefined?probeRun:++probeRun,bo
   if(!r.wait&&bad.length&&bad.length<r.rows.length){const b=document.createElement('button');b.textContent='Убрать негодные из списка';b.style.width='100%';
    b.onclick=()=>{$('s_links').value=$('s_links').value.split(/[\\s,;]+/).filter(u=>u&&!bad.includes(u)).join('\\n');$('s_links').dispatchEvent(new Event('change'));b.remove()};box.appendChild(b)}
   if(r.wait)setTimeout(()=>{if(run===probeRun)probeGo()},1500)}catch(e){box.textContent='Ошибка связи. Повторите.'}}
+const findTags=()=>$('find_q').value.split(',').map(x=>x.trim()).filter(Boolean);
+function findMark(){const has=findTags().map(x=>x.toLowerCase());document.querySelectorAll('#find_tags [data-tag]').forEach(b=>{b.className=has.includes(b.dataset.tag.toLowerCase())?'sel':''})}
+$('find_q').oninput=findMark;
 let findRun=0,findSeen='',findRows=[],findCur='';
 function findTabs(){if(!findCur)return;$('v_tabs').replaceChildren(...findRows.map(x=>{const b=document.createElement('button');b.textContent=x.site;b.className=x.site===findCur?'sel':'';b.onclick=()=>findView(x);return b}))}
 function findView(x){if(siteBusy)return;if(!x){$('v_info').textContent='Это последний из найденных. Новые появятся вверху, пока идёт поиск.';return}
@@ -6977,8 +6980,9 @@ async function findGo(body){const run=++findRun;$('find_go').disabled=true;let r
  try{r=await api('/finds',body)}catch(e){if(run===findRun){$('find_msg').textContent='Ошибка связи. Повторите.';$('find_go').disabled=false}return}
  linksAdd(r.added);if(run!==findRun)return;$('find_head').textContent=r.head;$('find_go').disabled=r.running;$('find_stop').hidden=!r.running;$('find_auto').checked=!!r.auto;
  if(r.msg||body.do||!r.running)$('find_msg').textContent=r.msg;if(!r.running&&!r.rows.length)$('find_more').open=true;
- if(r.tags)$('find_tags').replaceChildren(...r.tags.map(t=>{const b=document.createElement('button');b.textContent=t;b.onclick=()=>{if($('find_go').disabled)return;$('find_q').value=t;$('find_go').onclick()};return b}));
- if(body.do==='open'&&!$('find_q').value)$('find_q').value=r.ask;$('find_web').hidden=!r.web||r.running;$('find_weba').onclick=()=>window.open(r.web,'_blank','noopener,noreferrer');
+ if(r.tags)$('find_tags').replaceChildren(...r.tags.map(t=>{const b=document.createElement('button');b.textContent=t;b.dataset.tag=t;b.onclick=()=>{const has=findTags(),n=has.findIndex(x=>x.toLowerCase()===t.toLowerCase());if(n<0)has.push(t);else has.splice(n,1);$('find_q').value=has.join(', ');findMark()};return b}));
+ if(r.tags&&r.tags.length>1){const b=document.createElement('button');b.textContent='Все мои теги';b.onclick=()=>{$('find_q').value=r.tags.join(', ');findMark();if(!$('find_go').disabled)$('find_go').onclick()};$('find_tags').prepend(b)}
+ if(body.do==='open'&&!$('find_q').value)$('find_q').value=r.ask;if(r.tags)findMark();$('find_web').hidden=!r.web||r.running;$('find_weba').onclick=()=>window.open(r.web,'_blank','noopener,noreferrer');
  $('find_key').placeholder=r.key?'Ключ сохранён':'Ключ';findRows=r.rows;findTabs();
  if(body.do==='open'&&!$('find_from').value)$('find_from').value=r.given.map(x=>x.url).join('\\n');
  $('find_given').replaceChildren(...(r.given.length?[Object.assign(document.createElement('b'),{textContent:'Сайты, которые вы вставили'})]:[]),...r.given.map(x=>{const d=document.createElement('div');d.style.cssText='margin:6px 0;overflow-wrap:anywhere';d.textContent=readyMarks[x.mark]+' '+x.url.split('://')[1].replace(/\\/$/,'')+': '+x.text;return d}));
@@ -8931,6 +8935,12 @@ class Panel:
     def my_links(self):
         return [url for url in re.split(r"[\s,;]+", self.smart_settings()["links"]) if url.startswith(("http://", "https://"))]
 
+    @staticmethod
+    def ask_name(phrase):
+        """Запрос для показа: длинный список тегов коротко."""
+        tags = phrase.split(", ")
+        return phrase if len(tags) < 4 else f"{tags[0]}, {tags[1]} и ещё {len(tags) - 2}"
+
     def search_key(self, value=None):
         """Ключ официального поиска (Brave): лежит отдельным файлом рядом с базой, наружу и в отчёты не попадает."""
         path = Path(self.app.db_path).parent / "search.key"
@@ -8953,7 +8963,7 @@ class Panel:
         if not script.is_file():
             return "Не найден neiro_finder.py рядом с панелью. Выполните git pull."
         harvest, folder = _harvest_module(), Path(self.app.db_path).parent
-        query = " ".join(str(query).split())[:80]
+        query = " ".join(str(query).split())[:400]
         phrase, ask = harvest.ask_words(query, [t["name"] for t in self.fav_tags()["tags"]])
         if harvest.UNSAFE.search(f"{query} {phrase}"):
             return "Такое не ищу: это запрещают правила безопасности программы."
@@ -9002,7 +9012,7 @@ class Panel:
                                            env={**os.environ, "NEIRO_SEARCH_KEY": self.search_key()})
         self.smart_set(finder_ts=time.time(), **({"finder_given": given} if given else {}))
         return (f"Скопировано сайтов: {len(found)}. Захожу на каждый подряд." if found
-                else f"Ищу «{phrase}»: сначала на ваших сайтах, потом на новых. Найденное можно смотреть сразу." if phrase and not given
+                else f"Ищу «{self.ask_name(phrase)}»: сначала на ваших сайтах, потом на новых. Найденное можно смотреть сразу." if phrase and not given
                 else f"Ваши сайты ({len(given)}) проверю первыми, ответ будет ниже." if given
                 else "Захожу ещё раз на сайты, которые не открылись." if again else "Ищу новые сайты.") + " Страницу можно закрыть, Termux нет."
 
@@ -9061,7 +9071,7 @@ class Panel:
         places = ([p for p in row.get("places") or [] if p.get("ask") and asked == row.get("query")]
                   or [p for p in row.get("places") or [] if p.get("good")] or (row.get("places") or [])[:1])
         known = self.my_links()
-        fresh = [p["url"] for p in places[:3] if p["url"] not in known]
+        fresh = [p["url"] for p in places[:12 if places and places[0].get("ask") else 3] if p["url"] not in known]
         text = "\n".join([self.smart_settings()["links"].strip(), *fresh]).strip()
         if not places or len(text) > 20000:
             return []
@@ -9104,7 +9114,8 @@ class Panel:
             running = self.finder_running()
         state = self.finder_state()
         live, out = state.get("live") or {}, []
-        ask = live.get("ask") or ""
+        phrase = live.get("ask") or ""
+        ask = self.ask_name(phrase)
         for row in rows[:60]:
             tags = [p["name"] for p in row["places"] if p.get("name")]
             text = f"«{ask}»: есть. " if row["hit"] else f"«{ask}»: не нашла, но сайт похож на ваши. " if ask and row.get("ts", 0) >= live.get("started", 0) else ""
@@ -9133,8 +9144,8 @@ class Panel:
             head += " Сама подключила: " + ", ".join(added_self) + "."
         unsafe = _harvest_module().UNSAFE
         tags = [t["name"] for t in self.fav_tags()["tags"] if not unsafe.search(t["name"])][:12] if data.get("do") == "open" else None
-        web = f"https://duckduckgo.com/?kp=-2&q={quote(ask + ' photo gallery')}" if ask else ""      # откроет ваш браузер
-        return {"ask": ask, "web": web, "key": bool(self.search_key()), "running": running, "msg": msg, "head": head.strip(), "rows": out, "added": added, "auto": self.smart_settings()["newsites"], "tags": tags,
+        web = f"https://duckduckgo.com/?kp=-2&q={quote(' OR '.join(phrase.split(', ')[:5]) + ' photo gallery')}" if ask else ""      # откроет ваш браузер
+        return {"ask": phrase, "web": web, "key": bool(self.search_key()), "running": running, "msg": msg, "head": head.strip(), "rows": out, "added": added, "auto": self.smart_settings()["newsites"], "tags": tags,
                 "goal": self.smart_settings()["findgoal"], "dead": sum(bool(r.get("net")) for r in (state.get("checked") or {}).values()),
                 "given": self.find_given(state, running), "left": len(state.get("queue") or {}), "why": self.find_why(live.get("started", 0), state)}
 

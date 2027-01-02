@@ -276,8 +276,17 @@ ASK_SKIP = {"фото", "фотки", "фотографии", "картинки"
 ASK_PLAIN = {"black", "red", "white", "blue", "pink", "big", "long", "short", "sexy", "hair", "babes", "women", "model", "nude"}      # отдельно от остальных слов ничего не уточняют
 
 
+ASK_MAX = 12                     # столько тегов можно искать сразу
+
+
 def ask_words(text: str, known=()) -> tuple[str, dict[str, float]]:
-    """Запрос человека → (как искать, {тег: вес}). Русские слова переводит, опечатки правит по известным тегам."""
+    """Запрос человека, можно несколько тегов через запятую → («тег, тег», {тег: вес}). Русское переводит, опечатки правит."""
+    parts = [ask_one(part, known) for part in re.split(r"[,;\n]+", str(text))]
+    parts = list({phrase: (phrase, weights) for phrase, weights in parts if phrase}.values())[:ASK_MAX]
+    return ", ".join(phrase for phrase, _w in parts), {**{w: v for _p, weights in parts for w, v in weights.items()}, **{p: 1.0 for p, _w in parts}}
+
+
+def ask_one(text, known):
     import difflib
     words, tags = [], {w for name in known for w in re.findall(r"\w+", name.casefold())} | {w for v in ASK_WORDS.values() for w in v.split()}
     for word in re.findall(r"\w+", str(text).casefold().replace("ё", "е"))[:6]:

@@ -2206,6 +2206,23 @@ class SiteFinderTests(unittest.TestCase):
                            ("latex", "latex"), ("сарафан", "сарафан"), ("", "")):
             self.assertEqual(words(text), want)
         self.assertEqual(H.ask_words("red dress")[1], {"red dress": 1.0, "dress": 0.4})
+        self.assertEqual(H.ask_words("красное платье, latex;, фото, Latex"), ("red dress, latex", {"red dress": 1.0, "dress": 0.4, "latex": 1.0}))
+        self.assertEqual(H.ask_words("red dress, dress")[1]["dress"], 1.0)
+        self.assertEqual(len(H.ask_words(",".join(f"tag{chr(97 + i)}" for i in range(20)))[0].split(", ")), H.ASK_MAX)
+
+    def test_several_tags_are_searched_at_once(self):
+        tiles = lambda name: "".join(f'<a href="/f/{name}{i}.jpg"><img alt="{name} {i}" src="/t/{name}{i}.jpg"></a>' for i in range(6))
+        names = ("latex-a", "latex-b", "latex-c", "latex-d", "boots", "blonde")
+        many = self.small_site({"/": "".join(f'<a href="/tag/{n}/">{n.replace("-", " ")}</a>' for n in names) + tiles("usual"), **{f"/tag/{n}/": tiles(n) for n in names}})
+        form = self.small_site({"/": '<form action="/search"><input name="q"></form>' + tiles("usual"), "/search?q=boots": tiles("boots")})
+        with tempfile.TemporaryDirectory() as tmp:
+            phrase, ask = H.ask_words("latex, сапоги, sofa")
+            finder = self.F.Finder(self.conf(Path(tmp), seeds=[], phrase=phrase, ask=ask, found=[many, form]))
+            finder.run()
+            places = lambda url: [p["name"] for p in finder.checked[self.F.harvest.site_key(url)]["places"]]
+            self.assertEqual((len(places(many)), "boots" in places(many), "blonde" in places(many)), (4, True, False))      # latex не вытеснил boots
+            self.assertEqual(places(form), ["boots"])
+            self.assertEqual(finder.live["good"], 2)
 
     def test_vpn_with_stand_in_addresses_is_not_taken_for_the_home_network(self):
         def check(*addresses):

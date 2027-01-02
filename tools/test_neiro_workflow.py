@@ -4730,6 +4730,7 @@ class SmartModeTests(unittest.TestCase):
             self.assertNotIn("A" * 24, (folder / "finder.json").read_text(encoding="utf-8"))
             panel.finder = None
             self.assertFalse(panel.finds({"do": "key", "key": ""})["key"])
+        self.assertEqual([panel.ask_name(p) for p in ("latex", "a, b, c", "a, b, c, d")], ["latex", "a, b, c", "a, b и ещё 2"])
         place = lambda url, **more: {"url": url, "name": "red dress", "seen": 8, "good": 1, **more}
         self.found(liked={"good": 16}, late={"query": "red dress", "ts": 20, "good": 9, "places": [place("https://late.example/?s=red+dress", ask=True)]},
                    early={"query": "red dress", "ts": 10, "good": 0, "places": [place("https://early.example/tag/red/", ask=True)]},
