@@ -12,6 +12,8 @@ import contextlib
 import importlib.util
 import functools
 import io
+import socket
+import gzip
 import random
 import subprocess
 import sys
@@ -2224,6 +2226,47 @@ class SiteFinderTests(unittest.TestCase):
             self.assertEqual(places(form), ["boots"])
             self.assertEqual(finder.live["good"], 2)
 
+    def test_video_sites_are_refused_and_a_photo_section_of_a_video_site_is_used(self):
+        film = '<meta property="og:video" content="/v.mp4"><img src="/f/one.jpg">'
+        clips = lambda n, time="12:30": "".join(f'<a href="/v{i}/"><img src="/t/v{i}.jpg"><span class="d">{time}</span></a>' for i in range(n))
+        inside = {f"/v{i}/": film for i in range(8)}
+        only = self.small_site({"/": clips(8), **inside})
+        hidden = self.small_site({"/": clips(6, ""), **inside})      # о видео говорит только сама страница
+        both = self.small_site({"/": '<a href="/galleries/">Photos</a>' + clips(8),
+                                "/galleries/": self.GRID, **inside})
+        broken = self.small_site({"/": self.GRID.replace("/t/", "/no/").replace('.jpg"></a>', '.png"></a>')})      # фото есть, превью не открываются
+        with tempfile.TemporaryDirectory() as tmp:
+            pages = Path(tmp) / "pages"
+            finder = self.F.Finder(self.conf(Path(tmp), seeds=[], skip=[], given=[only, hidden, both, broken], tags={}, pages=str(pages)))
+            finder.run(self.F.harvest.Taste(RedJudge(), 6.0, 0.0))
+            row = lambda url: finder.checked[self.F.harvest.site_key(url)]
+            self.assertEqual([(row(u)["mark"], row(u)["text"]) for u in (only, hidden)], [("bad", H.ONLY_FILMS)] * 2)
+            self.assertIn("картинки не открываются", row(broken)["text"])
+            self.assertEqual((row(both)["mark"], row(both)["places"][0]["url"], len(row(both)["shots"])), ("ok", both + "galleries/", 6))
+            self.assertIn("/t/3.jpg", H.kept_page(pages, both + "galleries/")[0])       # «Посмотреть» откроет её без сети
+
+    def test_found_sites_stay_in_the_list_while_they_are_checked_again(self):
+        films = self.small_site({"/": "".join(f'<a href="/videos/{i}/"><img src="/t/{i}.jpg"></a>' for i in range(8))})
+        photos, key = self.small_site({"/": self.GRID}), self.F.harvest.site_key
+        with tempfile.TemporaryDirectory() as tmp:
+            old = {key(u): {"mark": "ok", "text": "", "url": u, "from": ["m"], "ts": 1, "v": 3, "seen": 8, "good": 8} for u in (films, photos, "http://gone.invalid/")}
+            (Path(tmp) / "found.json").write_text(json.dumps({"checked": old, "v": 3}), encoding="utf-8")
+            finder = self.F.Finder(self.conf(Path(tmp), seeds=[], skip=[], tags={}))
+            self.assertEqual((set(finder.checked), set(finder.queue)), (set(old), set(old)))
+            finder.run(self.F.harvest.Taste(RedJudge(), 6.0, 0.0))
+            self.assertEqual({site: row["mark"] for site, row in finder.checked.items()}, {key(films): "bad", key(photos): "ok", "gone.invalid": "ok"})
+            self.assertEqual(finder.live["good"], 0)
+
+    def test_search_gives_way_while_you_look_at_a_site(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mark = Path(tmp) / "viewing"
+            finder = self.F.Finder(self.conf(Path(tmp), viewing=str(mark)))
+            self.assertFalse(finder.watched())
+            mark.touch()
+            self.assertTrue(finder.watched())
+            os.utime(mark, (1, 1))
+            self.assertFalse(finder.watched())
+
     def test_vpn_with_stand_in_addresses_is_not_taken_for_the_home_network(self):
         def check(*addresses):
             with mock.patch.object(H.socket, "getaddrinfo", return_value=[(0, 0, 0, "", (a, 443)) for a in addresses]):
@@ -2269,6 +2312,104 @@ class SiteFinderTests(unittest.TestCase):
             self.assertEqual(near, {H.site_key(self.town["second"]): {"url": self.town["second"], "text": "Second", "from": [H.site_key(self.town["good"])]}})
 
 
+class FastFetchTests(unittest.TestCase):
+    """Сеть телефона: первый адрес сайта молчит, сайт отдаёт страницу по капле, страницы сжаты."""
+
+    def serve(self, answer):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                with contextlib.suppress(OSError):
+                    answer(self)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return server.server_port
+
+    @staticmethod
+    def reply(handler, body, **headers):
+        handler.send_response(200)
+        for name, value in {"Content-Type": "text/html", "Content-Length": str(len(body)), **headers}.items():
+            handler.send_header(name.replace("_", "-"), value)
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    def test_silent_address_of_a_site_does_not_hold_the_others(self):
+        port = self.serve(lambda h: self.reply(h, b"<html>hi</html>"))
+        mute = socket.socket()                                    # очередь полна: новые соединения просто висят
+        self.addCleanup(mute.close)
+        mute.bind(("127.0.0.2", port))
+        mute.listen(0)
+        for _ in range(3):
+            filler = socket.socket()
+            self.addCleanup(filler.close)
+            filler.setblocking(False)
+            filler.connect_ex(("127.0.0.2", port))
+        time.sleep(0.1)
+        began = time.monotonic()
+        H.dial(("site.example", port), 5.0, known=["127.0.0.2", "127.0.0.1"]).close()
+        self.assertLess(time.monotonic() - began, 1.5)
+        began = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            H.dial(("site.example", port), 0.6, known=["127.0.0.2"])
+        self.assertLess(time.monotonic() - began, 1.5)
+        with self.assertRaises(ConnectionRefusedError):
+            H.dial(("site.example", port), 5.0, known=["127.0.0.3"])
+
+    def test_pages_come_compressed_but_a_bomb_does_not_unpack(self):
+        asked = []
+
+        def answer(h):
+            asked.append(h.headers.get("Accept-Encoding"))
+            body = b"<html>" + b"photo " * 5000 if h.path == "/page" else b"<html>" + b"0" * (H.MAX_PAGE_BYTES * 4)
+            self.reply(h, gzip.compress(body), Content_Encoding="gzip") if h.path in ("/page", "/bomb") else h.send_error(404)
+        site = f"http://127.0.0.1:{self.serve(answer)}"
+        net = H.Fetcher(0, True, tries=1)
+        self.assertEqual(len(net.page(site + "/page")), 6 + 30000)
+        self.assertEqual(asked, ["gzip"])
+        with self.assertRaises(ValueError):
+            net.page(site + "/bomb")
+
+    def test_page_sent_drop_by_drop_is_shown_as_far_as_it_came(self):
+        def answer(h):
+            h.send_response(200)
+            h.send_header("Content-Type", "text/html" if h.path == "/page" else "image/jpeg")
+            h.send_header("Content-Length", "1000000")
+            h.end_headers()
+            for n in range(200):
+                h.wfile.write(f'<a href="/set-{n}/"><img src="/t/{n}.jpg"></a>'.encode() * 3)
+                time.sleep(0.02 if n < 50 else 0.1)
+        site = f"http://127.0.0.1:{self.serve(answer)}"
+        net = H.Fetcher(0, True, timeout=5.0, tries=1)
+        net.whole = 2.0
+        net.allowed(site + "/page")
+        began = time.monotonic()
+        tiles = H.page_view(net.page(site + "/page"), site + "/page", True)["tiles"]
+        self.assertLess(time.monotonic() - began, 3.0)
+        self.assertGreater(len(tiles), 30)
+        with self.assertRaises(TimeoutError):                     # пол-фото никому не нужно
+            net.image(site + "/photo.jpg", site)
+
+    def test_size_of_a_photo_is_read_from_its_beginning(self):
+        image, sent = io.BytesIO(), []
+        Image.effect_noise((1600, 2000), 90).convert("RGB").save(image, "JPEG", quality=95)
+
+        def answer(h):
+            h.send_response(200)
+            h.send_header("Content-Type", "image/jpeg")
+            h.send_header("Content-Length", str(len(image.getvalue())))
+            h.end_headers()
+            for at in range(0, len(image.getvalue()), 65536):
+                sent.append(h.wfile.write(image.getvalue()[at:at + 65536]))
+                time.sleep(0.01)
+        site = f"http://127.0.0.1:{self.serve(answer)}"
+        self.assertEqual(H.image_size(H.Fetcher(0, True, tries=1), site + "/a.jpg", site), (1600, 2000))
+        self.assertLess(sum(sent), len(image.getvalue()))
+
+
 class PageViewTests(unittest.TestCase):
     """Просмотр сайта: на экране должно быть столько же превью, сколько видно на самом сайте."""
 
@@ -2281,6 +2422,15 @@ class PageViewTests(unittest.TestCase):
         self.assertEqual(len(H.page_view(away, "https://a.example/tag/x/")["tiles"]), 10)
         few = away.split("</a>")[0] + "</a>" + lazy                 # одна чужая ссылка среди своих: реклама
         self.assertEqual(len(H.page_view(few, "https://a.example/tag/x/")["tiles"]), 6)
+
+    def test_videos_are_not_shown_among_photos(self):
+        tile = lambda link, more="", attrs="": f'<a href="{link}" {attrs}><img src="/t/{abs(hash(link)) % 9999}.jpg">{more}</a>'
+        photos = [tile("/set/1/"), tile("/set/2/", "24 photos"), tile("/set/3/", "12.05.2026 12:30"), tile("/tag/video-games/"), tile("/set/4/", "Posted 10:15")]
+        films = [tile("/videos/5/"), tile("/a/6/", "<b>12:34</b>"), tile("/a/7/", "", 'data-preview="/p/7.mp4"'), tile("/watch?v=8"),
+                 tile("/a/9/") + '<span class="duration">1:02:03</span>']
+        view = H.page_view("".join(x for pair in zip(photos, films) for x in pair), "https://a.example/")
+        self.assertEqual([urllib.parse.urlsplit(t["url"]).path for t in view["tiles"]], ["/set/1/", "/set/2/", "/set/3/", "/tag/video-games/", "/set/4/"])
+        self.assertEqual(view["videos"], 5)
 
     def test_guessed_next_pages(self):
         self.assertEqual(H.next_guesses("https://a.example/tag/x/?page=2"), ["https://a.example/tag/x/?page=3"])

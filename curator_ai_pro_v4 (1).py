@@ -118,7 +118,8 @@ CONFLICTS, CONFLICT_SIMILAR = 30, 0.97   # сколько спорных пар 
 SUPER = {"check": 16, "top": 12, "low": 5, "doubt": 5, "new": 2}     # «Супер-обучение»: из чего подход в 40 ответов. На оценках
 #                                14 человек перепроверка спорных старых дала в 1,5–3 раза больше, чем столько же новых фото
 SUPER_DEEP, SUPER_REST = 120, 3 * 3600      # после стольких ответов и через столько времени учиться целиком, а не быстро
-SITE_WAIT = 12.0                # сколько ждать страницу сайта, которую вы открыли
+PAGE_OLD, PAGE_KEEP = 600, 3 * 86400      # сохранённая страница сайта: после скольких секунд обновлять в фоне; до какого возраста показывать сразу
+SITE_WAIT = 10.0                # сколько ждать страницу сайта, которую вы открыли
 TRAIN_MUST = ("grid_btn", "p_btn", "nav_sites", "s_night", "y_open")      # эти шаги «Супер-обучение» за вас не сделает
 TRAIN_LESSONS, TRAIN_LOW, TRAIN_TOP, TRAIN_DOUBT = 2, 40, 40, 30      # «Тренер»: сколько чего хватит на день
 SUSPECTS = 60                  # сколько подозрительных оценок предлагать перепроверить
@@ -156,7 +157,8 @@ FINDER_TIME = 40 * 60          # сколько искать новые сайт
 SITES_FRESH = 60               # страница сайтов: обход всех фото не чаще раза в столько секунд
 SITES_WHOLE = 20000            # столько знаков занимают все отмеченные ссылки вместе, не больше
 # Почему сайт не подошёл: слова из ответа искателя → что показать человеку
-FIND_WHY = (("не открыл|Адрес не найден", "Не открылись: сайт не работает или его не пускает ваш интернет"),
+FIND_WHY = (("там видео, а не", "Там видео, а не фото"), ("картинки не открываются", "Превью есть, но картинки не открываются"),
+            ("не открыл|Адрес не найден", "Не открылись: сайт не работает или его не пускает ваш интернет"),
             ("превью на|из \\d+ превью", "Модели почти ничего не понравилось"),
             ("^превью", "Превью есть, но крупных фото за ними не нашла (в скобках самое большое)"),
             ("не вижу превью", "На странице нет превью: вход, скрипт или сайт не про фото"),
@@ -6834,7 +6836,7 @@ async function checkGo(done){$('c_info').textContent='Секунду…';try{con
 $('c_open').onclick=()=>{$('cgrid').style.display='block';checkGo(false)};$('c_next').onclick=()=>checkGo(true);
 $('c_close').onclick=()=>{$('cgrid').style.display='none';details()};
 let siteStack=[],siteCur=null,siteBusy=false,siteRun=0,siteSaid='';
-const siteAhead=new Set();
+const siteAhead=new Set(),imgFine=new Set(),imgBad={};let siteTabs=[];
 const HEART={'':'🤍',wait:'⏳',ok:'❤️',have:'☑️',bad:'⚠️'};
 function siteSet(d,state,note){d.dataset.state=state;d.querySelector('b').textContent=HEART[state]||'🤍';d.classList.toggle('on',state==='ok');if(note)$('v_info').textContent=note}
 let favs=[];
@@ -6851,8 +6853,16 @@ async function siteLate(page){if(siteCur!==page)return;const cells=[...document.
  try{const r=await api('/sitestate',{ids:cells.map(d=>+d.dataset.id),marks:1});if(r.late){setTimeout(()=>siteLate(page),4000);return}
   const by=Object.fromEntries(r.marks.map(x=>[x.id,x]));cells.forEach(d=>{const x=by[d.dataset.id];if(x&&x.got&&!d.dataset.state){siteSet(d,x.state);siteGot(d,x)}})}catch(e){}}
 function siteCell(x){const d=document.createElement('div');d.dataset.id=x.id;
-  const im=document.createElement('img');im.loading='lazy';im.referrerPolicy='no-referrer';im.src=x.src;im.title=x.text;
-  im.onerror=()=>{im.onerror=null;im.src='/simg?t='+T+'&id='+x.id};d.appendChild(im);
+  const im=document.createElement('img'),host=x.src.split('/')[2]||'',closed=()=>imgBad[host]>1&&!imgFine.has(host);
+  im.loading='lazy';im.referrerPolicy='no-referrer';im.decoding='async';im.title=x.text;im.dataset.host=host;
+  im.via=()=>{if(!im.dataset.via){im.dataset.via=1;im.src='/simg?t='+T+'&id='+x.id}};
+  im.onload=()=>{if(!im.dataset.via)imgFine.add(host)};
+  // сайт не отдаёт превью чужой странице: берём их через панель, а если и так не вышло, пустую клетку убираем
+  im.onerror=()=>{
+   if(im.dataset.via){if(!d.dataset.state)d.remove();if(!document.querySelector('#v_cells div'))$('v_info').textContent='Сайт не отдаёт фото с этой страницы. Откройте другой тег или следующий сайт.';return}
+   imgBad[host]=(imgBad[host]||0)+1;im.via();
+   if(closed())document.querySelectorAll('#v_cells img').forEach(o=>{if(o.dataset.host===host&&!(o.complete&&o.naturalWidth))o.via()})};
+  if(closed())im.via();else im.src=x.src;d.appendChild(im);
   const heart=document.createElement('b');d.appendChild(heart);siteSet(d,x.state);
   siteGot(d,x);
   const like=async e=>{e.stopPropagation();if(d.dataset.state==='wait')return;siteSet(d,'wait','Качаю в полном размере…');
@@ -6873,9 +6883,13 @@ async function siteGo(body){const run=++siteRun,top=$('sgrid').scrollTop,began=D
  let r;try{r=await api('/site',body)}catch(e){r=null}
  clearInterval(timer);if(run!==siteRun)return;siteBusy=false;
  if(!r){$('v_info').textContent='Панель не ответила. Нажмите ещё раз.';return}
- if(old)siteStack.push(old);siteDraw(r);if(r.late)setTimeout(()=>siteLate(r),3000);
- const next=findCur&&findRows[findRows.findIndex(x=>x.site===findCur)+1];
- if(next&&!siteAhead.has(next.url)){siteAhead.add(next.url);api('/site',{url:next.url}).catch(()=>{})}}
+ if(old)siteStack.push(old);siteDraw(r);if(r.late)setTimeout(()=>siteLate(r),3000);if(r.stale)siteFresh(r);
+ const rows=findCur?findRows.map(x=>x.url):siteTabs,at=findCur?findRows.findIndex(x=>x.site===findCur):rows.indexOf(body.url);
+ for(const url of at<0?[]:rows.slice(at+1,at+4)){if(run!==siteRun)return;if(siteAhead.has(url))continue;siteAhead.add(url);try{await api('/site',{url})}catch(e){}}}
+// страница показана из сохранённой копии: новая придёт следом и заменит её, если вы ещё не листали
+async function siteFresh(page){let r;try{r=await api('/site',{url:page.url,fresh:1})}catch(e){return}
+ const key=x=>x.items.map(i=>i.src).join();if(siteCur!==page||!r.items.length||key(r)===key(page))return;
+ if($('sgrid').scrollTop<200&&!document.querySelector('#v_cells [data-state=wait]')){siteDraw(r);if(r.late)setTimeout(()=>siteLate(r),3000)}}
 async function siteMore(){if(siteMoreBusy||siteBusy||siteEnd||!siteCur||!siteCur.url)return;siteMoreBusy=true;siteFoot();const page=siteCur;
  try{const r=await api('/sitemore',{url:page.last||page.url});if(siteCur!==page)return;
   if(r.url)page.last=r.url;const n=siteAdd(r);page.empty=n?0:(page.empty||0)+1;if(!r.url||page.empty>1){siteEnd=true;page.why=r.msg}}
@@ -6884,7 +6898,7 @@ $('sgrid').addEventListener('scroll',()=>{const g=$('sgrid');if(g.scrollTop+g.cl
 $('v_open').onclick=()=>siteLook(stLinks());
 function siteLook(links){findCur='';$('v_find').style.display='none';
  $('sgrid').style.display='block';$('v_tabs').textContent='';favLoad();
- siteCur=null;if(!links.length){siteStack=[];siteDraw({items:[],msg:'Выберите любимый тег сверху или впишите сайт в «Мои сайты». Тегов нет? Откройте любой тег на сайте и нажмите «🤍 В любимые».'});return}
+ siteTabs=links;siteCur=null;if(!links.length){siteStack=[];siteDraw({items:[],msg:'Выберите любимый тег сверху или впишите сайт в «Мои сайты». Тегов нет? Откройте любой тег на сайте и нажмите «🤍 В любимые».'});return}
  links.forEach(l=>{const b=document.createElement('button');b.textContent=l.replace(/^https?:\\/\\//,'').slice(0,40);b.onclick=()=>{siteStack=[];siteCur=null;siteGo({url:l})};$('v_tabs').appendChild(b)});
  siteStack=[];siteGo({url:links[0]})}
 $('v_next').onclick=siteMore;
@@ -9317,6 +9331,7 @@ class Panel:
             rates[harvest.site_key(f"http://{site}/")] = rate
         asked = {harvest.site_key(url) for url in given}
         conf = {"out": str(folder / "sites_found.json"), "shots": str(folder / "sites_shots"), "known": str(self.known_file("known_sites.txt")),
+                "pages": str(folder / harvest.PAGES_KEPT), "viewing": str(folder / "viewing"),
                 "judge": str(folder / "finder_judge.json") if judge else "", "gate": self.smart_settings()["gate"] or 6,
                 "look": 8 if judge and judge["net"] == "emb" else 16, "limit": FINDER_LIMIT, "goal": self.smart_settings()["findgoal"],
                 "phrase": phrase, "ask": ask, "found": found,
@@ -12615,8 +12630,11 @@ class SiteBrowser:
         self.h = _harvest_module()
         local = bool(os.environ.get("NEIRO_TEST_LOCAL"))
         self.fetcher = self.h.Fetcher(0.5, local)
-        self.look = self.h.Fetcher(0.5, local, timeout=SITE_WAIT, tries=1)    # страницы на экран: один заход, ждём недолго
-        self.thumbs = self.h.Fetcher(0.1, local, timeout=10.0)    # мелкие превью: своя очередь, страницы их не ждут
+        self.look = self.h.Fetcher(0.2, local, timeout=SITE_WAIT, tries=1)    # страницы на экран: один заход, ждём недолго
+        self.look.whole = SITE_WAIT
+        self.kept = Path(panel.app.db_path).parent / self.h.PAGES_KEPT
+        threading.Thread(target=self.h.prune_pages, args=(self.kept,), daemon=True).start()
+        self.thumbs = self.h.Fetcher(0.1, local, timeout=10.0, tries=1)    # мелкие превью: своя очередь, страницы их не ждут
         self.views, self.tiles, self.serial = {}, {}, 0
         self.queue, self.worker, self.habits = [], None, {}
         self.saved, self.pages, self.read = {}, {}, 0.0    # что уже скачано: адрес фото → файл, страница → файлы
@@ -12733,21 +12751,20 @@ class SiteBrowser:
         url = self.h.clean_url(url, url) if url else None
         if not url:
             return {"items": [], "tags": [], "msg": "Вставьте ссылку на сайт или тег."}
-        view = self.views.get(url)
+        view = None if data.get("fresh") else self.views.get(url)
         if view is None:
-            try:
-                if not self.look.allowed(url):
-                    raise ValueError("robots.txt сайта запрещает открывать эту страницу")
-                silent = self.look.silent.pop(urlparse(url).netloc.lower(), None)
-                if silent:                        # не ответил даже на первый вопрос: второй раз столько же не ждём
-                    raise silent
-                html = self.look.page(url)
-            except (OSError, ValueError) as exc:
-                slow = isinstance(getattr(exc, "reason", exc), TimeoutError) or "timed out" in str(exc)
-                return {"url": url, "items": [], "tags": [], "msg": (
-                    f"⚠ {urlparse(url).netloc} не ответил за {SITE_WAIT:.0f} секунд. Откройте другой сайт, попробуйте позже или включите VPN."
-                    if slow else f"⚠ Страница не открылась: {str(exc)[:200]}")}
-            view = self.h.page_view(html or "", url)
+            html, age = self.h.kept_page(self.kept, url)
+            if html is None or data.get("fresh") or age > PAGE_KEEP:
+                try:
+                    html, age = self.load(url), 0.0
+                except (OSError, ValueError) as exc:
+                    if html is None or data.get("fresh"):
+                        slow = isinstance(getattr(exc, "reason", exc), TimeoutError) or "timed out" in str(exc)
+                        return {"url": url, "items": [], "tags": [], "msg": (
+                            f"⚠ {urlparse(url).netloc} не ответил за {SITE_WAIT:.0f} секунд. Откройте другой сайт, попробуйте позже или включите VPN."
+                            if slow else f"⚠ Страница не открылась: {str(exc)[:200]}")}
+            view = self.h.page_view(html, url)
+            view["ts"] = time.time() - age
             tag = str(data.get("tag") or "")      # галерея, открытая со страницы тега, помнит этот тег
             if parent:
                 tag = (self.h.clean_tag(self.h.slug_tag(parent["page"])) if self.h.is_single_tag(parent["page"])
@@ -12763,18 +12780,32 @@ class SiteBrowser:
                     for tile in self.views.pop(next(iter(self.views)))["tiles"]:
                         if tile["state"] != "wait":
                             self.tiles.pop(tile["id"], None)
-        msg = "" if view["tiles"] or view["tags"] else (
+        msg = "" if view["tiles"] or view["tags"] and not view["videos"] else "На этой странице только видео, фото нет. Откройте другой тег или другой сайт." if view["videos"] else (
             "На странице не нашлось превью. Так бывает, если сайт рисует фото скриптом или просит войти.")
         here = self.h.clean_tag(self.h.slug_tag(url)) if self.h.is_single_tag(url) else ""
         return {"url": url, "next": view["next"], "tags": view["tags"], "msg": msg, "here": here,
-                "items": self.marks(view["tiles"]), "late": not self.read}
+                "items": self.marks(view["tiles"]), "late": not self.read, "stale": time.time() - view["ts"] > PAGE_OLD}
+
+    def load(self, url):
+        """Страница из сети. Поиску сайтов на это время говорим уступить интернет."""
+        with contextlib.suppress(OSError):
+            (self.kept.parent / "viewing").touch()
+        if not self.look.allowed(url):
+            raise ValueError("robots.txt сайта запрещает открывать эту страницу")
+        silent = self.look.silent.pop(urlparse(url).netloc.lower(), None)
+        if silent:                                # не ответил даже на первый вопрос: второй раз столько же не ждём
+            raise silent
+        html = self.look.page(url) or ""
+        if html:
+            self.h.keep_page(self.kept, url, html)
+        return html
 
     def preview(self, number):
         """Превью через панель: для сайтов, которые не отдают картинки без своей страницы."""
         tile = self.tiles.get(number)
         if not tile or not self.thumbs.allowed(tile["src"]):
             return None
-        data, kind = self.thumbs.image(tile["src"], tile["page"])
+        data, kind = self.thumbs.image(tile["src"], tile["page"], light=True)
         return (data, kind.split(";")[0]) if kind.lower().startswith("image/") and "svg" not in kind else None
 
     def like(self, data):

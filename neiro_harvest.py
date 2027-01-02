@@ -30,6 +30,7 @@ import argparse
 import threading
 import concurrent.futures
 import contextlib
+import errno
 import functools
 import hashlib
 import math
@@ -42,6 +43,7 @@ import ipaddress
 import json
 import os
 import re
+import selectors
 import socket
 import sys
 import time
@@ -65,6 +67,8 @@ DEFAULT_ROOT = "/storage/emulated/0/JuicyVault"
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 MAX_PAGE_BYTES = 3_000_000
 MAX_IMAGE_BYTES = 25_000_000
+IDLE_MAX = 20.0                   # дольше простоявшее соединение не используем
+HEAD_BYTES = 120_000              # начала файла хватает, чтобы узнать размер фото
 MANIFEST = "harvest_manifest.jsonl"
 # Служебные картинки сайта: логотипы, иконки, аватары, реклама и т.п.
 JUNK_RE = re.compile(r"(logo|icon|favicon|avatar|sprite|banner|advert|(?<![a-z])ads?(?![a-z])|"
@@ -165,12 +169,35 @@ class PageParser(HTMLParser):
         return self._base
 
 
+# Видео: длительность на превью, ролик при наведении, адрес «/videos/…». Нам нужны только фото
+DURATION = re.compile(r"(?<![\d:.])(?:\d{1,2}:)?\d{1,2}:[0-5]\d(?![\d:])")
+NOT_LENGTH = re.compile(r"\d{1,4}[./-]\d{1,2}[./-]\d{2,4}|photo|\bpics?\b|pictures|images|\bago\b|today|posted|фото|назад|сегодня|вчера", re.I)
+LENGTH_CLASS = re.compile(r"dur|length|runtime", re.I)
+FILM_PATH = re.compile(r"(?:^|/)(?:videos?|vids?|watch|movies?|films?|clips?|embed|xvideos?)(?:[/.?&=_-]|\d|$)", re.I)
+
+
+def film_attrs(attrs: dict) -> bool:
+    return any(re.search(r"\.(?:mp4|webm|m3u8|gifv)(?:$|[?#])", value, re.I) for value in attrs.values() if value)
+
+
+def film_link(url: str | None) -> bool:
+    """Ссылка на ролик, а не на съёмку. Тег «video games» роликом не считается."""
+    return bool(url and FILM_PATH.search(urllib.parse.urlsplit(url).path)) and not is_image_link(url) and not is_single_tag(url)
+
+
+def film_page(html: str) -> bool:
+    """Страница одного ролика: так она сама называет себя для поисковиков и соцсетей."""
+    return bool(re.search(r"""property=["']og:video|content=["']video\.|["']@type["']\s*:\s*["']VideoObject|itemtype=["'][^"']*VideoObject|kt_player\(""",
+                          html[:400_000], re.I))
+
+
 class TileParser(HTMLParser):
     """Страница так, как её видит человек: превью по порядку, куда они ведут, и ссылка «дальше»."""
     NEXT_RE = re.compile(r"^(next|следующ\S*|вперед|вперёд|дальше|older|more)\b|^[»›>→]+$", re.I)
 
     def __init__(self, page_url: str):
         super().__init__(convert_charrefs=True)
+        self._class = ""
         self.page = self.base = page_url
         self.tiles: list[dict] = []               # {"href": страница|None, "src": превью, "text": подпись}
         self.next: str | None = None
@@ -193,13 +220,15 @@ class TileParser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         a = {k: (v or "") for k, v in attrs}
+        self._class = a.get("class", "")
         if tag == "base" and a.get("href"):
             self.base = urllib.parse.urljoin(self.page, a["href"])
         elif tag == "link" and a.get("rel", "").lower() == "next":
             self.next = self.next or clean_url(self.base, a.get("href", ""))
         elif tag == "a":
             self._a = {"href": unwrap(clean_url(self.base, a.get("href", "")), self.page), "text": [], "tile": None,
-                       "next": "next" in f"{a.get('rel', '')} {a.get('class', '')}".lower().replace("-", " ").split()}
+                       "next": "next" in f"{a.get('rel', '')} {a.get('class', '')}".lower().replace("-", " ").split(),
+                       "video": film_attrs(a)}
         style = re.search(r"background(?:-image)?\s*:[^;]*url\(['\"]?([^'\")]+)", a.get("style", ""))
         raw = self._source(a) if tag == "img" or tag == "source" and self._a else style.group(1) if style and self._a else None
         src = clean_url(self.base, raw) if raw else None
@@ -210,7 +239,8 @@ class TileParser(HTMLParser):
             return
         if self._a and self._a["tile"]:
             return                                # вторая картинка той же ссылки (кадр при наведении)
-        tile = {"href": self._a["href"] if self._a else None, "src": src, "text": a.get("alt") or a.get("title") or ""}
+        tile = {"href": self._a["href"] if self._a else None, "src": src, "text": a.get("alt") or a.get("title") or "",
+                "video": film_attrs(a) or bool(self._a and self._a["video"])}
         if self._a:
             if not tile["href"]:
                 return
@@ -220,12 +250,16 @@ class TileParser(HTMLParser):
     def handle_data(self, data):
         if self._a is not None:
             self._a["text"].append(data)
+        elif self.tiles and LENGTH_CLASS.search(self._class) and DURATION.search(data):
+            self.tiles[-1]["video"] = True        # «12:34» рядом с превью
 
     def handle_endtag(self, tag):
         if tag != "a" or self._a is None:
             return
         a, self._a = self._a, None
         text = " ".join("".join(a["text"]).split())
+        if a["tile"] and DURATION.search(text) and not NOT_LENGTH.search(text):      # «12:34» на самом превью, а не время публикации
+            a["tile"]["video"] = True
         if a["href"] and text:
             self.links.append((a["href"], text[:80]))
         if a["href"] and not a["tile"] and not self.next and (a["next"] or self.NEXT_RE.search(text)):
@@ -346,7 +380,7 @@ def page_view(html: str, page_url: str, tiles_only: bool = False) -> dict:
         parser.feed(html)
     except Exception:
         pass
-    here, seen, tiles = urllib.parse.urlsplit(page_url), set(), []
+    here, seen, tiles, films = urllib.parse.urlsplit(page_url), set(), [], 0
     # Сайт-сборник: почти все превью ведут на другие сайты. Тогда это содержимое, а не реклама.
     away = sum(bool(t["href"]) and _site_of(t["href"]) != _site_of(page_url) for t in parser.tiles)
     collector = away >= 8 and away > 0.6 * len(parser.tiles)
@@ -362,11 +396,14 @@ def page_view(html: str, page_url: str, tiles_only: bool = False) -> dict:
                     or (to.path.rstrip("/"), to.query) == (here.path.rstrip("/"), here.query):
                 continue                          # реклама, логотип, ссылка на саму себя
         seen.add(key)
+        if tile["video"] or not photo and film_link(href):
+            films += 1
+            continue
         tiles.append({"kind": "photo" if photo else "page", "url": key, "src": tile["src"], "text": tile["text"][:80]})
     if any(t["kind"] == "page" or is_image_link(t["url"]) and t["url"] != t["src"] for t in tiles):
         tiles = [t for t in tiles if t["url"] != t["src"]]      # одиночные картинки оформления рядом с настоящими превью
     if tiles_only:
-        return {"url": page_url, "tiles": tiles}
+        return {"url": page_url, "tiles": tiles, "videos": films}
     if not parser.next:                           # «дальше» не подписано: ищем номер следующей страницы
         numbers = re.search(r"(?:[?&](?:page|p|paged)=|/page/)(\d+)", page_url)
         want = int(numbers.group(1)) + 1 if numbers else 2
@@ -381,7 +418,7 @@ def page_view(html: str, page_url: str, tiles_only: bool = False) -> dict:
             seen.add(href)
             tags.append({"url": href, "name": text})
     follow = parser.next if parser.next and _site_of(parser.next) == _site_of(page_url) and parser.next != page_url else None
-    return {"url": page_url, "tiles": tiles, "next": follow, "tags": tags[:500], "hints": next_hints(html, page_url)}
+    return {"url": page_url, "tiles": tiles, "videos": films, "next": follow, "tags": tags[:500], "hints": next_hints(html, page_url)}
 
 
 PORTION_RE = re.compile(r"[?&](?:start|offset|from)=(\d+)", re.I)      # в адресе не номер страницы, а «начиная с какого фото»
@@ -496,6 +533,8 @@ def full_photos(fetcher, url: str, limit: int = 40, max_pages: int = 5):
         shots = [t["url"] for t in view["tiles"] if t["kind"] == "photo"]
         inner = [t["url"] for t in view["tiles"] if t["kind"] == "page"
                  and urllib.parse.urlsplit(t["url"]).path.startswith(path + "/")]
+        if not out and len(shots) < 4 and len(inner) < 4 and film_page(html):
+            return []                             # ролик с одной картинкой-заставкой
         if len(shots) < 2 and len(inner) < 2 and not out:
             return [(viewer_images(page)(html), page, tags)]
         for shot in shots:
@@ -513,6 +552,9 @@ def full_photos(fetcher, url: str, limit: int = 40, max_pages: int = 5):
 
 
 VIDEO = re.compile(r"video|movie|\bclips?\b|\bwatch|\btube|\bcams?\b|\blive\b|/embed|sign-?up|/join\b|\bgames?\b", re.I)
+
+
+ONLY_FILMS = "там видео, а не фото"
 
 
 def sample_tiles(tiles, count=3):
@@ -540,6 +582,8 @@ def probe(fetcher, url: str, hops: int = 1) -> dict:
             first = next((t["url"] for t in view["tags"] if fetcher.allowed(t["url"])), None)
             if first and hops:                    # это список тегов: судим по первому
                 return probe(fetcher, first, hops - 1)
+            if view["videos"] >= 4:
+                return {"mark": "bad", "text": ONLY_FILMS}
             return {"mark": "bad", "text": "не вижу превью: сайт рисует их скриптом, требует вход или это не страница с фото"}
         size, picks = (0, 0), sample_tiles(tiles)
         for tile in picks:
@@ -556,6 +600,8 @@ def probe(fetcher, url: str, hops: int = 1) -> dict:
                     found = probe(fetcher, tile["url"], hops - 1)
                     if found["mark"] != "bad":
                         return found
+        if min(size) < 500 and any(t["kind"] == "page" and film_page(fetcher.page(t["url"]) or "") for t in picks[:1]):
+            return {"mark": "bad", "text": ONLY_FILMS}
         thumb = tiles[0]["src"]
         small = image_size(fetcher, thumb, url, light=True) if thumb and fetcher.allowed(thumb) else (0, 0)
     except urllib.error.HTTPError as exc:
@@ -575,14 +621,86 @@ def probe(fetcher, url: str, hops: int = 1) -> dict:
 
 
 def image_size(fetcher, url, page, light=False):
-    try:
-        with Image.open(io.BytesIO(fetcher.image(url, page, light=light)[0])) as img:
-            return img.size
-    except Exception:
-        return 0, 0
+    """Размер картинки по её началу: целиком фото ради этого не качаем."""
+    for whole in (False, True):
+        try:
+            data = fetcher.image(url, page, light=light)[0] if whole else fetcher.head(url, page, light)
+            with Image.open(io.BytesIO(data)) as img:
+                return img.size
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            break                                 # не отдали: второй раз не просим
+        except Exception:
+            continue
+    return 0, 0
 
 
 # ───────────────────────────── сетевое ─────────────────────────────
+@functools.lru_cache(maxsize=1)
+def tls_context():
+    """Один на всю программу: читать список сертификатов на каждый сайт заново телефону дорого."""
+    return ssl.create_default_context()
+
+
+def dial(address, timeout=None, source_address=None, known=(), gap=0.25):
+    """Соединиться с тем адресом сайта, который ответит первым. Так делают браузеры: у сайта бывает несколько адресов,
+    и если мобильная сеть или VPN до первого не достаёт, ждать его незачем."""
+    host, port = address
+    found = list(known) or [info[4][0] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+    six, four = [a for a in found if ":" in a], [a for a in found if ":" not in a]
+    line = [a for pair in itertools.zip_longest(dict.fromkeys(four), dict.fromkeys(six)) for a in pair if a][:6]
+    until, later, error, calls = time.monotonic() + (timeout or 20.0), 0.0, None, {}
+    with selectors.DefaultSelector() as ready:
+        try:
+            while line or calls:
+                now = time.monotonic()
+                if now >= until:
+                    raise TimeoutError("timed out")
+                if line and (not calls or now >= later):
+                    ip = line.pop(0)
+                    later = now + gap
+                    try:
+                        sock = socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM)
+                    except OSError as exc:        # на этом телефоне нет IPv6
+                        error = exc
+                        continue
+                    calls[sock] = ip
+                    sock.setblocking(False)
+                    code = sock.connect_ex((ip, port))
+                    if code not in (0, errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EINTR):
+                        error = OSError(code, os.strerror(code))
+                        del calls[sock]
+                        sock.close()
+                        later = now
+                        continue
+                    ready.register(sock, selectors.EVENT_WRITE)
+                for key, _mask in ready.select(max(0.0, (min(until, later) if line else until) - time.monotonic())):
+                    sock = key.fileobj
+                    code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    ready.unregister(sock)
+                    del calls[sock]
+                    if code:
+                        error, later = OSError(code, os.strerror(code)), 0.0
+                        sock.close()
+                        continue
+                    sock.setblocking(True)
+                    sock.settimeout(timeout)
+                    return sock
+        finally:
+            for sock in calls:
+                sock.close()
+    raise error or OSError("адрес не найден")
+
+
+def inflate(data: bytes, coding: str, limit: int) -> bytes:
+    """Сжатый ответ → обычный, не больше limit байт: крошечный архив не должен развернуться в гигабайт."""
+    if coding.strip().lower() not in ("gzip", "x-gzip") or not data:
+        return data
+    try:
+        return zlib.decompressobj(31).decompress(data, limit)
+    except zlib.error as exc:
+        raise urllib.error.URLError("сжатый ответ не распаковался") from exc
+
+
 class Pace:
     """Темп каждого сайта, общий для всех потоков запуска.
 
@@ -658,7 +776,6 @@ class Fetcher:
         self._closed = False
         self._idle: dict = {}                # открытые соединения: не здороваться с сайтом ради каждого фото
         self._checked: dict[str, float] = {}
-        self._tls = None
         self.retry_scale = 1.0
         self._lock, self._took = threading.Lock(), threading.local()
         self.workers = max(1, int(workers))
@@ -667,6 +784,8 @@ class Fetcher:
         self._plock = threading.Lock()
         self.slowed = self.tired = False     # сайт просил притормозить; просил столько раз подряд, что пора уйти
         self._robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
+        self.whole: float | None = None      # срок на ответ целиком, а не на каждый его кусочек
+        self._found: dict[str, list] = {}    # сайт → его проверенные адреса: второй раз имя не спрашиваем
         self.silent: dict = {}               # сайт → ошибка, если он промолчал уже на robots.txt
 
     def _check_host(self, url: str):
@@ -687,6 +806,7 @@ class Fetcher:
             if (address.is_private or address.is_loopback or address.is_link_local
                     or address.is_reserved or address.is_multicast):
                 raise ValueError("Локальные и частные адреса запрещены.")
+        self._found[parts.hostname] = [str(address) for address in found]
         self._checked[parts.hostname] = time.monotonic()
 
     def allowed(self, url: str) -> bool:
@@ -720,6 +840,8 @@ class Fetcher:
 
     def _open(self, url, headers, limit, jump=False):
         """Скачать не больше limit+1 байт: (данные, тип). Соединение с сайтом остаётся открытым для следующего фото."""
+        until = time.monotonic() + self.whole if self.whole else None
+        left = lambda: max(0.3, min(self.timeout, until - time.monotonic())) if until else self.timeout
         for _hop in range(6):
             parts = urllib.parse.urlsplit(url)      # пробелы и русские буквы в имени файла сайты не кодируют, а просить надо закодированное
             parts = parts._replace(path=urllib.parse.quote(parts.path, safe=SAFE_URL), query=urllib.parse.quote(parts.query, safe=SAFE_URL))
@@ -730,36 +852,48 @@ class Fetcher:
             if proxied or "@" in parts.netloc:
                 with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=self.timeout) as response:
                     self._check_host(response.geturl())      # после редиректов тоже
-                    return response.read(limit + 1), response.headers.get("Content-Type", "")
+                    data = response.read(limit + 1)
+                    return inflate(data, response.headers.get("Content-Encoding", ""), limit + 1), response.headers.get("Content-Type", "")
             key = (parts.scheme, parts.netloc)
             path = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
             for fresh in (False, True):
                 with self._plock:
                     conn = None if fresh or not self._idle.get(key) else self._idle[key].pop()
+                if conn and time.monotonic() - conn.idle_since > IDLE_MAX:      # телефон мог сменить сеть: такое соединение молча висит
+                    conn.close()
+                    conn = None
                 reused = conn is not None
                 if conn is None:
                     if parts.scheme == "https":
-                        self._tls = self._tls or ssl.create_default_context()
-                        conn = http.client.HTTPSConnection(parts.hostname, parts.port, timeout=self.timeout, context=self._tls)
+                        conn = http.client.HTTPSConnection(parts.hostname, parts.port, timeout=left(), context=tls_context())
                     else:
-                        conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=self.timeout)
+                        conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=left())
+                    conn._create_connection = functools.partial(dial, known=self._found.get(parts.hostname, ()))
+                elif until:
+                    conn.sock.settimeout(left())
+                cut = False
                 try:
                     conn.request("GET", path, headers=headers)
+                    sock = conn.sock
+                    if until:
+                        sock.settimeout(left())
                     response = conn.getresponse()
                     began = time.monotonic()
-                    data = response.read(limit + 1)
+                    data, cut = self._read(response, sock, limit + 1, until) if until else (response.read(limit + 1), False)
                     self._took.body = time.monotonic() - began
-                    if len(data) <= limit and response.length:
+                    if len(data) <= limit and response.length and not cut:
                         raise urllib.error.URLError("соединение оборвалось на середине")
                     break
                 except (OSError, http.client.HTTPException) as exc:
                     conn.close()
-                    if reused:                 # сайт закрыл старое соединение: это не ошибка, открываем новое
+                    if reused and not isinstance(exc, TimeoutError):      # сайт закрыл старое соединение: это не ошибка, открываем новое
                         continue
+                    self._checked.pop(parts.hostname, None)               # включили VPN: адрес мог стать другим, спросим заново
                     raise exc if isinstance(exc, OSError) else urllib.error.URLError(str(exc) or type(exc).__name__)
-            if response.will_close or len(data) > limit or self._closed:
+            if response.will_close or len(data) > limit or cut or self._closed:
                 conn.close()
             else:
+                conn.idle_since = time.monotonic()
                 with self._plock:
                     self._idle.setdefault(key, []).append(conn)
             if response.status in (301, 302, 303, 307, 308) and response.headers.get("Location"):
@@ -770,8 +904,29 @@ class Fetcher:
                 continue
             if response.status >= 300:
                 raise urllib.error.HTTPError(url, response.status, response.reason, response.headers, io.BytesIO())
-            return data, response.headers.get("Content-Type", "")
+            return inflate(data, response.headers.get("Content-Encoding", ""), limit + 1), response.headers.get("Content-Type", "")
         raise urllib.error.URLError("слишком много перенаправлений")
+
+    @staticmethod
+    def _read(response, sock, limit, until):
+        """Ответ по частям до срока: (данные, срок ли вышел). Полстраницы с превью лучше, чем ничего, а пол-фото не нужно."""
+        got, size = [], 0
+        while size < limit and not response.isclosed():      # прочитан до конца: соединение может быть уже закрыто
+            rest = until - time.monotonic()
+            try:
+                if rest <= 0:
+                    raise TimeoutError("timed out")
+                sock.settimeout(rest)
+                piece = response.read1(min(65536, limit - size))
+            except TimeoutError:
+                if size < 4000 or "html" not in response.headers.get("Content-Type", "").lower():
+                    raise
+                return b"".join(got), True
+            if not piece:
+                break
+            got.append(piece)
+            size += len(piece)
+        return b"".join(got), False
 
     def _turn(self, host, light):
         """Дождаться своей очереди к сайту: пауза у каждого сайта своя и общая для загрузок этого потока."""
@@ -788,12 +943,15 @@ class Fetcher:
             if self._closed or self.pace.ask(host)[1] <= time.monotonic():
                 return                       # пока ждали, сайт не попросил помолчать
 
-    def _get(self, url, limit, referer=None, check_robots=True, want_image=False, light=False):
-        """light: маленькое превью. Пауза перед следующим запросом вчетверо короче, если сайт не просил большей."""
+    def _get(self, url, limit, referer=None, check_robots=True, want_image=False, light=False, part=False):
+        """light: маленькое превью. Пауза перед следующим запросом вчетверо короче, если сайт не просил большей.
+        part: хватит и начала файла."""
         self._check_host(url)
         host = urllib.parse.urlsplit(url).netloc.lower()
         headers = {"User-Agent": USER_AGENT,
                    "Accept": "image/*,*/*;q=0.5" if want_image else "text/html,*/*;q=0.5"}
+        if not want_image:                        # страницы сжимаются в 5–10 раз, фото сжаты и так
+            headers["Accept-Encoding"] = "gzip"
         if not want_image and PORTION_RE.search(url):    # следующая порция списка: сайты отдают её данными, как своему скрипту
             headers.update({"Accept": "application/json,text/html;q=0.9,*/*;q=0.5", "X-Requested-With": "XMLHttpRequest"})
         if referer:
@@ -825,7 +983,7 @@ class Fetcher:
                 if attempt == self.tries - 1:
                     raise
                 time.sleep(2.0 * (attempt + 1) * self.retry_scale)
-        if len(data) > limit:
+        if len(data) > limit and not part:
             raise ValueError("слишком большой ответ")
         return data, kind
 
@@ -899,6 +1057,44 @@ class Fetcher:
         got = self._take(("i", url))
         data, kind = got if got is not None else self._get(url, MAX_IMAGE_BYTES, referer=referer, want_image=True, light=light)
         return data, kind
+
+    def head(self, url, referer, light=False):
+        """Начало картинки: по нему виден её размер."""
+        got = self._take(("i", url))
+        return (got if got is not None else self._get(url, HEAD_BYTES, referer=referer, want_image=True, light=light, part=True))[0]
+
+
+# ───────────────────────────── сохранённые страницы ─────────────────────────────
+PAGES_KEPT, PAGES_MAX = "pages_kept", 600         # прочитанные страницы сайтов: открыть ещё раз можно без сети
+
+
+def _page_file(folder, url):
+    return Path(folder) / (hashlib.sha1(url.encode()).hexdigest()[:24] + ".z")
+
+
+def keep_page(folder, url: str, html: str):
+    with contextlib.suppress(OSError):
+        Path(folder).mkdir(parents=True, exist_ok=True)
+        file = _page_file(folder, url)
+        part = file.with_suffix(f".{threading.get_ident()}")
+        part.write_bytes(zlib.compress(html.encode("utf-8", "replace"), 3))
+        os.replace(part, file)
+
+
+def kept_page(folder, url: str):
+    """(страница, сколько ей секунд) или (None, 0)."""
+    try:
+        file = _page_file(folder, url)
+        return zlib.decompress(file.read_bytes()).decode("utf-8", "replace"), max(0.0, time.time() - file.stat().st_mtime)
+    except (OSError, zlib.error):
+        return None, 0.0
+
+
+def prune_pages(folder, most: int = PAGES_MAX):
+    with contextlib.suppress(OSError):
+        files = sorted(Path(folder).iterdir(), key=lambda f: f.stat().st_mtime, reverse=True)
+        for file in files[most:]:
+            file.unlink(missing_ok=True)
 
 
 # ───────────────────────────── вспомогательное ─────────────────────────────
@@ -2286,6 +2482,10 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             except Exception:
                 pass
             base = clean_url(page_url, parser.base) if parser.base else page_url
+            films = {raw for raw in parser.thumb_links if film_link(clean_url(base or page_url, raw))}
+            if films and len(set(parser.thumb_links)) - len(films) >= 4:      # рядом с роликами есть фото: ролики не открываем
+                parser.thumb_links = [raw for raw in parser.thumb_links if raw not in films]
+                parser.link_items = [row for row in parser.link_items if row[0] not in films]
             if shared is not None:
                 shared.saw_sites(parser, page_url)
             log(f"Страница {stats['pages']}: {page_url}  (скачано {stats['saved']}/{target})")

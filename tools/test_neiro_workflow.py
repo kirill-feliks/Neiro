@@ -6362,6 +6362,38 @@ class SiteBrowserTests(unittest.TestCase):
         got = self.site.states({"ids": ids, "marks": 1})
         self.assertEqual(([x["id"] for x in got["marks"]], got["late"]), (ids, False))
 
+    def test_saved_page_opens_without_the_network_and_is_refreshed_after(self):
+        harvest, url = self.site.h, self.home + "/tags/beach/"
+        found = "http://127.0.0.1:9/"                               # там никто не отвечает: страницу сохранил поиск сайтов
+        harvest.keep_page(self.site.kept, found, self.files["/tags/beach/"])
+        page = self.site.show({"url": found})
+        self.assertEqual((len(page["items"]), page["stale"]), (4, False))
+        self.assertEqual(self.hits, [])
+        again = self.site.show({"url": found, "fresh": 1})          # обновить не вышло: на экране остаётся прежнее
+        self.assertEqual(again["items"], [])
+        self.assertIn("не открылась", again["msg"])
+        first = self.site.show({"url": url})
+        self.assertTrue((self.site.kept.parent / "viewing").exists())      # поиск сайтов уступает вам интернет
+        self.files["/tags/beach/"] = self.files["/tags/beach/"].replace("/t/c.jpg", "/t/new.jpg")
+        self.reopen()
+        hits = len(self.hits)
+        file = harvest._page_file(self.site.kept, url)
+        os.utime(file, (time.time() - APP.PAGE_OLD - 5,) * 2)
+        page = self.site.show({"url": url})
+        self.assertEqual(([x["src"] for x in page["items"]], page["stale"], len(self.hits)), ([x["src"] for x in first["items"]], True, hits))
+        fresh = self.site.show({"url": url, "fresh": 1})
+        self.assertTrue(fresh["items"][0]["src"].endswith("/t/new.jpg"))
+        self.assertFalse(fresh["stale"])
+        self.reopen()
+        os.utime(file, (time.time() - APP.PAGE_KEEP - 5,) * 2)
+        self.assertFalse(self.site.show({"url": url})["stale"])     # слишком старая: сначала спросили сайт
+        self.files["/v/"] = "".join(f'<a href="/videos/{n}/"><img src="/t/{n}.jpg"></a>' for n in range(6))
+        self.assertIn("только видео", self.site.show({"url": self.home + "/v/"})["msg"])
+        for n in range(5):
+            harvest.keep_page(self.site.kept, f"http://a/{n}", "x")
+        harvest.prune_pages(self.site.kept, 3)
+        self.assertEqual(len(list(self.site.kept.iterdir())), 3)
+
     def test_downloaded_photos_are_marked_after_restart(self):
         url = self.home + "/tags/beach/"
         first = self.site.show({"url": url})["items"][0]
