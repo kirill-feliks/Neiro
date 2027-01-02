@@ -109,6 +109,8 @@ SURE = 0.95                    # «🎯 Режим 95%»: сколько из п
 LIVE_LAST, LIVE_MIN = 600, 20   # по скольким последним оценкам видно, как сбываются прогнозы; со скольких судим о баллах
 SURE_FROM, SURE_LAST = 30, 60  # самая узкая верхушка при проверке вслепую; по скольким вашим последним ответам режим себя проверяет
 MIRROR_SIDE, MIRROR_FROM = 20, 30   # «Проверить себя»: столько лайков и столько дизлайков за раз; с какого числа ответов показывать итог
+MIRROR_TOP = ((0.5, 0.5), (0.55, 0.66), (0.6, 0.73), (0.65, 0.785), (0.7, 0.83), (0.75, 0.873), (0.8, 0.91), (0.85, 0.94),
+              (0.9, 0.968), (0.95, 0.989), (1.0, 1.0))      # сам с собой → потолок модели, см. mirror_top
 MIRROR_REST = 12 * 3600        # только что оценённое не переспрашиваем: вы его ещё помните
 BEST_GRID_TOP = 10             # сетка «Выбрать и скачать»: только верхние 10% рейтинга
 NEAR_K = 5                     # модели, обученные раньше: сколько ближайших лайков смотреть
@@ -119,8 +121,8 @@ CONFLICTS, CONFLICT_SIMILAR = 30, 0.97   # сколько спорных пар 
 SUPER = {"check": 20, "top": 10, "low": 4, "doubt": 4, "new": 2}     # «Супер-обучение»: из чего подход в 40 ответов. На оценках
 #                                14 человек перепроверка спорных старых дала в 1,5–3 раза больше, чем столько же новых фото
 DOUBT_LINE, DOUBT_SHARE, DOUBT_WEIGHT = 0.8, 0.10, 0.25      # старые оценки, с которыми модель вслепую спорит сильнее всего: какие,
-#                                не больше какой доли и сколько весят, пока вы их не перепроверили. На тех же 14 людях точность на
-#                                новых фото +0,2 пункта без случайных нажатий, +0,5 при 6% таких нажатий, +1,0 при 12%
+#                                не больше какой доли и сколько весят, пока вы их не перепроверили. В самой программе на оценках 9 человек
+#                                с 16% случайных нажатий это +0,35 пункта на новых фото; шире (20%) и слабее (0,1) дают столько же
 SUPER_AHEAD = 10                 # столько следующих фото подхода страница держит уже загруженными
 SUPER_QUIET = 15.0               # поправка баллов ждёт, пока вы столько секунд не отвечаете: иначе она тормозит сами ответы
 SUPER_DEEP, SUPER_REST = 120, 3 * 3600      # после стольких ответов и через столько времени учиться целиком, а не быстро
@@ -2972,19 +2974,31 @@ def mirror_rate(rows):
     return rate, max(2 * math.sqrt(max(spread, 0.0)), 1 / min(likes, bads))
 
 
+def mirror_top(rate):
+    """Какой выше всего может быть точность модели, если человек повторяет свои оценки в rate пар.
+
+    Повторный ответ случаен дважды: плавала и старая оценка, и новая, да и кнопок всего четыре. У модели случайна только старая,
+    поэтому её потолок выше. Посчитано на 400 тысячах фото с разбросом вкуса по нормальному закону."""
+    for (low, one), (high, two) in zip(MIRROR_TOP, MIRROR_TOP[1:]):
+        if rate <= high:
+            return one + (two - one) * max(0.0, rate - low) / (high - low)
+    return 1.0
+
+
 def mirror_line(store):
     """Где потолок: человек против самого себя и модель против человека."""
-    rows = store.get("mirror") or []
-    own, pairs = mirror_rate(rows), (((store.get("model") or {}).get("metrics")) or {}).get("pairs")
+    rows, metrics = store.get("mirror") or [], ((store.get("model") or {}).get("metrics")) or {}
+    own, pairs = mirror_rate(rows), (metrics.get("check") or {}).get("strict") or metrics.get("pairs")
     if own is None:
         return ""
     rate, error = own
-    text = (f"🪞 Вы сами угадываете свои прошлые оценки на {rate:.0%} ±{error:.0%} пар (повторно оценено {len(rows)} фото). "
-            "Примерно это и есть потолок: выше него мешает уже не модель, а то, что вкус день ото дня плавает.")
+    top, low, high = (mirror_top(r) for r in (rate, rate - error, min(1.0, rate + error)))
+    text = (f"🪞 Свои прошлые оценки вы повторили в {rate:.0%} ±{error:.0%} пар (повторно оценено {len(rows)} фото). Плавали оба ответа, и старый, и "
+            f"новый, поэтому потолок модели выше: около {top:.0%} (от {low:.0%} до {high:.0%}).")
     if pairs:
         text += f" Модель сейчас угадывает {pairs:.0%}" + (
-            ": она уже у вашего потолка или совсем рядом." if rate - pairs <= max(error, 0.03) else
-            f", запас ещё около {rate - pairs:.0%}: его дают новые оценки.")
+            ": на таких оценках она уже почти у потолка. Поднять его могут только более ровные ответы: исправленные старые оценки и «Пропустить», когда не уверены."
+            if top - pairs <= 0.03 else f", запас ещё около {100 * (top - pairs):.0f} пунктов: его дают исправленные старые оценки и новые фото.")
     return text
 
 
@@ -7075,7 +7089,7 @@ addEventListener('pagehide',()=>{if(superOut.length&&navigator.sendBeacon)naviga
 for(const [n,on,self,most] of [['w_open',false,false],['l_open',true,false],['y_open',false,true],['g_super',false,true,true]])$(n).onclick=()=>{lessonOn=on;mirrorOn=self&&!most;superOn=!!most;versusId=0;$('wgrid').classList.toggle('alone',self);
  for(const k in wNames[0])document.querySelector('[data-w='+k+']').textContent=wNames[+self][k];$('w_now').removeAttribute('src');$('w_info').textContent='Готовлю фото…';$('w_bar').hidden=!most;superLeft=0;$('wgrid').style.display='block';
  if(!most){versusGo('');return}
- document.querySelectorAll('[data-w]').forEach(b=>{b.disabled=false});superNote='';superShown=Date.now();superAsk=true;if(superAt.total)superShow();superSend()};
+ document.querySelectorAll('[data-w]').forEach(b=>{b.disabled=false});superNote='🔥 сохранил бы точно, 👍 нравится, 👌 можно и без него, 👎 удалить. Не уверены: «Пропустить».';superShown=Date.now();superAsk=true;if(superAt.total)superShow();superSend()};
 $('w_more').onclick=()=>{if(superOn){superWhy='';superAsk=true;superShow();superSend()}else versusGo('')};$('w_close').onclick=()=>{superOn=false;$('wgrid').style.display='none';details()};
 document.querySelectorAll('[data-w]').forEach(b=>{b.onclick=()=>superOn?superAnswer(b.dataset.w):versusGo(b.dataset.w)});
 let sweepBusy=false;
@@ -8531,7 +8545,7 @@ class Panel:
             own = f["own"] and f["own"][0]
             add(66 if own and own < 0.8 else 46, "Перепроверьте старые оценки",
                 f"Оценок, которые спорят с остальными: {f['suspects']}. Случайные нажатия сбивают модель сильнее всего."
-                + (f" Сейчас вы повторяете свои прошлые оценки в {own:.0%} случаев, это и держит потолок." if own and own < 0.8 else ""),
+                + (f" Сейчас вы повторяете свои прошлые оценки в {own:.0%} пар, это и держит потолок." if own and own < 0.8 else ""),
                 "Перепроверить", "c_open")
         if f["own"] is None and self.ratings_count() >= 500:
             add(30, "Проверьте себя", "40 ваших фото ещё раз. Станет видно, до какого числа модель вообще может дорасти.", "Начать", "y_open")
@@ -8604,7 +8618,7 @@ class Panel:
         if facts["met"] >= 200:
             add(facts["repeats"] < 0.3, f"Новых фото на ваших ссылках: {1 - facts['repeats']:.0%} из встреченных.")
         if own:
-            add(own[0] >= 0.8, f"Свои прошлые оценки вы повторяете в {own[0]:.0%} случаев (±{own[1]:.0%}).")
+            add(own[0] >= 0.8, f"Свои прошлые оценки вы повторяете в {own[0]:.0%} пар (±{own[1]:.0%}), значит потолок модели на них около {mirror_top(own[0]):.0%}.")
         if facts["growth"]:
             add(True, f"Последнее удвоение числа оценок дало +{facts['growth']:.1%}. Поэтому важнее не сколько, а какие фото оценивать: план выше это учитывает.")
         level = ""
@@ -10315,6 +10329,9 @@ class Panel:
             about += f" Вживую: в последних подходах вам понравились {seen[0]} из {seen[1]} новых фото, которые она назвала лучшими."
         about += (" Старые оценки уже почти чистые: дальше прибавка будет маленькой." if old[1] >= 30 and old[0] < 0.1 * old[1] else
                   f" Спорных старых оценок осталось {suspects}, это подходов: {-(-suspects // max(1, plan['check']))}." if suspects else "")
+        own = mirror_rate(self.app.store.get("mirror") or [])
+        if own and meters:
+            about += f" Ваш потолок для «Все фото подряд» около {mirror_top(own[0]):.0%}: вы сами повторяете свои оценки в {own[0]:.0%} пар."
         days, whole = self.progress_days(midnight)
         return {"text": text, "about": about, "meters": meters, "days": days, "whole": whole,
                 "button": f"Продолжить: {len(rows)} из {total}" if rows else "Ещё подход" if today else "Начать подход",

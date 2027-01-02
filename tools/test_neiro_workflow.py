@@ -2570,6 +2570,22 @@ class GoldJudgeTests(unittest.TestCase):
         self.assertIsNone(APP.mirror_rate(rows[:10]))
         self.assertIsNone(APP.mirror_rate([["", 9.0, 9.0]] * 50))
 
+    def test_ceiling_is_higher_than_your_own_repeat(self):
+        """Повторный ответ случаен дважды, поэтому модель может угадывать лучше, чем человек повторяет сам себя."""
+        self.assertAlmostEqual(APP.mirror_top(0.73), 0.856, places=2)
+        self.assertEqual((APP.mirror_top(0.3), APP.mirror_top(0.5), APP.mirror_top(1.0)), (0.5, 0.5, 1.0))
+        tops = [APP.mirror_top(r / 100) for r in range(50, 101)]
+        self.assertEqual(tops, sorted(tops))
+        self.assertTrue(all(top >= r / 100 for r, top in zip(range(50, 101), tops)))
+        rows = [["", 9.0, 9.0 if n % 100 < 73 else 1.0] for n in range(200)] + [["", 1.0, 1.0 if n % 100 < 73 else 9.0] for n in range(200)]
+        store = {"mirror": rows, "model": {"metrics": {"pairs": 0.9, "check": {"strict": 0.84}}}}
+        line = APP.mirror_line(mock.Mock(get=store.get))
+        self.assertIn("повторили в 73%", line)
+        self.assertIn("около 86%", line)
+        self.assertIn("сейчас угадывает 84%: на таких оценках она уже почти у потолка", line)
+        store["model"]["metrics"]["check"]["strict"] = 0.78
+        self.assertIn("запас ещё около 8 пунктов", APP.mirror_line(mock.Mock(get=store.get)))
+
     def test_accuracy_is_shown_for_each_grade(self):
         r = random.Random(3)
         y = [10.0, 8.5, 6.0, 1.0] * 300
