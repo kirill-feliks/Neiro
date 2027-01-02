@@ -2398,9 +2398,30 @@ def note_progress(store, strict, y, seen):
     def top(share):
         best = rows[:max(SURE_FROM, int(len(rows) * share))]
         return round((sum(y[i] >= TASTY_LINE for i in best) + 1) / (len(best) + 2), 4)
-    if len(rows) >= 4 * SURE_FROM:
-        store.put("progress", ((store.get("progress") or []) + [
-            {"ts": time.time(), "n": len(y), "one": top(0.01), "five": top(0.05), "pairs": round(pair_rate(strict, y) or 0.5, 4)}])[-300:])
+    if len(rows) < 4 * SURE_FROM:
+        return
+    past = store.get("progress")
+    if not past:                                  # первый замер сравниваем с прошлым полным обучением: проверка та же
+        old = store.get("model") or {}
+        past = [{**row, "ts": old.get("stamp") or 0} for row in scale_of(old.get("metrics") or {})]
+    now, days = time.time(), {}
+    for row in past:                              # от прошлых дней хватит последней строки, сегодня и вчера целиком
+        days[row["ts"] if row["ts"] > now - 2 * 86400 else time.localtime(row["ts"])[:3]] = row
+    store.put("progress", list(days.values())[-400:] + [
+        {"ts": now, "n": len(y), "one": top(0.01), "five": top(0.05), "pairs": round(pair_rate(strict, y) or 0.5, 4)}])
+
+
+def scale_of(metrics):
+    """Числа шкалы из итогов полного обучения: [строка] или []."""
+    steps, pairs = ((metrics.get("top") or {}).get("sure") or {}).get("steps"), (metrics.get("check") or {}).get("strict")
+    near = lambda share: min(steps, key=lambda step: abs(step[2] - share))[1]
+    return [{"one": near(0.01), "five": near(0.05), "pairs": pairs}] if steps and pairs else []
+
+
+def signed(value):
+    """Прибавка в пунктах: «+0,4», «−0,2» или «0»."""
+    value = round(value * 100, 1)
+    return f"{value:+.1f}".replace("-", "−").replace(".", ",") if value else "0"
 
 
 def blind_again(store, data, samples):
@@ -6516,7 +6537,7 @@ h3{font-size:14px;font-weight:600;color:var(--mute);margin:18px 2px 8px}.meter{b
 <section id="tab_train" hidden>
 <div class="card" id="g_first"><h2 id="g_title">Смотрю, что уже есть…</h2><p id="g_text"></p><button id="g_go" class="main" hidden></button>
 <small id="g_mark" style="display:block;margin-top:10px"></small></div>
-<div class="card" id="g_goal" hidden><h2>До 95%</h2><div id="g_meters"></div><p id="g_about" style="margin:0"></p></div>
+<div class="card" id="g_goal" hidden><h2>До 95%</h2><div id="g_meters"></div><div id="g_days" hidden><small>Прибавка по дням, «Все фото подряд»</small><div style="margin:4px 0 12px"></div></div><p id="g_about" style="margin:0"></p></div>
 <div id="g_need" hidden><h3>Нужно от вас</h3><div class="list" id="g_must"></div></div>
 <div id="g_self" hidden><h3>Делает сама</h3><div class="card" id="g_auto"></div></div>
 <div id="g_know" hidden><h3>Что уже есть</h3><div class="card"><dl class="nums"><div><dd id="g_guess">—</dd><dt>угадывает из двух</dt></div><div><dd id="g_ten">—</dd><dt>верных в топ-10</dt></div><div><dd id="g_today">—</dd><dt>оценок сегодня</dt></div></dl><p id="g_level"></p><div id="g_have"></div></div></div>
@@ -6783,13 +6804,16 @@ function factRow(x){const d=document.createElement('div'),i=document.createEleme
 const pct=v=>(v*100).toFixed(1).replace('.',',');
 function meterRow(m){const d=document.createElement('div'),p=document.createElement('p'),b=document.createElement('b'),i=document.createElement('small'),bar=document.createElement('div'),fill=document.createElement('div');
  const more=m.was===null?0:Math.round((m.value-m.was)*1000)/10;p.style.cssText='display:flex;gap:8px;align-items:baseline;margin:0 0 6px';
- p.append(m.name);b.textContent=pct(m.value)+'%';b.style.marginLeft='auto';i.textContent=more?(more>0?'+':'−')+String(Math.abs(more)).replace('.',','):'';
- if(more>0)i.style.color='var(--ok,#7cc48d)';p.append(i,b);bar.className='meter';fill.style.width=Math.max(4,Math.min(100,100*(m.value-.5)/.45))+'%';bar.append(fill);d.append(p,bar);return d}
+ p.append(m.name);b.textContent=pct(m.value)+'%';b.style.marginLeft='auto';i.textContent=m.was===null?'':'сегодня '+(more?(more>0?'+':'−')+String(Math.abs(more)).replace('.',','):'0');
+ i.style.whiteSpace='nowrap';if(more>0)i.style.color='#7cc48d';p.append(i,b);bar.className='meter';fill.style.width=Math.max(4,Math.min(100,100*(m.value-.5)/.45))+'%';bar.append(fill);d.append(p,bar);return d}
+function dayRow(x){const d=document.createElement('div'),cell=(t,w)=>{const c=document.createElement('span');c.textContent=t;c.style.cssText=w;d.append(c);return c};
+ d.style.cssText='display:flex;gap:10px;padding:5px 0;border-top:1px solid var(--up)';cell(x.day,'width:70px');const m=cell(x.more,'width:52px;font-weight:600');if(x.more[0]==='+')m.style.color='#7cc48d';
+ cell(x.rounds?'подходов '+x.rounds:'','flex:1;color:var(--mute)');cell(x.value?pct(x.value)+'%':'','');return d}
 async function trainerGo(){if(trainerBusy||$('tab_train').hidden||document.hidden)return;trainerBusy=true;
  try{const r=await api('/trainer',{}),all=r.steps||[],u=r.super,first=u?null:all.find(x=>!x.done),must=all.filter(x=>x.must&&!x.done&&x!==first),rest=all.filter(x=>x!==first&&!must.includes(x));
   put('g_title',u?'Супер-обучение':first?first.title:'На сегодня план выполнен');put('g_text',u?u.text:first?first.text:'Дальше модель справится сама.');put('g_mark',u?u.mark:'');
   const go=$('g_go');go.hidden=!u&&!first;if(u||first)put('g_go',u?u.button:first.button);go.dataset.open=u?'g_super':first?first.open:'';
-  $('g_goal').hidden=!u;if(u){put('g_about',u.about);$('g_meters').replaceChildren(...(u.meters||[]).map(meterRow));if(!superWarm){superWarm=superAsk=true;superSend()}}      // первые фото грузятся ещё до нажатия
+  $('g_goal').hidden=!u;if(u){put('g_about',u.about);$('g_meters').replaceChildren(...(u.meters||[]).map(meterRow));$('g_days').hidden=!(u.days||[]).length;$('g_days').lastChild.replaceChildren(...(u.days||[]).map(dayRow),...(u.whole?[dayRow({day:'всего',more:u.whole})]:[]));if(!superWarm){superWarm=superAsk=true;superSend()}}      // первые фото грузятся ещё до нажатия
   const item=x=>{const b=document.createElement('button'),t=document.createElement('b'),n=document.createElement('small');b.className='item'+(x.done?' did':'');t.textContent=x.title;
    n.textContent=(x.goal?'Сегодня '+x.did+' из '+x.goal+'. ':'')+x.text;b.append(t,n);b.onclick=()=>$(x.open).click();return b};
   $('g_must').replaceChildren(...must.map(item));$('g_need').hidden=!must.length;$('g_steps').replaceChildren(...rest.map(item));$('g_plan').hidden=!rest.length;
@@ -7412,7 +7436,7 @@ class Panel:
         self.mirror, self.mirror_queue = {}, []     # «Проверить себя»
         # «Супер-обучение»: лента фото, те из них, что уже на странице, последние ответы для «Отменить», записанные ответы
         self.super_line, self.super, self.super_past, self.super_keys = [], {}, [], collections.deque(maxlen=400)
-        self.super_model, self.super_skip, self.super_dry, self.super_eyes = None, set(), None, None
+        self.super_model, self.super_skip, self.super_dry, self.super_eyes, self.super_scale = None, set(), None, None, None
         try:
             self.tag_info()                          # поправки за теги (если они проверены) — до первых прогнозов
         except Exception:
@@ -10247,6 +10271,7 @@ class Panel:
                    "или «Включить» на главной.")
         if lost:
             note = f"Панель перезапускалась, ответов не записано: {lost}. Эти фото ещё вернутся."
+        over = " ".join(filter(None, [over, self.progress_news(time.mktime((*time.localtime()[:3], 0, 0, 0, 0, 0, -1)))]))
         return {"line": line, "done": len(rows), "total": sum(state["plan"].values()), "note": note, "over": over, "msg": msg}
 
     def super_finish(self, state):
@@ -10285,30 +10310,56 @@ class Panel:
             f"Старых ваших оценок, с которыми модель спорит, среди них {checks}: исправить их полезнее, чем оценить столько же новых. Ещё " if checks else "Внутри ")
             + "лучшие находки, пропущенный топ и сомнения.")
         meters, about = self.progress_info(midnight)
-        seen = [sum((p.get("top") or [0, 0])[n] for p in past[-5:]) for n in (0, 1)]
+        seen, old = ([sum((p.get(kind) or [0, 0])[n] for p in past[-5:]) for n in (0, 1)] for kind in ("top", "check"))
         if seen[1] >= 20:
             about += f" Вживую: в последних подходах вам понравились {seen[0]} из {seen[1]} новых фото, которые она назвала лучшими."
-        return {"text": text, "about": about, "meters": meters,
+        about += (" Старые оценки уже почти чистые: дальше прибавка будет маленькой." if old[1] >= 30 and old[0] < 0.1 * old[1] else
+                  f" Спорных старых оценок осталось {suspects}, это подходов: {-(-suspects // max(1, plan['check']))}." if suspects else "")
+        days, whole = self.progress_days(midnight)
+        return {"text": text, "about": about, "meters": meters, "days": days, "whole": whole,
                 "button": f"Продолжить: {len(rows)} из {total}" if rows else "Ещё подход" if today else "Начать подход",
                 "mark": f"Сегодня подходов: {len(today)}, ответов: {answers}, исправлено старых оценок: {fixed}." if answers else ""}
 
     def progress_info(self, midnight):
         """Шкала «До 95%»: [{name, value, was}] и пояснение. was: сколько было до сегодняшних ответов."""
-        rows, metrics = self.app.store.get("progress") or [], (self.model.d.get("metrics") or {}) if self.model else {}
+        rows = self.app.store.get("progress") or []
         if not rows:
-            steps, pairs = ((metrics.get("top") or {}).get("sure") or {}).get("steps"), (metrics.get("check") or {}).get("strict")
-            if not steps or not pairs:
+            rows = [{**row, "ts": 0} for row in scale_of((self.model.d.get("metrics") or {}) if self.model else {})]
+            if not rows:
                 return [], "Шкала появится после полного обучения. Оно пройдёт само, дальше она обновляется после каждого подхода."
-            near = lambda share: min(steps, key=lambda step: abs(step[2] - share))[1]      # числа последнего обучения
-            rows = [{"ts": 0, "one": near(0.01), "five": near(0.05), "pairs": pairs}]
         now, was = rows[-1], next((row for row in reversed(rows) if row["ts"] < midnight), rows[0])
         out = [{"name": name, "value": now[key], "was": was[key] if was is not now else None}
-               for key, name in (("one", "Самые верные: 1 фото из 100"), ("five", "Лучшие 5 фото из 100"), ("pairs", "Все фото: какое из двух лучше"))]
-        first = "" if rows[0]["ts"] else "Это числа последнего обучения. Первый пересчёт будет после полного обучения, оно запустится само. "
-        return out, first + (("Цель 95% для самых верных взята, теперь подходы расширяют этот круг. " if now["one"] >= SURE - 0.005 else
-                      "Цель 95% для самых верных. ")
-                     + "Считаю вслепую, после каждого подхода заново. Случайные нажатия портят и модель, и саму проверку, "
-                       "поэтому быстрее всего шкалу поднимают исправленные старые оценки.")
+               for key, name in (("one", "Самые верные, 1 из 100"), ("five", "Лучшие, 5 из 100"), ("pairs", "Все фото подряд"))]
+        when = (f"Последний пересчёт: {day_time(now['ts'])}." if now["ts"] >= midnight else
+                "Сегодня ещё не пересчитывала: это будет после 40 ответов." if now["ts"] else
+                "Это числа последнего обучения. Сравнивать начну после следующего полного, оно запустится само.")
+        return out, ("Цель 95% для самых верных взята, теперь подходы расширяют этот круг. " if now["one"] >= SURE - 0.005 else
+                     "Цель 95% для самых верных. ") + "Считаю вслепую после каждого подхода. " + when
+
+    def progress_days(self, midnight):
+        """Прибавка по дням, свежие сверху: [{day, more, value, rounds}] и сколько всего с первого замера."""
+        store = self.app.store
+        rows, past = store.get("progress") or [], (store.get("super") or {}).get("past") or []
+        date, last = lambda ts: time.localtime(ts)[:3], {}
+        for row in rows:
+            last[date(row["ts"])] = row
+        rounds, before, out = collections.Counter(date(p["ts"]) for p in past), rows[0] if rows else None, []
+        for day, row in last.items():
+            if row is not rows[0]:
+                out.append({"day": {date(midnight): "сегодня", date(midnight - 43200): "вчера"}.get(day, f"{day[2]:02}.{day[1]:02}"),
+                            "more": signed(row["pairs"] - before["pairs"]), "value": row["pairs"], "rounds": rounds[day]})
+            before = row
+        return out[::-1][:7], signed(rows[-1]["pairs"] - rows[0]["pairs"]) if out else ""
+
+    def progress_news(self, midnight):
+        """Одна строка после пересчёта шкалы, прямо в подходе: сколько прибавил круг и сколько весь день."""
+        rows = self.app.store.get("progress") or []
+        seen, self.super_scale = self.super_scale, rows[-1]["ts"] if rows else 0
+        if len(rows) < 2 or seen is None or rows[-1]["ts"] <= seen:
+            return ""
+        start = next((row for row in reversed(rows) if row["ts"] < midnight), rows[0])
+        return (f"📈 Шкала {rows[-1]['pairs']:.1%}: ".replace(".", ",") + f"{signed(rows[-1]['pairs'] - rows[-2]['pairs'])} за круг, "
+                f"{signed(rows[-1]['pairs'] - start['pairs'])} за сегодня.")
 
     def mirror_fill(self):
         """Поровну случайных лайков и дизлайков, которые ещё не переспрашивали."""

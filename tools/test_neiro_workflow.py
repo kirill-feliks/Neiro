@@ -4171,7 +4171,40 @@ class SmartModeTests(unittest.TestCase):
         self.assertEqual([(m["value"], m["was"]) for m in meters], [(0.96, 0.9), (0.86, 0.8), (0.76, 0.7)])
         self.assertIn("взята", about)
         store.put("super", {"past": [{"ts": 1, "n": 40, "top": [7, 10]}] * 3})
-        self.assertIn("понравились 21 из 30", panel.super_info(time.time(), 5)["about"])
+        about = panel.super_info(time.time(), 45)["about"]
+        self.assertIn("понравились 21 из 30", about)
+        self.assertIn("осталось 45, это подходов: 3", about)
+
+    def test_scale_growth_is_shown_by_day_and_after_each_round(self):
+        store, panel, now = self.app.store, self.panel, time.time()
+        midnight = time.mktime((*time.localtime(now)[:3], 0, 0, 0, 0, 0, -1))
+        self.assertEqual(panel.progress_days(midnight), ([], ""))
+        row = lambda ts, pairs: {"ts": ts, "n": 9, "one": 0.9, "five": 0.8, "pairs": pairs}
+        rows = [row(midnight - 5 * 86400, 0.77), row(midnight - 40000, 0.775), row(midnight - 30000, 0.78), row(midnight + 1, 0.782), row(midnight + 2, 0.781)]
+        store.put("progress", rows)
+        store.put("super", {"past": [{"ts": midnight + 1, "n": 40}, {"ts": midnight + 2, "n": 40}, {"ts": midnight - 30000, "n": 40}]})
+        days, whole = panel.progress_days(midnight)
+        self.assertEqual([(d["day"], d["more"], d["rounds"]) for d in days], [("сегодня", "+0,1", 2), ("вчера", "+1,0", 1)])
+        self.assertEqual(whole, "+1,1")
+        self.assertEqual([APP.signed(v) for v in (0.0004, -0.002, 0.0123)], ["0", "−0,2", "+1,2"])
+        self.assertEqual(panel.progress_news(midnight), "")                       # старое не новость
+        store.put("progress", rows + [row(midnight + 3, 0.784)])
+        self.assertEqual(panel.progress_news(midnight), "📈 Шкала 78,4%: +0,3 за круг, +0,4 за сегодня.")
+        self.assertEqual(panel.progress_news(midnight), "")
+
+    def test_first_scale_is_compared_with_the_last_training_and_old_days_shrink(self):
+        store, now = self.app.store, time.time()
+        y, strict = [9.0, 1.0] * 200, [7.0, 3.0] * 200
+        sure = {"steps": [[9.1, 0.93, 0.01], [8.0, 0.8, 0.05]]}
+        store.put("model", {**store.get("model"), "stamp": now - 86400, "metrics": {"check": {"strict": 0.78}, "top": {"sure": sure}}})
+        APP.note_progress(store, strict, y, range(400))
+        rows = store.get("progress")
+        self.assertEqual([(r["one"], r["five"], r["pairs"]) for r in rows][0], (0.93, 0.8, 0.78))
+        self.assertEqual((len(rows), rows[1]["pairs"]), (2, 1.0))
+        store.put("progress", [{**rows[0], "ts": now - 6 * 86400 + n, "pairs": n / 100} for n in range(3)] + rows)
+        APP.note_progress(store, strict, y, range(400))
+        self.assertIn(len(store.get("progress")), (4, 5))                         # от давнего дня остался последний замер
+        self.assertEqual(store.get("progress")[-4]["pairs"], 0.02)
 
     def test_checked_ratings_leave_room_for_other_suspects(self):
         samples = [(None, None, None, n + 1) for n in range(1000)]
