@@ -5720,6 +5720,28 @@ class SmartModeTests(unittest.TestCase):
         self.assertIn("9–10: понравилось 80% (из 30)", APP.live_line(self.app.store))
         self.assertEqual([b["rate"] for b in panel.recent_photos({"kind": "top"})["bands"]], [80, None, None, None, None])
 
+    def test_health_shows_what_was_promised_and_that_the_best_ran_out(self):
+        store = self.app.store
+        def fill(liked):
+            with store.db as db:
+                db.execute("DELETE FROM ratings")
+                for n in range(240):
+                    db.execute("INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)", (
+                        f"p{n}", f"{n + 1:016x}", None, 8.5 if n < liked else 1.0 if n % 2 else 6.0, None, 1, 9000.0 + n,
+                        7.5 if n < 60 else 3.0, "manual", APP.FEATURE_VERSION))
+        fill(30)
+        store.put("best_hits", [0] * 60)                                            # прежний режим оценки давно не используется
+        store.put("model", {**(store.get("model") or {}), "odds": [[9.0, 0.95], [7.5, 0.8], [3.0, 0.1]]})
+        text = APP.live_line(store)
+        self.assertIn("7–8: понравилось 50% (из 60), ждала 80%; ниже 5: понравилось 0% (из 180), ждала 10%", text)
+        self.assertIn("обещает заметно больше", text)
+        self.assertIn("среди последних 240 было только 0", text)
+        self.assertNotIn("Лучшие попадают", APP.model_health(self.app)["text"])
+        fill(48)
+        self.assertIn("обещания сбываются", APP.live_line(store))
+        store.put("model", {**store.get("model"), "odds": None})                    # модель ещё без таблицы шансов
+        self.assertNotIn("ждала", APP.live_line(store))
+
     def test_rechecked_ratings_are_not_a_check_on_new_photos(self):
         """Переспрошенное старое фото: ответ свежий, прогноз старый. Таких после десятков подходов больше, чем новых."""
         panel, store = self.panel, self.app.store

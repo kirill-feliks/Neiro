@@ -139,6 +139,7 @@ VEC_DAY = 200                  # днём ради меньшего числа �
 AUTO_PICK_HOURS = 20           # автопилот: раз в сколько часов отбирать лучшие новые фото
 TAKE_WIDE, TAKE_ROUNDS, TAKE_SECONDS = 3, 8, 600   # перед отбором нейросеть смотрит втрое больше фото, чем просят
 GOLD_LINE, GOLD_MIN = 9.5, 100  # эталоны (🔥): с какого балла и сколько их нужно, чтобы отдельный судья помогал, а не мешал
+GOLD_SHARE = 0.5               # сила этого судьи: в полную силу верхушка скачет, а 🔥 в ней не больше (проверено на оценках 14 человек)
 SWEEP_DIR = "_Отсев NEIRO"     # сюда уборка папки переносит лишнее; ничего не удаляется
 MOOD_MAX = 1.0                 # больше чем на балл настроение оценку не сдвигает
 FLOOR_PAIRS = 0.7              # модель угадывает хуже: слабые фото сама не убирает
@@ -1059,7 +1060,7 @@ class Model:
 
     def top_extra(self, hashes):
         """Поправка к порядку лучших: сходство с 🔥."""
-        return self.golds(hashes) if self.d.get("gold") else [0.0] * len(hashes)
+        return [GOLD_SHARE * v for v in self.golds(hashes)] if self.d.get("gold") else [0.0] * len(hashes)
 
     def golds(self, hashes):
         """Насколько каждое фото похоже на ваши 🔥, 0..10."""
@@ -2663,7 +2664,7 @@ def top_check(samples, y, blind, folds, batch=100, rounds=30, deep=False):
     if len(rows) < 3 * batch:
         return None
     fold = series_folds(np.stack([vectors[samples[i][3]] for i in rows]), np.asarray([folds[i] for i in rows]))
-    judge = gold_blind(samples, rows, fold, deep)
+    judge = GOLD_SHARE * gold_blind(samples, rows, fold, deep)
     base, truth = np.asarray([blind[i] for i in rows]), np.asarray([y[i] for i in rows])
     good, gold = truth >= TASTY_LINE, truth >= GOLD_LINE
     gain, slope = good + 2.0 * gold, 1 / np.log2(np.arange(2, 12))
@@ -4057,10 +4058,27 @@ def tag_text(stats):
 
 
 def live_line(store):
-    """«Как сбываются прогнозы»: сколько понравилось из фото, которым модель до вашей оценки дала столько баллов."""
-    rates, names = live_rates(store), dict(SCORE_BANDS)
-    return ("🎯 Как сбываются прогнозы, последние оценки: " + ", ".join(
-        f"{names[key]}: понравилось {rate:.0%} (из {n})" for key, (rate, n) in rates.items()) + ".") if rates else ""
+    """«Как сбываются прогнозы»: сколько понравилось из фото с таким баллом и сколько модель обещала по проверке вслепую."""
+    rows, rates, parts = live_rows(store), live_rates(store), []
+    if not rates:
+        return ""
+    model = Model({"nets": [], "odds": (store.get("model") or {}).get("odds")})
+    waited = lambda own: sum(odds(model, pred) for pred in own) / len(own) if model.d["odds"] and own else None
+    for key, name in SCORE_BANDS:
+        if key in rates:
+            low, high = map(float, key.split("-"))
+            (rate, n), hope = rates[key], waited([pred for pred, _good in rows if low <= round(pred, 1) < high])
+            parts.append(f"{name}: понравилось {rate:.0%} (из {n})" + (f", ждала {hope:.0%}" if hope is not None else ""))
+    text = "🎯 Как сбываются прогнозы, последние оценки новых фото: " + "; ".join(parts) + "."
+    best = [(pred, good) for pred, good in rows if pred >= 7]
+    if len(best) >= LIVE_MIN and waited([p for p, _g in best]) is not None:
+        gap = waited([p for p, _g in best]) - sum(g for _p, g in best) / len(best)
+        text += (" С баллом от 7 модель обещает заметно больше, чем выходит: её лучшие новые фото стоит оценивать чаще, это «Топ-48»." if gap >= 0.12 else
+                 " С баллом от 7 обещания сбываются." if gap <= 0.05 else "")
+    strong = sum(pred >= 8 for pred, _good in rows)
+    if len(rows) >= 200 and strong < LIVE_MIN:
+        text += f" С баллом 8 и выше среди последних {len(rows)} было только {strong}: самое вкусное из скачанного уже оценено, нужны новые сайты."
+    return text
 
 
 def model_health(app, window=150):
@@ -4077,8 +4095,6 @@ def model_health(app, window=150):
     rows = [r for r in rows if r[0] is not None]
     lines, advice = [], []
     manual_likes = db.execute("SELECT COUNT(*) FROM ratings WHERE origin='manual' AND score>=?", (LIKE_LINE,)).fetchone()[0]
-    manual_total = db.execute("SELECT COUNT(*) FROM ratings WHERE origin='manual'").fetchone()[0]
-    base = manual_likes / manual_total if manual_total else 0.0
 
     recent, before = rows[-window:], rows[-2 * window:-window]
     now, prev = _auc(recent), _auc(before)
@@ -4107,15 +4123,6 @@ def model_health(app, window=150):
         missed = sum(1 for r in low if r[0] == 1)
         lines.append(f"Ошибки: завысила {wrong_high} из {len(top)} «лучших» (вы поставили дизлайк); "
                      f"занизила {missed} из {len(low)} «худших» (вам они нравились).")
-    # попадания в «лучших»
-    hits = list(store.get("best_hits", []) or [])
-    if len(hits) >= 10:
-        last = hits[-30:]
-        text = f"Лучшие попадают: {sum(last) / len(last):.0%} (последние {len(last)})"
-        older = hits[-60:-30]
-        if len(older) >= 10:
-            text += f", раньше {sum(older) / len(older):.0%}"
-        lines.append(text + f"; случайно было бы около {base:.0%}.")
     # обучения
     full = full_runs(store)
     if strict_note(store):
@@ -4151,6 +4158,9 @@ def model_health(app, window=150):
     if picky and now is not None:
         lines.insert(1, f"Последние оценки почти все из верхушки (понравилось {liked:.0%}), а выбирать между хорошим и хорошим труднее, "
                         f"поэтому само по себе это число не значит, что модель поглупела. На незнакомых фото вперемешку модель угадывает {guess:.0%}.")
+    elif guess and now is not None and guess - now >= 0.08:
+        lines.insert(1, f"На незнакомых фото вперемешку модель угадывает {guess:.0%}. Здесь меньше, потому что на оценку идут лучшие и спорные фото, "
+                        "а различать их между собой труднее.")
     if now is not None and now < 0.6 and not picky:
         advice.append("Модель отличает ваши лайки от дизлайков слабо: оценивайте больше разнообразных фото, "
                       "ставьте крайние оценки (0–3 и 8–10).")
