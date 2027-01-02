@@ -667,6 +667,7 @@ class Fetcher:
         self._plock = threading.Lock()
         self.slowed = self.tired = False     # сайт просил притормозить; просил столько раз подряд, что пора уйти
         self._robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
+        self.silent: dict = {}               # сайт → ошибка, если он промолчал уже на robots.txt
 
     def _check_host(self, url: str):
         parts = urllib.parse.urlsplit(url)
@@ -700,8 +701,10 @@ class Fetcher:
             except urllib.error.HTTPError as exc:
                 # 404 = правил нет, можно; 401/403 = сайт закрыт для роботов, нельзя.
                 self._robots[origin] = None if exc.code in (404, 410) else False
-            except (urllib.error.URLError, OSError, ValueError):
+            except (urllib.error.URLError, OSError, ValueError) as exc:
                 self._robots[origin] = None
+                if isinstance(getattr(exc, "reason", exc), TimeoutError):
+                    self.silent[parts.netloc.lower()] = exc
         rules = self._robots[origin]
         if rules and not getattr(rules, "_neiro_cd", False):
             rules._neiro_cd = True

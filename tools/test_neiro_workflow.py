@@ -1244,7 +1244,7 @@ class ModelHealthTests(unittest.TestCase):
         report = APP.model_health(self.app)
         self.assertEqual(report["trend"], "flat")
         self.assertIn("Рост замедлился", report["text"])
-        self.assertIn("«Тренер»", report["text"])
+        self.assertIn("«Обучение»", report["text"])
         self.assertIn("Мало ваших лайков", report["text"])      # лайков вручную меньше 300
 
     def test_constant_predictions_are_not_scored(self):
@@ -3635,7 +3635,10 @@ class InstantPanelTests(unittest.TestCase):
         self.assertEqual([row["title"] for row in got["auto"]], ["Качает", "Смотрит", "Учится", "Отбирает", "Ночная учёба"])
         self.assertTrue(got["have"])
         panel._home_cache = (0.0, {})
-        self.assertEqual(panel.status()["home"]["next"]["open"], first()[0]["open"])   # главная советует то же самое
+        self.assertEqual(panel.status()["home"]["next"]["open"], "g_super")           # всё включено: остаётся супер-обучение
+        self.assertEqual(got["super"]["button"], "Начать подход")
+        self.assertEqual({row["open"] for row in got["steps"] if row["must"]} - set(APP.TRAIN_MUST), set())
+        self.assertIn("l_open", {row["open"] for row in got["steps"] if not row["must"]})
 
     def test_slow_answers_are_named_in_the_log(self):
         out = io.StringIO()
@@ -3682,7 +3685,7 @@ class SmartModeTests(unittest.TestCase):
         self.harvests.append(data)
         return "Сбор запущен"
 
-    def fake_start(self, act, extra=()):
+    def fake_start(self, act, extra=(), hand=False):
         """Настоящая задача, но в этом же процессе."""
         self.ran.append(act)
         args = SimpleNamespace(act=act, folder=None, label=None, scope=None, threshold=0,
@@ -3985,6 +3988,80 @@ class SmartModeTests(unittest.TestCase):
         self.assertEqual((store.get("lesson"), store.get("lessons")[0]["top"]), ([], [1, 2]))
         self.assertIn("Фото 1 из", self.panel.versus_step({"lesson": True})["msg"])
 
+    def suspects(self, count):
+        """Оценённые фото галереи, которые модель сочла подозрительными."""
+        rows = [r for r in self.app.store.db.execute("SELECT dhash,score,path FROM ratings WHERE dhash!='' ORDER BY path") if Path(r[2]).is_file()][:count]
+        self.app.store.put("suspects", [r[0] for r in rows])
+        return rows
+
+    def test_super_training_mixes_old_doubts_with_new_photos_and_trains_itself(self):
+        store, db, panel = self.app.store, self.app.store.db, self.panel
+        panel.start("scores")
+        self.ran.clear()
+        old, total = self.suspects(2), db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        self.assertEqual(len(old), 2)
+        score = lambda code: db.execute("SELECT score FROM ratings WHERE dhash=?", (code,)).fetchone()[0]
+        flip = lambda item: "bad" if item["score"] >= 5.5 else "wow"
+        with mock.patch.object(APP, "SUPER", {"check": 2, "top": 3, "low": 0, "doubt": 0, "new": 0}):
+            page, seen, kinds = panel.super_step({}), [], []
+            self.assertIsNone(page["score"])                      # балл модели до ответа скрыт
+            self.assertEqual([panel.super[i]["path"] for i in page["next"]], [i["path"] for i in panel.super_queue[:2]])
+            for n in range(5):
+                now = panel.super["now"]
+                self.assertIn(f"{n + 1} из 5", page["msg"])
+                self.assertEqual("старая оценка" in page["msg"], now["kind"] == "check")
+                self.assertNotIn(now["path"], seen)
+                seen.append(now["path"])
+                kinds.append(now["kind"])
+                if now["kind"] == "check" and "check" not in kinds[:-1]:
+                    was, answer = now["score"], flip(now)
+                    page = panel.super_step({"answer": answer, "id": now["id"]})
+                    self.assertEqual(score(now["hash"]), APP.Panel.VERSUS[answer])       # ответ заменил прежнюю оценку
+                    self.assertIn("исправлено", page["msg"])
+                    page = panel.super_step({"answer": "undo", "id": page["now"]["id"]})
+                    self.assertEqual((score(now["hash"]), panel.super["now"]["path"]), (was, now["path"]))
+                    self.assertNotIn(now["hash"], store.get("confirmed"))
+                    page = panel.super_step({"answer": answer, "id": page["now"]["id"]})
+                elif now["kind"] == "check":
+                    same = panel.recent_mark(now["score"])
+                    page = panel.super_step({"answer": same, "id": now["id"]})
+                    self.assertEqual(score(now["hash"]), now["score"])
+                else:
+                    page = panel.super_step({"answer": "like", "id": now["id"]})
+                if n == 1:                                        # панель перезапустили посреди подхода
+                    panel.super, panel.super_queue = {}, []
+                    page = panel.super_step({})
+                self.assertEqual(self.ran, ["train-quick"] if n == 4 and "train-quick" in self.ran else ["train"] if n == 4 else [])
+        self.assertEqual(sorted(kinds), ["check"] * 2 + ["top"] * 3)
+        self.assertNotIn("now", page)
+        self.assertTrue(page["more"])
+        self.assertIn("перепроверено 2, исправлено 1", page["msg"])
+        self.assertIn("понравились 3 из 3", page["msg"])
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], total + 3)
+        self.assertEqual(panel.super_checks(5), [])               # перепроверенное больше не спрашиваем
+        done = store.get("super")
+        self.assertEqual((done["past"][0]["check"], done["past"][0]["top"], done.get("rows")), ([1, 2], [3, 3], None))
+
+    def test_super_training_follows_your_answers(self):
+        plan = self.panel.super_plan
+        self.assertEqual(plan([]), APP.SUPER)
+        self.assertEqual(sum(APP.SUPER.values()), 40)
+        clean = plan([{"check": [0, 16], "low": [1, 5]}] * 3)     # старые оценки чистые: больше новых
+        self.assertLess(clean["check"], APP.SUPER["check"])
+        lost = plan([{"check": [5, 16], "low": [2, 5]}] * 3)      # среди отброшенного много хорошего: ищем там
+        self.assertGreater(lost["low"], APP.SUPER["low"])
+        none = plan([{"check": [5, 16], "low": [0, 5]}] * 3)
+        self.assertLess(none["low"], APP.SUPER["low"])
+        self.assertEqual({sum(p.values()) for p in (clean, lost, none)}, {40})
+
+    def test_checked_ratings_leave_room_for_other_suspects(self):
+        samples = [(None, None, None, n + 1) for n in range(1000)]
+        y, strict = [9.0] * 500 + [1.0] * 500, [float(n) for n in range(1000)]
+        found = APP.find_suspects(samples, y, strict)
+        self.assertEqual(len(found), 300)
+        rest = APP.find_suspects(samples, y, strict, set(found[:100]))
+        self.assertFalse(set(rest) & set(found[:100]))
+
     def test_night_looks_at_everything_trains_and_reports(self):
         store = self.app.store
         limit = mock.patch.object(APP, "PHONE_TOP", 2)
@@ -4063,14 +4140,14 @@ class SmartModeTests(unittest.TestCase):
         panel.smart_set(pilot=True)
         self.assertEqual(step(), "nav_sites")
         panel.smart_settings({"links": "https://a.example/tag/x/"})
-        self.assertEqual(step(), "l_open")
-        store.put("lessons", [{"ts": time.time(), "top": [1, 2], "new": [0, 1]}] * APP.TRAIN_LESSONS)
-        self.assertEqual(step(), "u_open")                        # уроков на сегодня хватит: спорные
-        with mock.patch.object(panel, "fresh_good", return_value=(40, 15)):
-            self.assertEqual(step(), "t_open")
-            self.assertIn("15", panel.status()["home"]["next"]["text"])
+        self.assertEqual(step(), "g_super")
+        store.put("super", {"rows": [["top", 8.0, 9.0, True]], "plan": dict(APP.SUPER)})
+        panel._home_cache = (0.0, {})
+        self.assertEqual(panel.status()["home"]["next"]["button"], "Продолжить подход")
+        panel.smart_settings({"night": 0})
+        self.assertEqual(step(), "s_night")                       # без ночной учёбы модель теряет больше
         ids = set(re.findall(r'id="([^"]+)"', APP.PANEL))
-        self.assertLessEqual({"grid_btn", "p_btn", "nav_sites", "l_open", "live_open", "t_open"}, ids)
+        self.assertLessEqual({"grid_btn", "p_btn", "nav_sites", "l_open", "live_open", "t_open", "g_super"}, ids)
 
     def test_night_does_not_go_back_to_a_model_checked_the_old_way(self):
         store = self.app.store
@@ -4908,6 +4985,28 @@ class SmartModeTests(unittest.TestCase):
             self.assertTrue(harvest.called)
             self.assertFalse(start.called)
         self.assertEqual(panel.my_links(), ["https://mine.example/"])
+
+    def test_search_cut_by_the_phone_goes_on_but_a_stopped_one_does_not(self):
+        panel, now = self.panel, time.time()
+        panel.smart_settings({"links": "https://mine.example/"})
+        found = Path(self.app.db_path).parent / "sites_found.json"
+        state = {"v": 9, "live": {"started": now - 60, "done": 40, "total": 41, "good": 2, "reading": 0, "goal": 5, "pid": 999999999, "left": 1},
+                 "queue": {"next.example": {"url": "https://next.example/", "text": "", "from": []}}, "checked": {}, "read": {}}
+        alive = SimpleNamespace(poll=lambda: None, terminate=lambda: None, wait=lambda timeout=0: None)
+        with mock.patch.object(APP.subprocess, "Popen", return_value=alive) as run:
+            found.write_text(json.dumps(state), encoding="utf-8")
+            self.assertFalse(panel.finds({})["running"])           # поиск из прошлой версии: сама не продолжаю
+            panel.finds({"do": "go"})
+            for n in range(APP.FINDER_TRIES + 2):                  # телефон снова и снова убивает искателя
+                panel.finder = None
+                got = panel.finds({})
+                self.assertEqual(got["running"], n < APP.FINDER_TRIES)
+            self.assertEqual(run.call_count, 1 + APP.FINDER_TRIES)
+            self.assertIn("Искать дальше", got["head"])
+            panel.finds({"do": "go"})
+            panel.finds({"do": "stop"})
+            panel.finder = None
+            self.assertFalse(panel.finds({})["running"])           # остановили вы
 
     def test_finder_process_gets_your_sites_tags_and_taste(self):
         panel, folder = self.panel, Path(self.app.db_path).parent
@@ -6176,7 +6275,7 @@ class SiteBrowserTests(unittest.TestCase):
         self.panel.autotrain = lambda: None
         with mock.patch.dict(os.environ, {"NEIRO_TEST_LOCAL": "1"}):
             self.site = APP.SiteBrowser(self.panel, threading.Lock())
-        self.site.fetcher.delay = 0
+        self.site.fetcher.delay = self.site.look.delay = 0
 
     def tearDown(self):
         self.server.shutdown()
@@ -6234,7 +6333,34 @@ class SiteBrowserTests(unittest.TestCase):
         """Панель перезапустили: новый просмотр сайта ничего не помнит, кроме журналов и базы."""
         with mock.patch.dict(os.environ, {"NEIRO_TEST_LOCAL": "1"}):
             self.site = APP.SiteBrowser(self.panel, threading.Lock())
-        self.site.fetcher.delay = 0
+        self.site.fetcher.delay = self.site.look.delay = 0
+
+    def test_silent_site_answers_fast_and_journals_do_not_hold_the_page(self):
+        import socket
+        quiet = socket.socket()
+        quiet.bind(("127.0.0.1", 0))
+        quiet.listen(5)                                           # соединение принимает, но молчит
+        self.addCleanup(quiet.close)
+        self.site.look.timeout = 0.4
+        began = time.time()
+        page = self.site.show({"url": f"http://127.0.0.1:{quiet.getsockname()[1]}/"})
+        self.assertLess(time.time() - began, 2)                   # один раз подождали, второй раз на самой странице не ждём
+        self.assertIn("не ответил за", page["msg"])
+        go, read = threading.Event(), self.site.read_history
+        self.addCleanup(go.set)
+        self.reopen()
+        self.site.look.timeout = 5
+        self.site.read_history = lambda: (go.wait(20), read.__func__(self.site))
+        began = time.time()
+        page = self.site.show({"url": self.home + "/tags/beach/"})
+        self.assertLess(time.time() - began, 6)
+        self.assertTrue(page["items"] and page["late"])
+        ids = [x["id"] for x in page["items"]]
+        self.assertTrue(self.site.states({"ids": ids, "marks": 1})["late"])
+        go.set()
+        self.site.reader.join(10)
+        got = self.site.states({"ids": ids, "marks": 1})
+        self.assertEqual(([x["id"] for x in got["marks"]], got["late"]), (ids, False))
 
     def test_downloaded_photos_are_marked_after_restart(self):
         url = self.home + "/tags/beach/"
