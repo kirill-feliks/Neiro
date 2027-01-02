@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import base64
 import bisect
+import collections
 import contextlib
 import copy
 import functools
@@ -120,6 +121,8 @@ SUPER = {"check": 20, "top": 10, "low": 4, "doubt": 4, "new": 2}     # «Суп�
 DOUBT_LINE, DOUBT_SHARE, DOUBT_WEIGHT = 0.8, 0.10, 0.25      # старые оценки, с которыми модель вслепую спорит сильнее всего: какие,
 #                                не больше какой доли и сколько весят, пока вы их не перепроверили. На тех же 14 людях точность на
 #                                новых фото +0,2 пункта без случайных нажатий, +0,5 при 6% таких нажатий, +1,0 при 12%
+SUPER_AHEAD = 10                 # столько следующих фото подхода страница держит уже загруженными
+SUPER_QUIET = 15.0               # поправка баллов ждёт, пока вы столько секунд не отвечаете: иначе она тормозит сами ответы
 SUPER_DEEP, SUPER_REST = 120, 3 * 3600      # после стольких ответов и через столько времени учиться целиком, а не быстро
 PAGE_OLD, PAGE_KEEP = 600, 3 * 86400      # сохранённая страница сайта: после скольких секунд обновлять в фоне; до какого возраста показывать сразу
 SITE_WAIT = 10.0                # сколько ждать страницу сайта, которую вы открыли
@@ -5626,7 +5629,7 @@ def cached_jpeg(cache_dir, path, size=1000):
     data = jpeg(path, size)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        part = target.with_suffix(".part")
+        part = target.with_suffix(f".{threading.get_ident()}.part")      # одно фото могут готовить сразу двое
         part.write_bytes(data)
         os.replace(part, target)
         _THUMB_WRITES[0] += 1
@@ -6478,7 +6481,7 @@ h3{font-size:14px;font-weight:600;color:var(--mute);margin:18px 2px 8px}.meter{b
 .say{margin:0;color:#ded6c9;font-size:14px;line-height:1.35}.say[data-mark=good]{color:var(--leaf)}.say[data-mark=weak],.say[data-mark=dry],.say[data-mark=new]{color:var(--lamp)}.say[data-mark=bad]{color:#e59a8f}
 .lnk{display:grid;grid-template-columns:20px minmax(0,1fr) 44px;gap:10px;align-items:center;padding:4px 0}.lnk span{overflow-wrap:anywhere;font-size:14px}.lnk small{display:block}.lnk button{min-height:44px;padding:0;background:none;border:0;color:var(--mute)}.st .tabs{flex-wrap:wrap;overflow:visible;margin:4px 0 10px}#st_tips p{color:#ded6c9}
 .tabs:empty{display:none}.tabs button.sel{background:#2f4a35}
-#wgrid.alone #w_refs{display:none}#wgrid.alone #w_now{height:60vh}#grid .g div.mid{border-color:#f0a63a}#grid .g div.mid::after{content:"👌";position:absolute;right:6px;top:4px;font-size:22px}
+#wgrid.alone #w_refs{display:none}#wgrid.alone #w_now{height:60vh;height:max(38vh,calc(100dvh - 322px))}#wgrid.alone #w_info{min-height:4.5em;line-height:1.5}#grid .g div.mid{border-color:#f0a63a}#grid .g div.mid::after{content:"👌";position:absolute;right:6px;top:4px;font-size:22px}
 #wgrid.over img,#wgrid.over #w_refs,#wgrid.over [data-w]{display:none}#wgrid.over #w_info{font-size:18px;line-height:1.5;color:#f4efe6!important;margin:24px 8px!important}#w_now{width:100%;height:42vh;object-fit:contain}#w_refs{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:6px 0}
 #w_refs div{position:relative}#w_refs img{width:100%;height:22vh;object-fit:contain}#w_refs i{position:absolute;left:4px;top:4px;background:#1a1917cc;border-radius:8px;padding:2px 6px;font-style:normal;font-size:13px}
 #k_cells div:not(.on){opacity:.45}#kgrid .g div.on::after{content:"🗑"!important}
@@ -6649,7 +6652,7 @@ h3{font-size:14px;font-weight:600;color:var(--mute);margin:18px 2px 8px}.meter{b
 <div class="bar"><button id="f_more" class="yes" style="grid-column:1/3;display:none"></button><button id="f_save" class="yes" style="grid-column:1/3;display:none">💾 Сохранить топ в папку (кроме 👎)</button><button id="f_rest" class="yes" style="grid-column:1/3;display:none">👍 Остальные на экране хорошие</button><select id="f_kind" class="sin"><option value="top">🏆 Топ-48</option><option value="doubt">🎯 Спорные: учат сильнее всего</option><option value="live">📥 Качается сейчас</option><option value="">🆕 Новые удачные</option><option value="low">🔍 Пропущенный топ: 1–5 баллов</option><option value="picked">🏆 Последний отбор</option><option value="auto">📁 Папка автопилота</option><option value="topdir">📁 Папка «Топ»</option><option value="swept">🗑 Отсев: что убрал сам</option><option value="mine">✏️ Мои оценки: исправить</option></select><button id="f_close">✖ Закрыть</button></div></div>
 <div id="dgrid" class="gridbox"><div id="d_info" style="color:#b3aa9c;margin:4px 2px"></div><div class="g" id="d_cells"></div>
 <div class="bar"><button id="d_close" style="grid-column:1/3">✖ Закрыть</button></div></div>
-<div id="wgrid" class="gridbox"><div id="w_info" style="color:#b3aa9c;margin:4px 2px"></div>
+<div id="wgrid" class="gridbox"><div class="meter" id="w_bar" style="margin:2px 2px 8px" hidden><div></div></div><div id="w_info" style="color:#b3aa9c;margin:4px 2px"></div>
 <img id="w_now" alt="Новое фото"><div id="w_refs"><div><img id="w_like" alt="Ваш лайк"><i id="w_likes"></i></div><div><img id="w_bad" alt="Ваш дизлайк"><i id="w_bads"></i></div></div>
 <div class="bar"><button data-w="wow" class="yes">🔥 Лучше лайка</button><button data-w="like" class="yes">👍 Как лайк</button>
 <button data-w="mid">👌 Между ними</button><button data-w="bad">👎 Как дизлайк</button>
@@ -6786,7 +6789,7 @@ async function trainerGo(){if(trainerBusy||$('tab_train').hidden||document.hidde
  try{const r=await api('/trainer',{}),all=r.steps||[],u=r.super,first=u?null:all.find(x=>!x.done),must=all.filter(x=>x.must&&!x.done&&x!==first),rest=all.filter(x=>x!==first&&!must.includes(x));
   put('g_title',u?'Супер-обучение':first?first.title:'На сегодня план выполнен');put('g_text',u?u.text:first?first.text:'Дальше модель справится сама.');put('g_mark',u?u.mark:'');
   const go=$('g_go');go.hidden=!u&&!first;if(u||first)put('g_go',u?u.button:first.button);go.dataset.open=u?'g_super':first?first.open:'';
-  $('g_goal').hidden=!u;if(u){put('g_about',u.about);$('g_meters').replaceChildren(...(u.meters||[]).map(meterRow))}
+  $('g_goal').hidden=!u;if(u){put('g_about',u.about);$('g_meters').replaceChildren(...(u.meters||[]).map(meterRow));if(!superWarm){superWarm=superAsk=true;superSend()}}      // первые фото грузятся ещё до нажатия
   const item=x=>{const b=document.createElement('button'),t=document.createElement('b'),n=document.createElement('small');b.className='item'+(x.done?' did':'');t.textContent=x.title;
    n.textContent=(x.goal?'Сегодня '+x.did+' из '+x.goal+'. ':'')+x.text;b.append(t,n);b.onclick=()=>$(x.open).click();return b};
   $('g_must').replaceChildren(...must.map(item));$('g_need').hidden=!must.length;$('g_steps').replaceChildren(...rest.map(item));$('g_plan').hidden=!rest.length;
@@ -6796,7 +6799,7 @@ async function trainerGo(){if(trainerBusy||$('tab_train').hidden||document.hidde
 $('g_go').onclick=()=>$($('g_go').dataset.open).click();
 setInterval(()=>{if(![...document.querySelectorAll('.gridbox')].some(g=>g.style.display==='block'))trainerGo()},6000);
 async function poll(){
- if(document.hidden){setTimeout(poll,4000);return}        // экран не смотрят: телефон не дёргаем
+ if(document.hidden||superOn){setTimeout(poll,4000);return}        // экран не смотрят или отвечают подряд: телефон не дёргаем
  if(!statusBusy){statusBusy=true;
   try{const d=await api('/status',{tags_rev:tagsRev});if(d.tags){renderTags(d.tags)}if(typeof d.tags_rev==='number')tagsRev=d.tags_rev;
    put('h_state',d.harvest&&d.harvest.text||'');homeShow(d);
@@ -7003,18 +7006,54 @@ function siteLook(links){findCur='';$('v_find').style.display='none';
 $('v_next').onclick=siteMore;
 $('v_back').onclick=()=>{if(siteBusy&&siteCur){siteRun++;siteBusy=false;$('v_info').textContent=siteSaid;return}if(!siteStack.length)return;siteRun++;siteBusy=false;const o=siteStack.pop();siteCur=o.cur;siteSrc=o.src;siteEnd=o.end;
  $('v_cells').replaceChildren(...o.cells);$('v_tags').replaceChildren(...o.tags);$('v_info').textContent=o.info;favDraw();siteFoot();$('sgrid').scrollTop=o.top};
-let versusId=0,versusBusy=false,lessonOn=false,mirrorOn=false,superOn=false,superNext=[];
+let versusId=0,versusBusy=false,lessonOn=false,mirrorOn=false,superOn=false;
 const wNames=[{wow:'🔥 Лучше лайка',like:'👍 Как лайк',mid:'👌 Между ними',bad:'👎 Как дизлайк'},{wow:'🔥 Супер',like:'👍 Нравится',mid:'👌 Средне',bad:'👎 Не нравится'}];
 async function versusGo(answer){if(versusBusy)return;versusBusy=true;const url=id=>'/img?t='+T+'&id='+id;
- if(superOn&&answer&&answer!=='undo'&&superNext.length)$('w_now').src=url(superNext[0]);      // следующее фото уже загружено: показываем, не дожидаясь записи
- try{const r=await api(superOn?'/super':mirrorOn?'/mirror':'/versus',{answer,id:versusId,lesson:lessonOn});versusId=r.now?r.now.id:0;superNext=r.next||[];superNext.forEach(id=>{new Image().src=url(id)});$('w_more').hidden=!r.more;
+ try{const r=await api(mirrorOn?'/mirror':'/versus',{answer,id:versusId,lesson:lessonOn});versusId=r.now?r.now.id:0;$('w_more').hidden=!r.more;
   for(const n of ['now','like','bad']){const im=$('w_'+n),to=r[n]&&url(r[n].id)+(n==='now'?'':'&s=360');if(!to)im.removeAttribute('src');else if(im.getAttribute('src')!==to)im.src=to}
   const pc=x=>x&&x.same!==null?' · похоже на '+x.same+'%':'';$('w_likes').textContent=r.now?'👍 ваш лайк'+pc(r.like):'';$('w_bads').textContent=r.now?'👎 ваш дизлайк'+pc(r.bad):'';
   $('wgrid').classList.toggle('over',!r.now);document.querySelectorAll('[data-w]').forEach(b=>{b.disabled=!r.now});$('w_info').textContent=r.msg||('На что больше похоже по вкусу фото сверху?'+(r.score===null?'':' Модель даёт ему '+r.score+' из 10.'));$('w_undo').disabled=!r.undo;$('wgrid').scrollTop=0}
  catch(e){$('w_info').textContent='Ошибка связи. Нажмите ещё раз.'}finally{versusBusy=false}}
-for(const [n,on,self,most] of [['w_open',false,false],['l_open',true,false],['y_open',false,true],['g_super',false,true,true]])$(n).onclick=()=>{lessonOn=on;mirrorOn=self;superOn=!!most;superNext=[];versusId=0;$('wgrid').classList.toggle('alone',self);
- for(const k in wNames[0])document.querySelector('[data-w='+k+']').textContent=wNames[+self][k];$('w_now').removeAttribute('src');$('w_info').textContent='Готовлю фото…';$('wgrid').style.display='block';versusGo('')};$('w_more').onclick=()=>versusGo('');$('w_close').onclick=()=>{$('wgrid').style.display='none';details()};
-document.querySelectorAll('[data-w]').forEach(b=>{b.onclick=()=>versusGo(b.dataset.w)});
+// «Супер-обучение»: следующие фото уже загружены, ответ показывает новое сразу, а в панель уходит вдогонку
+let superLine=[],superOut=[],superPast=[],superCur=null,superAt={done:0,total:0},superNote='',superWhy='',superSending=false,superAsk=false,superWarm=false,superLoads=0,superShown=0,superLeft=0,superLost='',superN=0;
+const superGone=new Set(),superPics=new Map(),superTag=Date.now().toString(36)+Math.random().toString(36).slice(2,8),superWait=ms=>new Promise(z=>setTimeout(z,ms));
+function superLoad(){while(superLoads<3){const x=superLine.find(x=>!superPics.has(x.id));if(!x)return;superPics.set(x.id,{});superLoads++;superFetch(x).finally(()=>{superLoads--;superLoad();superShow()})}}
+async function superFetch(x){let r;try{r=await fetch('/img?t='+T+'&id='+x.id)}catch(e){r=null}
+ if(!r||!r.ok&&r.status!==404&&r.status!==415){await superWait(1200);superPics.delete(x.id);return}
+ if(r.ok){const im=new Image(),url=URL.createObjectURL(await r.blob());if(await new Promise(z=>{im.onload=()=>z(true);im.onerror=()=>z(false);im.src=url})){superPics.set(x.id,{url,im});return}URL.revokeObjectURL(url)}
+ superLine=superLine.filter(y=>y.id!==x.id);superGone.add(x.id);superPut(x.id,'skip')}      // файл не открывается: дальше без него
+function superPut(id,answer){superOut.push({key:superTag+(++superN),id,answer});superSend()}
+function superShow(){if(!superOn)return;
+ if(!superCur){const x=superLine.find(x=>(superPics.get(x.id)||{}).url);
+  if(x){superCur=x;superLine=superLine.filter(y=>y.id!==x.id);superShown=Date.now();$('wgrid').scrollTop=0}}
+ const url=superCur&&superPics.get(superCur.id).url,im=$('w_now');if(!url)im.removeAttribute('src');else if(im.getAttribute('src')!==url)im.src=url;
+ const total=superAt.total||1,n=Math.max(0,superOut.reduce((n,a)=>n+(a.answer==='undo'?-1:a.answer==='skip'?0:1),superAt.done))%total,none=!superCur&&!superLine.length&&!!superWhy;
+ $('w_bar').firstChild.style.width=100*n/total+'%';$('wgrid').classList.toggle('over',none);$('w_more').hidden=!none;$('w_undo').disabled=!superPast.length;
+ $('w_info').textContent=superLost?superLost+' Ответов ждёт записи: '+superOut.length+', отправлю сама.':none?(superNote.startsWith('🏁')?superNote+' ':'')+superWhy:!superCur?'Загружаю фото…':(n+1)+' из '+total+'. '+(superCur.old?'Ваша старая оценка, модель с ней спорит. Как вам сейчас? ':'')+superNote}
+function superTake(r){superWhy=r.msg||'';superAt={done:r.done,total:r.total};if(r.over){superNote=r.over;superLeft=3}else if(r.note&&!superLeft)superNote=r.note;      // итог подхода виден ещё три фото
+ const ids=new Set(r.line.map(x=>x.id));if(superCur&&!ids.has(superCur.id)&&!superOut.length)superCur=null;      // панель перезапускали
+ superLine=r.line.filter(x=>!superGone.has(x.id)&&!(superCur&&x.id===superCur.id));
+ const keep=new Set([...superLine,...superPast,...(superCur?[superCur]:[])].map(x=>x.id));
+ for(const [id,pic] of superPics)if(pic.url&&!keep.has(id)){URL.revokeObjectURL(pic.url);superPics.delete(id)}
+ superLoad();superShow()}
+async function superSend(){if(superSending)return;superSending=true;
+ try{while(superOut.length||superAsk){superAsk=false;const part=superOut.slice(0,20);part.forEach(a=>{a.sent=true});
+  try{const r=await api('/super',{answers:part.map(a=>({key:a.key,id:a.id,answer:a.answer}))});if(!r.line)throw Error(r.msg);superLost='';superOut.splice(0,part.length);superTake(r)}
+  catch(e){superLost=String(e.message||'').startsWith('Ошибка')?e.message+'.':'Нет связи с Termux.';superShow();await superWait(1500);superAsk=superOn}}}finally{superSending=false}}
+function superAnswer(answer){
+ if(answer==='undo'){const last=superPast.pop();if(!last)return;if(superCur)superLine.unshift(superCur);superCur=last;superGone.delete(last.id);superShown=Date.now();superNote='Отменено, ответьте ещё раз.';
+  const end=superOut[superOut.length-1];if(end&&!end.sent&&end.id===last.id)superOut.pop();else superPut(0,'undo');superShow();return}
+ if(!superCur||Date.now()-superShown<300)return;      // второе нажатие подряд не должно оценить фото, которого вы ещё не видели
+ const x=superCur;superCur=null;superGone.add(x.id);if(answer!=='skip'){superPast=[...superPast,x].slice(-10);if(superLeft)superLeft--}
+ superPut(x.id,answer);superShow()}
+// ответы, которые не успели уйти до закрытия страницы
+addEventListener('pagehide',()=>{if(superOut.length&&navigator.sendBeacon)navigator.sendBeacon('/super?t='+T,JSON.stringify({answers:superOut.map(a=>({key:a.key,id:a.id,answer:a.answer}))}))});
+for(const [n,on,self,most] of [['w_open',false,false],['l_open',true,false],['y_open',false,true],['g_super',false,true,true]])$(n).onclick=()=>{lessonOn=on;mirrorOn=self&&!most;superOn=!!most;versusId=0;$('wgrid').classList.toggle('alone',self);
+ for(const k in wNames[0])document.querySelector('[data-w='+k+']').textContent=wNames[+self][k];$('w_now').removeAttribute('src');$('w_info').textContent='Готовлю фото…';$('w_bar').hidden=!most;superLeft=0;$('wgrid').style.display='block';
+ if(!most){versusGo('');return}
+ document.querySelectorAll('[data-w]').forEach(b=>{b.disabled=false});superNote='';superShown=Date.now();superAsk=true;if(superAt.total)superShow();superSend()};
+$('w_more').onclick=()=>{if(superOn){superWhy='';superAsk=true;superShow();superSend()}else versusGo('')};$('w_close').onclick=()=>{superOn=false;$('wgrid').style.display='none';details()};
+document.querySelectorAll('[data-w]').forEach(b=>{b.onclick=()=>superOn?superAnswer(b.dataset.w):versusGo(b.dataset.w)});
 let sweepBusy=false;
 function sweepLabel(){const n=document.querySelectorAll('#k_cells div.on').length;$('k_go').textContent=n?'🧹 Убрать отмеченные: '+n:document.querySelector('#k_cells div')?'➡ Оставить эти, дальше':'🔄 Проверить ещё раз'}
 let sweepNext=false;
@@ -7341,7 +7380,8 @@ class Panel:
         self._site_table, self._sites_before = (0.0, 0.0, None, None), None      # страница «Сайты»
         self.fast_left, self.fast_asked, self.fast_tried, self.fast_seen = None, False, False, 0.0
         self._tag_cache = None
-        self.grid_items, self.grid_serial, self.grid_done = {}, 1000000, []
+        # номера фото на экранах не повторяются и после перезапуска: ответ со старой страницы не попадёт на чужое фото
+        self.grid_items, self.grid_serial, self.grid_done = {}, int(time.time() * 1000), []
         self.smart_on, self.smart_note = bool(app.store.get("smart_on", False)), ""
         self.harvest_missed()
         state = self.smart_get()
@@ -7370,7 +7410,9 @@ class Panel:
         self.light = False                        # ответ кнопке без тяжёлых подробностей
         self.check_items = {}                 # сетка «Перепроверить мои оценки»
         self.mirror, self.mirror_queue = {}, []     # «Проверить себя»
-        self.super, self.super_queue, self.super_model, self.super_skip = {}, [], None, set()     # «Супер-обучение»
+        # «Супер-обучение»: лента фото, те из них, что уже на странице, последние ответы для «Отменить», записанные ответы
+        self.super_line, self.super, self.super_past, self.super_keys = [], {}, [], collections.deque(maxlen=400)
+        self.super_model, self.super_skip, self.super_dry, self.super_eyes = None, set(), None, None
         try:
             self.tag_info()                          # поправки за теги (если они проверены) — до первых прогнозов
         except Exception:
@@ -7585,6 +7627,15 @@ class Panel:
         """Поставлена оценка: через две секунды похожие фото получат поправку. Серия оценок считается один раз."""
         if self.model and self.scores and not self.learn_timer:
             self.learn_timer = threading.Timer(2.0, self.learn_now)
+            self.learn_timer.daemon = True
+            self.learn_timer.start()
+
+    def learn_quiet(self):
+        """То же в «Супер-обучении», где ответы идут подряд: поправка подождёт паузы."""
+        if self.model and self.scores:
+            if self.learn_timer:
+                self.learn_timer.cancel()
+            self.learn_timer = threading.Timer(SUPER_QUIET, self.learn_now)
             self.learn_timer.daemon = True
             self.learn_timer.start()
 
@@ -10006,7 +10057,7 @@ class Panel:
     def super_checks(self, count):
         """Ваши старые оценки, с которыми модель спорит сильнее всего."""
         store, out = self.app.store, []
-        sure = set(store.get("confirmed") or []) | self.super_skip
+        sure = set(store.get("confirmed") or []) | self.super_skip | {item.get("hash") for item in self.super_line}
         for hsh in store.get("suspects") or []:
             if len(out) >= count:
                 break
@@ -10032,17 +10083,24 @@ class Panel:
         return plan
 
     def super_fill(self, plan, rows):
-        """Остаток подхода вперемешку. Чего не хватило, добираю лучшими, потом спорными."""
-        left = {kind: max(0, count - sum(r[0] == kind for r in rows)) for kind, count in plan.items()}
+        """Дополнить ленту: остаток подхода или, если он уже в ней, следующий, вперемешку. Чего не хватило, добираю лучшими, потом спорными."""
+        have, total = [r[0] for r in rows] + [item["kind"] for item in self.super_line], sum(plan.values())
+        rounds = len(have) // total + 1
+        left = {kind: max(0, rounds * count - have.count(kind)) for kind, count in plan.items()}
         made = self.ready_for({})
         if made:
             made["used"] = True
             pools = {"new": made["versus"][0], "top": made["versus"][1], "doubt": made["doubt"], "low": made["low"]}
             pools = {kind: self.ready_items(pool) for kind, pool in pools.items()}
+        elif self.later and self.super_line:      # готовые списки сейчас досчитает фоновый поток, а показать пока есть что
+            return
         else:
-            fresh, best = self.versus_pools(left["new"], sum(left.values()), True)
+            fresh, best = self.versus_pools(left["new"], total, True)
             pools = {"new": fresh, "top": best, "doubt": self.top_items(True), "low": self.missed_pool(left["low"])}
         blocked, taken = blocked_keys(self.app.store), HashIndex(base=self.rated_index())
+        for item in self.super_line:
+            if item["kind"] != "check":
+                taken.add(item["dhash"])
 
         def take(kind, count):
             out = []
@@ -10050,16 +10108,51 @@ class Panel:
                 item = pools[kind].pop(0)
                 if item["key"] not in blocked and not taken.near(item["dhash"]) and Path(item["path"]).is_file():
                     taken.add(item["dhash"])
-                    out.append({**item, "kind": kind})
+                    out.append({**{name: value for name, value in item.items() if name != "id"}, "kind": kind})
             return out
         parts = [self.super_checks(left["check"])] + [take(kind, left[kind]) for kind in ("new", "low", "doubt", "top")]
-        short = sum(left.values()) - sum(map(len, parts))
+        short = rounds * total - len(have) - sum(map(len, parts))
         for kind in ("top", "doubt"):
             more = take(kind, short)
             parts.append(more)
             short -= len(more)
         mixed = [((n + 0.5) / len(part), at, item) for at, part in enumerate(parts) for n, item in enumerate(part)]
-        self.super_queue, self.super_model = [item for _place, _at, item in sorted(mixed, key=lambda row: row[:2])], self.model
+        self.super_line += [item for _place, _at, item in sorted(mixed, key=lambda row: row[:2])]
+        self.super_dry = None if mixed else made
+
+    def super_show(self, state):
+        """Следующие фото для страницы: [{id, old}]. То, что уже у неё, не меняется, даже если модель за это время переучилась."""
+        if self.super_model is not self.model:    # остаток ленты выбирает новая модель
+            self.super_line, self.super_model = [item for item in self.super_line if "id" in item], self.model
+        size = -1
+        while True:
+            line = []
+            for item in self.super_line[:3 * SUPER_AHEAD]:
+                if len(line) < SUPER_AHEAD and Path(item["path"]).is_file():
+                    line.append(item)
+                elif len(line) < SUPER_AHEAD:
+                    self.super_line = [other for other in self.super_line if other is not item]
+            if len(self.super_line) >= 2 * SUPER_AHEAD or len(self.super_line) == size or line and self.super_dry and self.super_dry is self.ready:
+                break                             # хватает или больше взять неоткуда
+            size = len(self.super_line)
+            self.super_fill(state["plan"], state.get("rows") or [])
+        for item in line:
+            if "id" not in item:
+                self.grid_serial += 1
+                item["id"] = self.grid_serial
+        self.super = {item["id"]: item for item in self.super_past + line}
+        if self.later and not (self.super_eyes and self.super_eyes.is_alive()):
+            self.super_eyes = threading.Thread(target=self.super_thumbs, daemon=True)
+            self.super_eyes.start()
+        return [{"id": item["id"], "old": item["kind"] == "check"} for item in line]
+
+    def super_thumbs(self):
+        """Заготовить показ фото ленты заранее: старые снимки большие, на телефоне открыть такой это до секунды."""
+        cache = self.app.db_path.parent / "thumbs"
+        for item in list(self.super_line):
+            with contextlib.suppress(Exception):      # не открылось: страница сама перейдёт к следующему
+                if not thumb_file(cache, item["path"], 1000).exists():
+                    cached_jpeg(cache, item["path"], 1000)
 
     def super_take(self, now, answer, state):
         """Записать ответ. Возвращает, что сказать о прошлом фото."""
@@ -10080,8 +10173,8 @@ class Panel:
             now["_prior"] = prior_ratings(db, now)
             add_rating(store, now, now["path"], score, self.session, now["score"], "manual")
             self.rated += 1
-            rule = sure_rule(store, self.model)
-            if now["kind"] == "top" and rule and now["score"] >= rule["score"]:
+            rule = sure_rule(store, self.model) if now["kind"] == "top" else None
+            if rule and now["score"] >= rule["score"]:
                 sure_note(store, [f"{now['dhash']:016x}"])
             right = hit == (now["score"] >= self.fresh_line())
             note = (f"Прошлое: модель дала {guess:.1f}, " + ("угадала ✅" if right else "ошиблась ❌, запомнит.") if now["kind"] in ("top", "low") else
@@ -10089,7 +10182,7 @@ class Panel:
         state["rows"] = (state.get("rows") or []) + [[now["kind"], guess, score, bool(hit)]]
         store.put("super", state)
         self.dirty = True
-        self.learn_soon()
+        self.learn_quiet()
         return note
 
     def super_undo(self, last, state):
@@ -10107,53 +10200,54 @@ class Panel:
         store.put("super", state)
 
     def super_step(self, data):
-        """Следующее фото подхода. Ответы сохраняются сразу: закрыли на середине, продолжите с того же места."""
+        """Лента «Супер-обучения»: записать присланные ответы и отдать следующие фото.
+
+        Страница показывает заранее загруженное, а ответы шлёт вдогонку, поэтому вы панель не ждёте. key: номер ответа,
+        по нему повтор после обрыва связи не запишется дважды. Закрыли на середине, продолжите с того же места."""
         stop = self.lesson_wait()
         if stop:
-            return {"msg": stop}
-        store, answer, msg = self.app.store, data.get("answer"), ""
-        state, now, last = store.get("super") or {}, self.super.get("now"), self.super.get("last")
-        current = now is not None and data.get("id") == now["id"]
-        if current and answer in self.VERSUS:
-            msg, last, now = self.super_take(now, answer, state), now, None
-        elif current and answer == "skip":
-            if now["kind"] == "check":
-                self.super_skip.add(now["hash"])
+            return {"msg": stop, "line": [], "done": 0, "total": 0}
+        store, note, over, lost = self.app.store, "", "", 0
+
+        def read():
+            state = store.get("super") or {}
+            if not state.get("rows") or not state.get("plan"):
+                state["plan"] = self.super_plan(state.get("past") or [])
+            return state
+        state = read()
+        for act in data.get("answers") or []:
+            answer, item = act.get("answer"), self.super.get(act.get("id"))
+            if act.get("key") in self.super_keys:
+                continue
+            if answer == "undo":
+                if self.super_past:
+                    last = self.super_past[-1]
+                    self.super_undo(last, state)
+                    self.super_line, self.super_past = [last] + self.super_line, self.super_past[:-1]
+                    note = "Отменено, ответьте ещё раз."
+            elif item is None or not any(item is other for other in self.super_line):
+                lost += 1                         # панель перезапустили: этого фото у неё на экране нет
             else:
-                remember_shown(store, now)
-            now = None
-        elif answer == "undo" and last:
-            self.super_undo(last, state)
-            self.super_queue[:0] = [last] + ([now] if now else [])
-            msg, last, now = "Отменено, ответьте ещё раз.", None, None
-        rows, plan = state.get("rows") or [], state.get("plan") if state.get("rows") else None
-        if not plan:
-            plan = state["plan"] = self.super_plan(state.get("past") or [])
-            self.super_queue = self.super_queue if answer else []
-        total = sum(plan.values())
-        if now:                                   # открыли заново или нажали дважды: то же фото
-            self.super_queue.insert(0, now)
-        if len(rows) >= total:
-            return {"msg": self.super_finish(state), "more": True}
-        ready = lambda: next((n for n, i in enumerate(self.super_queue) if Path(i["path"]).is_file()), None)
-        if ready() is None or self.super_model is not self.model and not now and answer != "undo":
-            self.super_fill(plan, rows)           # модель переучилась: остаток подхода выбирает уже новая
-        at = ready()
-        if at is None:
-            return {"msg": self.super_finish(state) if rows else
-                    "Новых фото пока нет, а спорные старые оценки кончились. Отметьте сайты и нажмите «Качать отмеченные»."}
-        now, self.super_queue = self.super_queue[at], self.super_queue[at + 1:]
-        self.super = {"now": now, **({"last": last} if last else {})}
-        for item in [now] + self.super_queue[:2]:
-            if "id" not in item:
-                self.grid_serial += 1
-                item["id"] = self.grid_serial
-            self.super[item["id"]] = item
-        if len(rows) == 0 and not state.get("rows"):
-            store.put("super", state)
-        label = "Ваша старая оценка, модель с ней спорит. Как вам это фото сейчас? " if now["kind"] == "check" else ""
-        return {"score": None, "now": {"id": now["id"]}, "next": [i["id"] for i in self.super_queue[:2]], "undo": bool(last),
-                "msg": f"{len(rows) + 1} из {total}. {label}{msg}".strip()}
+                if answer in self.VERSUS:
+                    note = self.super_take(item, answer, state)
+                    self.super_past = (self.super_past + [item])[-10:]
+                elif item["kind"] == "check":
+                    self.super_skip.add(item["hash"])
+                else:
+                    remember_shown(store, item)
+                self.super_line = [other for other in self.super_line if other is not item]
+            self.super_keys.append(act.get("key"))      # только теперь: после сбоя страница пришлёт этот ответ снова
+            if len(state.get("rows") or []) >= sum(state["plan"].values()):
+                over, state = self.super_finish(state), read()
+        line, rows, msg = self.super_show(state), state.get("rows") or [], ""
+        if not line:
+            if rows:
+                over, state, rows = self.super_finish(state), read(), []
+            msg = ("Новых фото пока нет, а спорные старые оценки кончились. Отметьте сайты и нажмите «Качать отмеченные» "
+                   "или «Включить» на главной.")
+        if lost:
+            note = f"Панель перезапускалась, ответов не записано: {lost}. Эти фото ещё вернутся."
+        return {"line": line, "done": len(rows), "total": sum(state["plan"].values()), "note": note, "over": over, "msg": msg}
 
     def super_finish(self, state):
         """Подход окончен: записать итог и сразу учиться."""
@@ -10162,22 +10256,19 @@ class Panel:
         done = {"ts": now, "n": len(rows), **{kind: [sum(r[3] for r in rows if r[0] == kind), sum(r[0] == kind for r in rows)]
                                                  for kind in SUPER if any(r[0] == kind for r in rows)}}
         store.put("super", {"past": (past + [done])[-300:]})
-        self.super, self.super_queue = {}, []
         full = self._last_full_ts()
         fresh = store.db.execute("SELECT COUNT(*) FROM ratings WHERE ts>?", (full,)).fetchone()[0]
         deep = (fresh >= SUPER_DEEP and now - full >= SUPER_REST or not self.super_checks(1) and now - full >= 3600
                 or not store.get("progress") and now - full >= 1800)      # шкале нужна основа из полного обучения
         waits = self.start("train" if deep else "train-quick", hand=True)
-        text = [f"🏁 Подход окончен, ответов: {len(rows)}."]
-        fixed, asked = done.get("check", [0, 0])
+        midnight = time.mktime((*time.localtime(now)[:3], 0, 0, 0, 0, 0, -1))
+        text, (fixed, asked) = [], done.get("check", [0, 0])
         if asked:
-            text.append(f"Старых оценок перепроверено {asked}, исправлено {fixed}.")
+            text.append(f"старых оценок исправлено {fixed} из {asked}")
         if "top" in done:
-            text.append(f"Из выбранных моделью вам понравились {done['top'][0]} из {done['top'][1]}.")
-        if "low" in done:
-            text.append(f"Среди тех, кому она дала мало, хороших {done['low'][0]} из {done['low'][1]}.")
-        text.append(("Обучение начнётся после текущей задачи." if waits else "Модель уже учится на ваших ответах"
-                     + (", на этот раз целиком." if deep else ".")) + " Шкала «До 95%» обновится следом. Ждать не нужно, можно сразу следующий подход.")
+            text.append(f"из лучших понравились {done['top'][0]} из {done['top'][1]}")
+        text = [f"🏁 Подход {sum(p['ts'] >= midnight for p in past) + 1}: {', '.join(text) or f'ответов {len(rows)}'}.",
+                "Учёба начнётся после текущей задачи." if waits else "Учусь на ответах" + (", на этот раз целиком." if deep else ".")]
         return " ".join(text)
 
     def super_info(self, now, suspects):
@@ -10190,9 +10281,9 @@ class Panel:
         total, checks = sum(plan.values()), min(plan["check"], suspects + sum(r[0] == "check" for r in rows))
         answers = sum(p["n"] for p in today) + len(rows)
         fixed = sum((p.get("check") or [0])[0] for p in today) + sum(r[3] for r in rows if r[0] == "check")
-        text = (f"{total} фото подряд на одном экране, остальное делаю сама. " + (
-            f"Внутри {checks} ваших старых оценок, с которыми модель спорит: исправить их полезнее, чем оценить столько же новых. Ещё " if checks else "Внутри ")
-            + "лучшие находки, пропущенный топ и сомнения. После каждого подхода модель учится.")
+        text = (f"Фото идут без остановки и без ожидания, модель учится после каждых {total} ответов. " + (
+            f"Старых ваших оценок, с которыми модель спорит, среди них {checks}: исправить их полезнее, чем оценить столько же новых. Ещё " if checks else "Внутри ")
+            + "лучшие находки, пропущенный топ и сомнения.")
         meters, about = self.progress_info(midnight)
         seen = [sum((p.get("top") or [0, 0])[n] for p in past[-5:]) for n in (0, 1)]
         if seen[1] >= 20:

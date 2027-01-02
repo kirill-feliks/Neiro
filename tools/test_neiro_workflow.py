@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import importlib.util
 import io
@@ -4054,6 +4055,12 @@ class SmartModeTests(unittest.TestCase):
         self.app.store.put("suspects", [r[0] for r in rows])
         return rows
 
+    def answer_super(self, *answers):
+        """Ответы со страницы: [(номер фото, ответ)]. Возвращает то же, что получает страница."""
+        self.super_key = getattr(self, "super_key", 0) + len(answers)
+        return self.panel.super_step({"answers": [{"key": f"k{self.super_key - n}", "id": code, "answer": answer}
+                                                  for n, (code, answer) in zip(range(len(answers), 0, -1), answers)]})
+
     def test_super_training_mixes_old_doubts_with_new_photos_and_trains_itself(self):
         store, db, panel = self.app.store, self.app.store.db, self.panel
         panel.start("scores")
@@ -4063,44 +4070,74 @@ class SmartModeTests(unittest.TestCase):
         score = lambda code: db.execute("SELECT score FROM ratings WHERE dhash=?", (code,)).fetchone()[0]
         flip = lambda item: "bad" if item["score"] >= 5.5 else "wow"
         with mock.patch.object(APP, "SUPER", {"check": 2, "top": 3, "low": 0, "doubt": 0, "new": 0}):
-            page, seen, kinds = panel.super_step({}), [], []
-            self.assertIsNone(page["score"])                      # балл модели до ответа скрыт
-            self.assertEqual([panel.super[i]["path"] for i in page["next"]], [i["path"] for i in panel.super_queue[:2]])
+            page, seen, kinds = self.answer_super(), [], []
+            self.assertGreater(len(page["line"]), 5)                  # уже видны и фото следующего подхода
+            self.assertNotIn("score", page["line"][0])                # балл модели до ответа скрыт
+            self.assertTrue(all(Path(panel.super[row["id"]]["path"]).is_file() for row in page["line"]))      # картинки можно грузить заранее
             for n in range(5):
-                now = panel.super["now"]
-                self.assertIn(f"{n + 1} из 5", page["msg"])
-                self.assertEqual("старая оценка" in page["msg"], now["kind"] == "check")
+                row = page["line"][0]
+                now = panel.super[row["id"]]
+                self.assertEqual((page["done"], page["total"], page["over"]), (n, 5, ""))
+                self.assertEqual(row["old"], now["kind"] == "check")
                 self.assertNotIn(now["path"], seen)
                 seen.append(now["path"])
                 kinds.append(now["kind"])
+                ahead = [r["id"] for r in page["line"][1:]]
                 if now["kind"] == "check" and "check" not in kinds[:-1]:
                     was, answer = now["score"], flip(now)
-                    page = panel.super_step({"answer": answer, "id": now["id"]})
+                    page = self.answer_super((row["id"], answer))
                     self.assertEqual(score(now["hash"]), APP.Panel.VERSUS[answer])       # ответ заменил прежнюю оценку
-                    self.assertIn("исправлено", page["msg"])
-                    page = panel.super_step({"answer": "undo", "id": page["now"]["id"]})
-                    self.assertEqual((score(now["hash"]), panel.super["now"]["path"]), (was, now["path"]))
+                    self.assertIn("исправлено", page["note"])
+                    page = self.answer_super((0, "undo"))
+                    self.assertEqual((score(now["hash"]), page["line"][0]["id"], page["done"]), (was, row["id"], n))
                     self.assertNotIn(now["hash"], store.get("confirmed"))
-                    page = panel.super_step({"answer": answer, "id": page["now"]["id"]})
+                    page = self.answer_super((row["id"], answer))
                 elif now["kind"] == "check":
-                    same = panel.recent_mark(now["score"])
-                    page = panel.super_step({"answer": same, "id": now["id"]})
+                    page = self.answer_super((row["id"], panel.recent_mark(now["score"])))
                     self.assertEqual(score(now["hash"]), now["score"])
                 else:
-                    page = panel.super_step({"answer": "like", "id": now["id"]})
+                    page = self.answer_super((row["id"], "like"))
+                self.assertEqual([r["id"] for r in page["line"]][:len(ahead)], ahead)     # то, что страница уже загрузила, не меняется
                 if n == 1:                                        # панель перезапустили посреди подхода
-                    panel.super, panel.super_queue = {}, []
-                    page = panel.super_step({})
+                    gone = page["line"][0]["id"]
+                    panel.super, panel.super_line, panel.super_past = {}, [], []
+                    page = self.answer_super((gone, "like"))
+                    self.assertIn("не записано: 1", page["note"])
+                    self.assertEqual(page["done"], 2)
                 self.assertEqual(self.ran, ["train-quick"] if n == 4 and "train-quick" in self.ran else ["train"] if n == 4 else [])
         self.assertEqual(sorted(kinds), ["check"] * 2 + ["top"] * 3)
-        self.assertNotIn("now", page)
-        self.assertTrue(page["more"])
-        self.assertIn("перепроверено 2, исправлено 1", page["msg"])
-        self.assertIn("понравились 3 из 3", page["msg"])
+        self.assertIn("Подход 1: старых оценок исправлено 1 из 2", page["over"])
+        self.assertIn("понравились 3 из 3", page["over"])
+        self.assertTrue(page["line"] and page["done"] == 0)       # фото идут дальше без остановки
         self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], total + 3)
         self.assertEqual(panel.super_checks(5), [])               # перепроверенное больше не спрашиваем
         done = store.get("super")
         self.assertEqual((done["past"][0]["check"], done["past"][0]["top"], done.get("rows")), ([1, 2], [3, 3], None))
+
+    def test_super_answers_survive_a_lost_reply_and_a_failure(self):
+        store, db, panel = self.app.store, self.app.store.db, self.panel
+        panel.start("scores")
+        store.put("suspects", [])
+        page, total = self.answer_super(), db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
+        one, two, three, four = [row["id"] for row in page["line"][:4]]
+        acts = [{"key": "a", "id": one, "answer": "like"}, {"key": "b", "id": two, "answer": "skip"}, {"key": "c", "id": three, "answer": "bad"}]
+        count = lambda: db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0] - total
+        page = panel.super_step({"answers": acts})                # пачка: человек отвечал быстрее панели
+        self.assertEqual((count(), page["done"], page["line"][0]["id"]), (2, 2, four))
+        page = panel.super_step({"answers": acts + [{"key": "u", "id": 0, "answer": "undo"}]})      # отклик потерялся, страница прислала снова
+        self.assertEqual((count(), page["done"], page["line"][0]["id"]), (1, 1, three))
+        with mock.patch.object(APP, "add_rating", side_effect=sqlite3.OperationalError("locked")), self.assertRaises(sqlite3.OperationalError):
+            panel.super_step({"answers": [{"key": "d", "id": three, "answer": "bad"}]})
+        page = panel.super_step({"answers": [{"key": "d", "id": three, "answer": "bad"}]})          # после сбоя ответ не потерян
+        self.assertEqual((count(), page["done"]), (2, 2))
+        Path(panel.super[four]["path"]).unlink()
+        self.assertNotIn(four, [row["id"] for row in panel.super_step({})["line"]])
+        kept = [row["id"] for row in panel.super_step({})["line"]]
+        panel.model = APP.Model(copy.deepcopy(panel.model.d))      # модель переучилась: на странице всё то же, дальше выбирает новая
+        self.assertEqual([row["id"] for row in panel.super_step({})["line"]], kept)
+        self.assertIs(panel.super_model, panel.model)
+        self.assertGreater(min(kept), 10 ** 12)                   # номера не повторяются после перезапуска панели
+        panel.learn_timer.cancel()
 
     def test_super_training_follows_your_answers(self):
         plan = self.panel.super_plan
