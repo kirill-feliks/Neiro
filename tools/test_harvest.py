@@ -12,6 +12,7 @@ import importlib.util
 import functools
 import io
 import random
+import sys
 import tempfile
 import threading
 import unittest
@@ -895,6 +896,16 @@ class SpeedModeTests(unittest.TestCase):
         self.assertEqual(stats["saved"], 0)
         self.assertTrue(fetcher.slowed)
         self.assertLessEqual(len(calls), 12)
+
+
+@functools.lru_cache(maxsize=None)
+def smooth_red(key, size, red):
+    """Фото с крупными формами красного или синего тона: превью и полный кадр похожи, разные фото нет."""
+    rnd, small = random.Random(key), Image.new("RGB", (9, 12))
+    small.putdata([(rnd.randint(150, 250), rnd.randint(0, 200), rnd.randint(0, 90))[::1 if red else -1] for _ in range(108)])
+    out = io.BytesIO()
+    small.resize((900, 1200), Image.Resampling.BICUBIC).resize(size).save(out, "JPEG", quality=92)
+    return out.getvalue()
 
 
 class RedJudge:
@@ -1885,6 +1896,145 @@ class HelperTests(unittest.TestCase):
         self.assertNotIn("https://example.com/cat", found)
         self.assertIn("https://www.example.com/cat", found)
         self.assertIn("http://example.com/cat", found)
+
+
+class SiteFinderTests(unittest.TestCase):
+    """Искатель новых сайтов: маленький «интернет», где сайты ссылаются друг на друга."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(ROOT))
+        cls.addClassCleanup(sys.path.remove, str(ROOT))
+        import neiro_finder
+        cls.F = neiro_finder
+        local = mock.patch.dict("os.environ", {"NEIRO_TEST_LOCAL": "1"})
+        local.start()
+        cls.addClassCleanup(local.stop)
+        cls.town, cls.hits = {}, []
+        for name in ("mine", "good", "closed", "empty", "unsafe", "mine2", "second", "blue"):
+            cls.town[name] = cls.serve(name)
+
+    @classmethod
+    def serve(cls, name):
+        def photo(key, size):
+            red = name != "blue" and not key.startswith("b")
+            return smooth_red(f"{'mine' if name == 'mine2' else name}{key}", size, red)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                cls.hits.append((name, self.path))
+                kind, body = "text/html", cls.page(name, self.path)
+                if self.path.endswith(".jpg"):
+                    _, size, key = self.path.split("/")
+                    kind, body = "image/jpeg", photo(key, (900, 1200) if size == "f" else (225, 300))
+                if self.path == "/robots.txt":
+                    kind, body = "text/plain", "User-agent: *\nDisallow: " + ("/" if name == "closed" else "/private/")
+                if body is None:
+                    return self.send_error(404)
+                body = body if isinstance(body, bytes) else body.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        cls.addClassCleanup(server.server_close)
+        cls.addClassCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}/"
+
+    @classmethod
+    def page(cls, name, path):
+        grid = lambda mark: "".join(f'<a href="/f/{mark}{i}.jpg"><img src="/t/{mark}{i}.jpg"></a>' for i in range(20))
+        if name == "mine":
+            return {"/": '<a href="/links.html">Our friends</a>' + grid("m"),
+                    "/links.html": f"""<a href="/out.php?url={urllib.parse.quote(cls.town['good'], safe='')}&x=1">Good pictures</a>
+                        <a href="{cls.town['closed']}">c</a><a href="{cls.town['empty']}">e</a><a href="{cls.town['unsafe']}">u</a>
+                        <a href="{cls.town['blue']}">b</a><a href="{cls.town['mine2']}">copy</a><a href="https://www.facebook.com/x">fb</a>
+                        <a href="https://voyeur-pics.example/">v</a>"""}.get(path)
+        if name == "good":
+            return {"/": f'<title>Good &amp; fine</title><a href="/tags/">Tags</a><a href="{cls.town["second"]}">Second</a>' + grid("b"),
+                    "/tags/": '<a href="/tag/red-dresses/">Red dresses (12)</a><a href="/tag/teen/">teen</a><a href="/tag/cars/">Cars</a>',
+                    "/tag/red-dresses/": grid("r"), "/tag/cars/": grid("b"), "/tag/teen/": grid("t")}.get(path)
+        if name == "unsafe":
+            return "<title>Hidden cam archive</title>" + grid("x") if path == "/" else None
+        return ("<p>Привет</p>" if name == "empty" else grid("m")) if path == "/" else None
+
+    def conf(self, folder, **more):
+        (folder / "shots").mkdir(exist_ok=True)
+        key = self.F.harvest.site_key
+        return {"out": str(folder / "found.json"), "shots": str(folder / "shots"), "gate": 6, "look": 8, "limit": 20, "delay": 0, "given": [],
+                "seeds": [self.town["mine"]], "near": {}, "tags": {"red dress": 1.0, "teen": 1.0}, "rates": {key(self.town["mine"]): 0.9},
+                "skip": [key(self.town["mine"])], **more}
+
+    def test_sites_linked_from_yours_are_found_checked_and_ranked(self):
+        F, key = self.F, self.F.harvest.site_key
+        with tempfile.TemporaryDirectory() as tmp:
+            conf, known = self.conf(Path(tmp)), Path(tmp) / "known.txt"
+            own = [F.harvest.gallery_hash(Image.open(io.BytesIO(smooth_red(f"minem{i}.jpg", (900, 1200), True)))) for i in range(20)]
+            known.write_text("\n".join(f"{h:016x}" for h in own), encoding="utf-8")
+            F.harvest.load_known(str(known))
+            self.addCleanup(F.harvest.load_known, None)
+            finder = F.Finder(conf)
+            finder.run(F.harvest.Taste(RedJudge(), 6.0, 0.0))
+            state = json.loads((Path(tmp) / "found.json").read_text(encoding="utf-8"))
+            found = {name: state["checked"].get(key(url)) for name, url in self.town.items()}
+            good = found["good"]
+            self.assertEqual((good["mark"], good["title"], good["from"]), ("ok", "Good & fine", [key(self.town["mine"])]))
+            self.assertEqual([p["name"] for p in good["places"]], ["red dresses"])             # тег по вкусу, а не весь сайт и не «teen»
+            self.assertEqual((good["seen"], good["good"], good["known"], len(good["shots"])), (8, 8, 0, 6))
+            self.assertTrue((Path(tmp) / "shots" / good["shots"][0]).is_file())
+            self.assertEqual(found["second"]["from"], [key(self.town["good"])])                # хороший сайт сам стал источником
+            self.assertEqual(found["blue"]["good"], 0)
+            self.assertEqual(found["mine2"]["known"], found["mine2"]["seen"])                  # те же фото, что уже есть у вас
+            self.assertIn("robots.txt", found["closed"]["text"])
+            self.assertEqual([found[n]["mark"] for n in ("closed", "empty", "unsafe")], ["bad"] * 3)
+            self.assertIn("безопасности", found["unsafe"]["text"])
+            self.assertIsNone(found["mine"])
+            self.assertFalse({"facebook.com", "voyeur-pics.example"} & (state["checked"].keys() | state["queue"].keys()))
+            self.assertEqual({path for name, path in self.hits if name == "closed"}, {"/robots.txt"})
+            self.assertFalse([path for name, path in self.hits if "teen" in path])
+            self.assertTrue(state["live"]["ended"])
+            self.hits.clear()                                                                  # второй раз то же самое не открываем
+            F.Finder(conf).run(None)
+            self.assertEqual(self.hits, [])
+
+    def test_a_given_page_works_even_as_the_only_source_and_without_a_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            finder = self.F.Finder(self.conf(Path(tmp), seeds=[], skip=[], given=[self.town["good"]], tags={}))
+            finder.run(None)
+            row = finder.checked[self.F.harvest.site_key(self.town["good"])]
+            self.assertEqual((row["mark"], row["judged"], row["from"], row["places"][0]["url"]), ("ok", False, ["вы"], self.town["good"]))
+            self.assertIn(self.F.harvest.site_key(self.town["second"]), finder.checked)
+
+    def test_without_internet_the_queue_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            near = {f"s{i}.example": {"url": f"https://s{i}.example/", "from": ["a.example"]} for i in range(30)}
+            finder = self.F.Finder(self.conf(Path(tmp), seeds=[], near=near))
+            with mock.patch.object(self.F.harvest.Fetcher, "allowed", side_effect=ValueError("Адрес не найден: x")):
+                finder.run(None)
+            self.assertEqual((len(finder.queue), finder.checked), (30, {}))
+            self.assertIn("нет интернета", finder.live["note"])
+
+    def test_names_of_sites_and_unsafe_words(self):
+        key, bad = H.site_key, H.UNSAFE.search
+        self.assertEqual([key(u) for u in ("https://www.pics.site.com/x", "http://ann.blogspot.com/", "https://a.site.co.uk/", "http://127.0.0.1:80/", "кривой")],
+                         ["site.com", "ann.blogspot.com", "site.co.uk", "127.0.0.1:80", ""])
+        for word in ("teens", "schoolgirl", "jail bait", "kids-photo", "дети", "leaked", "hidden cam", "скрытая камера", "voyeur"):
+            self.assertTrue(bad(word), word)
+        for word in ("blonde", "red dress", "skidrow", "детали", "атлетика", "babes", "камера"):
+            self.assertFalse(bad(word), word)
+
+    def test_harvest_remembers_the_outside_sites_it_saw(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stats = Path(tmp) / "live.json"
+            for _ in range(2):
+                H.main([self.town["good"], "--max", "1", "--delay", "0", "--root", tmp, "--stats", str(stats), "--allow-local", "--depth", "0"])
+            near = json.loads((Path(tmp) / H.NEAR_SITES).read_text(encoding="utf-8"))
+            self.assertEqual(near, {H.site_key(self.town["second"]): {"url": self.town["second"], "text": "Second", "from": [H.site_key(self.town["good"])]}})
 
 
 class PageViewTests(unittest.TestCase):

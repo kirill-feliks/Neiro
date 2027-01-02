@@ -240,6 +240,42 @@ def _site_of(url: str) -> str:
     return ".".join(urllib.parse.urlsplit(url).netloc.lower().split(":")[0].split(".")[-2:])
 
 
+# Такие сайты и теги не предлагаем никогда: намёк на несовершеннолетних, съёмка без согласия, насилие
+UNSAFE = re.compile(r"teen|young|under-?\s?age|jail-?\s?bait|loli|shota|child|kids?(?![a-z])|preteen|school|girl-?scout|"
+                    r"дет(?:и|ск|ям)|малолет|подрост|школьн|\bюн(?:ая|ые|ых|ой)|несовершеннолет|"
+                    r"leak|hidden-?\s?cam|spy-?\s?cam|voyeur|candid|upskirt|downblouse|creepshot|revenge|stolen|hacked|deepfake|nudif|"
+                    r"undress-?\s?ai|слив|скрыт\w* камер|подгляд|\brape|\bforced|изнасил|насил|incest|инцест|bestial|zoophil|зоофил", re.I)
+# На этих именах у каждого свой сайт: name.blogspot.com, site.co.uk
+MANY_SITES = {"co", "com", "org", "net", "blogspot", "tumblr", "wordpress", "livejournal", "ucoz", "narod"}
+
+
+def site_key(url: str) -> str:
+    """Имя сайта без www и поддоменов: «https://www.pics.site.com/x» → «site.com»."""
+    try:
+        host = urllib.parse.urlsplit(url).netloc.lower().rpartition("@")[2]
+    except ValueError:
+        return ""
+    parts = host.partition(":")[0].split(".")
+    if len(parts) < 2 or all(part.isdigit() for part in parts):
+        return host
+    return ".".join(parts[-3 if len(parts) > 2 and parts[-2] in MANY_SITES else -2:])
+
+
+def outside_links(parser, page_url: str) -> dict[str, tuple[str, str]]:
+    """Ссылки страницы на чужие сайты: {сайт: (адрес, подпись)}. Видит и адрес внутри «/out.php?url=…»."""
+    here, found = site_key(page_url), {}
+    for raw, text in parser.link_items:
+        if "http" not in raw and not raw.startswith("//"):
+            continue
+        link = clean_url(page_url, raw)
+        inner = link and re.search(r"=(https?(?::|%3A)(?:/|%2F){2}[^&]+)", link, re.I)
+        link = clean_url(page_url, urllib.parse.unquote(inner.group(1))) if inner else link
+        site = site_key(link) if link else ""
+        if "." in site and site != here:
+            found.setdefault(site, (link[:300], text[:80]))
+    return found
+
+
 def page_view(html: str, page_url: str, tiles_only: bool = False) -> dict:
     """Превью страницы в порядке сайта. kind: photo — сам кадр, page — ссылка на галерею или страницу фото."""
     parser = TileParser(page_url)
@@ -1428,6 +1464,34 @@ class RunShared:
         self.hashes: set[str] = set()
         self.dhashes, self.known = Near(4), Near(KNOWN_LIMIT)
         self.journals: dict[tuple, list] = {}      # журналы сайтов и папок: читаем один раз на запуск
+        self.away: dict[str, dict] = {}            # чужие сайты, на которые ссылались страницы: их проверит искатель сайтов
+
+    def saw_sites(self, parser, page_url):
+        found, here = outside_links(parser, page_url), site_key(page_url)
+        with self.lock:
+            for site, (url, text) in found.items():
+                if site in self.away or len(self.away) < 2000:
+                    row = self.away.setdefault(site, {"url": url, "text": text, "from": []})
+                    if here not in row["from"]:
+                        row["from"].append(here)
+
+    def keep_sites(self, path: Path):
+        """Дописать увиденные чужие сайты в файл рядом с базой."""
+        with self.lock:
+            if not self.away:
+                return
+            try:
+                known = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                known = {}
+            merged = known if isinstance(known, dict) else {}
+            for site, row in self.away.items():
+                old = merged.pop(site, None) or {"from": []}
+                merged[site] = {**row, "from": list(dict.fromkeys(old["from"] + row["from"]))[-20:]}
+            with contextlib.suppress(OSError):
+                part = path.with_suffix(".part")
+                part.write_text(json.dumps(dict(list(merged.items())[-3000:]), ensure_ascii=False), encoding="utf-8")
+                os.replace(part, path)
 
     def once(self, key, load):
         """Прочитать один раз и отдать всем потокам; остальные ждут первого, а не читают то же самое."""
@@ -1568,6 +1632,7 @@ def list_tags(start_url: str, *, delay=1.0, max_pages=40, allow_local=False, log
 TAG_SEGMENTS = {"tag", "tags", "category", "categories", "cat", "genre", "niche", "topic",
                 "model", "models", "pornstar", "actress", "label", "theme", "style", "keyword"}
 TAG_LINKS = "tag_links.json"
+NEAR_SITES = "sites_near.json"    # чужие сайты, на которые ссылаются ваши
 BORING, BORING_LATER = 6, 8   # столько кадров подряд не понравилось: бросаем галерею (позже — если что-то уже взяли)
 BULK_COVERS = 2              # «съёмки целиком»: сравнить столько обложек и сразу качать
 FIRST_COVERS, COVERS_PER_PICK = 16, 5    # сколько обложек сравнить, прежде чем открывать галереи
@@ -2113,6 +2178,8 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             except Exception:
                 pass
             base = clean_url(page_url, parser.base) if parser.base else page_url
+            if shared is not None:
+                shared.saw_sites(parser, page_url)
             log(f"Страница {stats['pages']}: {page_url}  (скачано {stats['saved']}/{target})")
             saved_before, errors_before = stats["saved"], stats["errors"]
             counted = stats["saved"] + stats["skipped"] + stats["duplicates"]
@@ -2888,9 +2955,15 @@ def main(argv=None) -> int:
     left: set[str] = set()                     # ссылки, которые уже один раз уступили место, ничего не дав
     stop_writer = threading.Event()
 
+    near_file = Path(args.stats).with_name(NEAR_SITES) if args.stats else None
+
     def writer():
+        turn = 0
         while not stop_writer.wait(2.0):
             write_live()
+            turn += 1
+            if turn % 30 == 0:                 # сбор могут остановить в любую минуту
+                shared.keep_sites(near_file)
     if args.stats:
         threading.Thread(target=writer, daemon=True).start()
 
@@ -2973,6 +3046,8 @@ def main(argv=None) -> int:
     stop_writer.set()
     live["done"] = True
     write_live()
+    if near_file:
+        shared.keep_sites(near_file)
     if len(links) > 1:
         print(f"ИТОГО скачано: {total['saved']} фото")
     return 0 if total["saved"] or not total["errors"] else 1

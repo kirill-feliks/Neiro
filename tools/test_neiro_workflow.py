@@ -40,6 +40,7 @@ APP_FILE = ROOT / "curator_ai_pro_v4 (1).py"
 SPEC = importlib.util.spec_from_file_location("neiro_workflow_under_test", APP_FILE)
 APP = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(APP)
+FINDER_EVERY, APP.FINDER_EVERY, APP.FINDER_SOON = APP.FINDER_EVERY, 1e12, 1e12      # в тестах автопилот в интернет за сайтами не ходит
 
 
 # ───────────────────────────── вспомогательное ─────────────────────────────
@@ -3621,16 +3622,18 @@ class InstantPanelTests(unittest.TestCase):
                  "hosts": 2, "links_new": False, "suspects": 0, "own": None, "guess": 0.84, "top10": 0.91, "growth": None}
         steps = lambda **kw: [row["open"] for row in panel.trainer_steps(now, {**facts, **kw}) if not row["done"]]
         self.assertEqual(steps()[0], "l_open")
-        self.assertEqual(steps(repeats=0.48, lessons_today=0)[0], "nav_sites")         # половина фото уже есть
-        self.assertNotIn("nav_sites", steps(repeats=0.48, links_new=True))            # ссылки только что добавили: ждём сбора
+        self.assertEqual(steps(repeats=0.48, lessons_today=0)[0], "find_open")            # половина фото уже есть
+        self.assertNotIn("find_open", steps(repeats=0.48, links_new=True))               # ссылки только что добавили: ждём сбора
         self.assertEqual(steps(low=(0.44, 100))[0], "low_open")                       # модель теряет хорошее
         self.assertNotIn("low_open", steps(low=(0.44, 100), low_today=APP.TRAIN_LOW))  # на сегодня хватит
         self.assertNotIn("l_open", steps(lessons_today=APP.TRAIN_LESSONS))
         self.assertIn("c_open", steps(suspects=40, own=(0.72, 0.08)))
         ids = set(re.findall(r'id="([^"]+)"', APP.PANEL))
-        self.assertLessEqual({"nav_sites", "low_open", "l_open", "t_open", "u_open", "c_open", "y_open", "s_night", "live_open", "p_btn"}, ids)
+        self.assertLessEqual({"find_open", "low_open", "l_open", "t_open", "u_open", "c_open", "y_open", "s_night", "live_open", "p_btn"}, ids)
+        every = re.findall(r'\bid="([^"]+)"', APP.PANEL)
+        self.assertEqual(sorted(i for i in set(every) if every.count(i) > 1), [])       # два элемента с одним именем: нажмётся не тот
         got = first()[1]
-        self.assertEqual([row["title"] for row in got["auto"]], ["Качает", "Смотрит", "Учится", "Отбирает", "Ночная учёба"])
+        self.assertEqual([row["title"] for row in got["auto"]], ["Качает", "Ищет сайты", "Смотрит", "Учится", "Отбирает", "Ночная учёба"])
         self.assertTrue(got["have"])
         panel._home_cache = (0.0, {})
         self.assertEqual(panel.status()["home"]["next"]["open"], first()[0]["open"])   # главная советует то же самое
@@ -3779,7 +3782,7 @@ class SmartModeTests(unittest.TestCase):
     def test_bad_settings_are_clamped_and_running_search_is_not_doubled(self):
         self.panel.smart_config({"count": "abc", "tags": 999, "hours": -4, "speed": "warp"})
         self.assertEqual(self.panel.smart_settings(),
-                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0, "bulk": 1, "night": 1})
+                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0, "bulk": 1, "night": 1, "newsites": 0})
         with mock.patch.object(self.panel, "harvest_running", return_value=True):
             self.assertIn("уже идёт", self.panel.smart_config({"go": True})["msg"])
         self.assertEqual(self.harvests, [])
@@ -4698,6 +4701,87 @@ class SmartModeTests(unittest.TestCase):
                 time.sleep(0.02)
         self.assertEqual(([r["mark"] for r in got["rows"]], got["title"]), (["ok", "bad"], "Годятся 1 из 2"))
         self.assertIn("Вставьте ссылки", self.panel.probe({"links": ""})["title"])
+
+    def found(self, ended=100.0, **rows):
+        """Файл, который пишет искатель сайтов."""
+        base = {"mark": "ok", "text": "фото 900×1200", "judged": True, "seen": 16, "good": 8, "known": 0, "shots": [], "from": ["a.example"]}
+        checked = {f"{name}.example": {**base, "url": f"https://{name}.example/", "places": [
+            {"url": f"https://{name}.example/tag/{t}/", "name": t, "seen": 8, "good": 4} for t in ("x", "y")], **row} for name, row in rows.items()}
+        live = {"stage": "", "done": 3, "total": 3, "good": len(rows), "note": "", "pid": 1, **({"ended": ended} if ended else {})}
+        path = Path(self.app.db_path).parent / "sites_found.json"
+        path.write_text(json.dumps({"live": live, "queue": {"q.example": {}}, "checked": checked}), encoding="utf-8")
+        os.utime(path, ns=(int(ended * 1e9),) * 2)
+
+    def test_found_sites_are_ranked_and_added_with_one_tap(self):
+        panel = self.panel
+        panel.smart_settings({"links": "https://mine.example/"})
+        shots = Path(self.app.db_path).parent / "sites_shots"
+        shots.mkdir()
+        (shots / "weak.jpg").write_bytes(b"x")
+        self.found(best={"good": 12}, weak={"good": 1, "shots": ["weak.jpg"]}, copy={"good": 12, "known": 16}, mine={}, broken={"mark": "bad"})
+        got = panel.finds({})
+        self.assertEqual([r["site"] for r in got["rows"]], ["best.example", "copy.example", "weak.example"])
+        self.assertIn("12 из 16", got["rows"][0]["text"])
+        self.assertIn("x, y", got["rows"][0]["text"])
+        self.assertIn("Ещё ждут проверки: 1", got["head"])
+        steps = [row for row in panel.trainer_steps(time.time()) if row["open"] == "find_open"]
+        self.assertIn("best.example", steps[0]["text"])
+        got = panel.finds({"do": "add", "site": "best.example"})
+        self.assertEqual(got["added"], ["https://best.example/tag/x/", "https://best.example/tag/y/"])
+        self.assertEqual(panel.my_links(), ["https://mine.example/", *got["added"]])
+        self.assertEqual([r["site"] for r in panel.finds({"do": "no", "site": "weak.example"})["rows"]], ["copy.example"])
+        self.assertFalse((shots / "weak.jpg").exists())
+        panel.smart_settings({"links": "https://mine.example/"})                       # убрали из списка сами: снова не предлагаем
+        self.assertEqual([r["site"] for r in panel.finds({})["rows"]], ["copy.example"])
+
+    def test_autopilot_adds_only_sure_sites_and_only_when_allowed(self):
+        panel, now = self.panel, time.time()
+        panel.smart_settings({"links": "https://mine.example/"})
+        rows = {"a": {"good": 9}, "b": {"good": 8}, "c": {"good": 7}, "d": {"good": 6}, "few": {"seen": 5, "good": 5}, "small": {"mark": "warn", "good": 9}}
+        self.found(200.0, **rows)
+        with mock.patch.object(panel, "finder_start") as start:
+            panel.finder_tick(now)
+            self.assertEqual(panel.my_links(), ["https://mine.example/"])                 # галочка не стоит
+            self.found(300.0, **rows)
+            panel.finds({"auto": 1})
+            panel.finder_tick(now)
+            self.assertEqual({APP.site_host(u) for u in panel.my_links()}, {"mine.example", "a.example", "b.example", "c.example"})
+            before = panel.my_links()
+            panel.finder_tick(now)                                                     # тот же поиск второй раз не считается
+            self.assertEqual(panel.my_links(), before)
+            self.assertIn("Сама подключила: a.example", panel.finds({})["head"])
+            self.assertFalse(start.called)
+            panel.smart_on = True
+            panel.smart_set(pilot=True)
+            with mock.patch.object(APP, "FINDER_EVERY", FINDER_EVERY):
+                panel.finder_tick(now)
+                self.assertTrue(start.called)
+                panel.smart_set(finder_ts=now - 3600)
+                self.assertFalse(panel.finder_due(now))
+            with mock.patch.object(panel, "harvest_running", return_value=False), mock.patch.object(panel, "smart_harvest") as harvest:
+                with mock.patch.object(panel, "finder_running", return_value=True):
+                    panel.smart_set(harvest_next=0)
+                    panel.smart_tick()
+                    self.assertFalse(harvest.called)                                   # сначала сайты, потом сбор
+
+    def test_finder_process_gets_your_sites_tags_and_taste(self):
+        panel, folder = self.panel, Path(self.app.db_path).parent
+        self.assertIn("хотя бы один сайт", panel.finds({"do": "go"})["msg"])
+        panel.smart_settings({"links": "https://www.mine.example/tag/a/\nhttps://www.mine.example/tag/b/"})
+        panel.toggle_tag("red dress", "https://www.mine.example/tag/red-dress/")
+        (Path(self.app.source) / "Harvest" / "www.old.example").mkdir(parents=True)
+        self.app.store.put("site_finds", {"no.example": "no", "again.example": "no"})
+        (folder / "sites_near.json").write_text(json.dumps({"n.example": {"url": "https://n.example/", "from": ["mine.example"]}}), encoding="utf-8")
+        with mock.patch.object(APP.subprocess, "Popen", return_value=SimpleNamespace(poll=lambda: None)) as run:
+            got = panel.finds({"do": "go", "from": "https://again.example/list мусор"})
+        self.assertTrue(got["running"])
+        self.assertIn("neiro_finder.py", run.call_args[0][0][2])
+        conf = json.loads((folder / "finder.json").read_text(encoding="utf-8"))
+        self.assertEqual(conf["seeds"][:2], ["https://www.mine.example/", "https://www.mine.example/tag/a/"])
+        self.assertEqual((conf["given"], conf["skip"]), (["https://again.example/list"], ["mine.example", "no.example", "old.example"]))
+        self.assertEqual((conf["tags"]["red dress"], list(conf["near"])), (1.0, ["n.example"]))
+        self.assertTrue(Path(conf["known"]).is_file())
+        self.assertIn("Уже ищу", panel.finder_start())
 
     def test_photos_reach_the_gallery_while_the_harvest_is_still_running(self):
         panel, now = self.panel, time.time()
