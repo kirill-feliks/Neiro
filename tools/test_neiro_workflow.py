@@ -4368,6 +4368,7 @@ class SmartModeTests(unittest.TestCase):
         meters, about = panel.progress_info(midnight)
         self.assertEqual([(m["value"], m["was"]) for m in meters], [(0.96, 0.9), (0.86, 0.8), (0.76, 0.7)])
         self.assertIn("взята", about)
+        self.assertIn("дали исправленные старые оценки", about)
         store.put("super", {"past": [{"ts": 1, "n": 40, "top": [7, 10]}] * 3})
         about = panel.super_info(time.time(), 45)["about"]
         self.assertIn("понравились 21 из 30", about)
@@ -5718,6 +5719,34 @@ class SmartModeTests(unittest.TestCase):
         self.assertEqual(APP.live_rates(self.app.store), {"9-11": (0.8, 30)})
         self.assertIn("9–10: понравилось 80% (из 30)", APP.live_line(self.app.store))
         self.assertEqual([b["rate"] for b in panel.recent_photos({"kind": "top"})["bands"]], [80, None, None, None, None])
+
+    def test_rechecked_ratings_are_not_a_check_on_new_photos(self):
+        """Переспрошенное старое фото: ответ свежий, прогноз старый. Таких после десятков подходов больше, чем новых."""
+        panel, store = self.panel, self.app.store
+        add = lambda db, n, pred, good: db.execute("INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)", (
+            f"q{n}", f"{n + 1:016x}", f"/new/{n}.jpg", 8.5 if good else 1.0, None, 1, 5000.0 + n, pred, "manual", APP.FEATURE_VERSION))
+        with store.db as db:
+            db.execute("UPDATE ratings SET pred=NULL")
+            for n in range(40):
+                add(db, n, 9.3 if n < 20 else 2.0, n < 18)                         # новые: угадала почти всё
+            for n in range(40, 740):
+                add(db, n, 9.3, False)                                             # перепроверенные позже: все «ошибки»
+        self.assertEqual(APP.live_rates(store)["9-11"][0], 0.0)
+        store.put("confirmed", [f"{n + 1:016x}" for n in range(40, 700)])
+        store.put("mirror", [[f"{n + 1:016x}", 9.0, 1.0] for n in range(700, 740)])
+        self.assertEqual(APP.live_rates(store)["9-11"], (0.9, 20))
+        self.assertEqual(len(APP.live_rows(store)), 40)
+        self.assertGreater(APP.model_health(self.app)["auc"], 0.9)
+        panel.model.d.setdefault("metrics", {})["top"] = {"sure": {"score": 9.0, "good": 0.97, "share": 0.02, "steps": [[9.0, 0.97, 0.02]]}}
+        panel.scores = {"/new/1.jpg": (9.5, 0), "/other/1.jpg": (9.1, 0), "/other/2.jpg": (8.0, 0)}
+        text = panel.sure_life()
+        self.assertIn("из новых фото с баллом от 9,0 вам понравились 18 из 20", text)
+        self.assertIn("сейчас 1: самое вкусное из скачанного вы уже оценили", text)      # оценённое и слабое не в счёт
+        panel.scores = {f"/other/{n}.jpg": (9.5, 0) for n in range(50)}
+        self.assertTrue(panel.sure_life().endswith("сейчас 50."))
+        self.assertIn("Проверка жизнью", panel.super_info(time.time(), 0)["about"])
+        panel.model.d["metrics"]["top"] = None
+        self.assertEqual(panel.sure_life(), "")
 
     def test_changed_rating_keeps_the_forecast_made_before_the_first_one(self):
         panel, db = self.panel, self.app.store.db

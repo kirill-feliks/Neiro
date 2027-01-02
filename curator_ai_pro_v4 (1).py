@@ -2709,10 +2709,17 @@ def sure_line(scores, good):
     return {"score": score, "good": rate, "share": share, "steps": steps}
 
 
+def asked_again(store):
+    """Фото, которые вы оценили повторно. Ответ на них свежий, а прогноз старый, и спрашивали как раз о тех, где модель спорила:
+    в проверку на новых фото они не годятся."""
+    return {*(store.get("confirmed") or []), *(row[0] for row in store.get("mirror") or [])}
+
+
 def live_rows(store):
-    """Последние ваши оценки: [(балл, который модель дала до оценки, понравилось ли)]. Это проверка жизнью, а не на старом."""
-    return [(pred, score >= STRONG_PLUS) for score, pred in store.db.execute(
-        "SELECT score,pred FROM ratings WHERE origin='manual' AND pred IS NOT NULL ORDER BY ts DESC LIMIT ?", (LIVE_LAST,))]
+    """Последние ваши оценки новых фото: [(балл, который модель дала до оценки, понравилось ли)]. Это проверка жизнью, а не старыми фото."""
+    again, rows = asked_again(store), store.db.execute(
+        "SELECT score,pred,dhash FROM ratings WHERE origin='manual' AND pred IS NOT NULL ORDER BY ts DESC")
+    return list(itertools.islice(((pred, score >= STRONG_PLUS) for score, pred, code in rows if code not in again), LIVE_LAST))
 
 
 def live_rates(store):
@@ -4063,8 +4070,9 @@ def model_health(app, window=150):
     в базе вместе с оценкой), поэтому это проверка на фото, которых она не видела.
     """
     store, db = app.store, app.store.db
-    raw = db.execute("SELECT score,pred,ts FROM ratings WHERE origin='manual' AND pred IS NOT NULL "
-                     "ORDER BY ts").fetchall()
+    again = asked_again(store)
+    raw = [row[:3] for row in db.execute("SELECT score,pred,ts,dhash FROM ratings WHERE origin='manual' AND pred IS NOT NULL "
+                                         "ORDER BY ts") if row[3] not in again]
     rows = [((1 if s >= LIKE_LINE else 0 if s <= STRONG_MINUS else None), p, ts) for s, p, ts in raw]
     rows = [r for r in rows if r[0] is not None]
     lines, advice = [], []
@@ -8636,7 +8644,9 @@ class Panel:
         store, db, settings = self.app.store, self.app.store.db, self.smart_settings()
         midnight = time.mktime((*time.localtime(now)[:3], 0, 0, 0, 0, 0, -1))
         line, rows = self.fresh_line(), live_rows(store)
-        today = [p for p, in db.execute("SELECT pred FROM ratings WHERE ts>=? AND origin='manual' AND pred IS NOT NULL", (midnight,))]
+        again = asked_again(store)
+        today = [p for p, code in db.execute("SELECT pred,dhash FROM ratings WHERE ts>=? AND origin='manual' AND pred IS NOT NULL", (midnight,))
+                 if code not in again]
         low = [good for pred, good in rows if pred < line]
         runs = [r for r in self.harvest_runs() if now - r["end"] < 2 * 86400]
         met = [(r.get("known", 0), max(r.get("looked", 0), r["saved"] + r.get("refused", 0))) for r in runs]
@@ -10495,16 +10505,35 @@ class Panel:
         meters, about = self.progress_info(midnight)
         seen, old = ([sum((p.get(kind) or [0, 0])[n] for p in past[-5:]) for n in (0, 1)] for kind in ("top", "check"))
         if seen[1] >= 20:
-            about += f" Вживую: в последних подходах вам понравились {seen[0]} из {seen[1]} новых фото, которые она назвала лучшими."
+            about += f" Лучшие из ещё не оценённых: в последних подходах понравились {seen[0]} из {seen[1]}."
+        about += self.sure_life()
         about += (" Старые оценки уже почти чистые: дальше прибавка будет маленькой." if old[1] >= 30 and old[0] < 0.1 * old[1] else
                   f" Спорных старых оценок осталось {suspects}, это подходов: {-(-suspects // max(1, plan['check']))}." if suspects else "")
         own = mirror_rate(self.app.store.get("mirror") or [])
         if own and meters:
-            about += f" Ваш потолок для «Все фото подряд» около {mirror_top(own[0]):.0%}: вы сами повторяете свои оценки в {own[0]:.0%} пар."
+            top = mirror_top(own[0])
+            about += f" Ваш потолок для «Все фото подряд» около {top:.0%}: вы сами повторяете свои оценки в {own[0]:.0%} пар." + (
+                " Вы уже у него: исправленные оценки стали ровнее, дальше растут только «Лучшие»." if meters[-1]["value"] >= top - 0.01 else "")
         days, whole = self.progress_days(midnight)
         return {"text": text, "about": about, "meters": meters, "days": days, "whole": whole,
                 "button": f"Продолжить: {len(rows)} из {total}" if rows else "Ещё подход" if today else "Начать подход",
                 "mark": f"Сегодня подходов: {len(today)}, ответов: {answers}, исправлено старых оценок: {fixed}." if answers else ""}
+
+    def sure_life(self):
+        """Держится ли обещание «самых верных» на новых фото и сколько таких ещё не оценено."""
+        found = (((self.model.d.get("metrics") if self.model else None) or {}).get("top") or {}).get("sure")
+        if not found:
+            return ""
+        line, own = found["score"], [good for pred, good in live_rows(self.app.store) if pred >= found["score"]][:SURE_LAST * 2]
+        text = f"с баллом от {line:.1f}".replace(".", ",")
+        out = f" Проверка жизнью: из новых фото {text} вам понравились {sum(own)} из {len(own)}." if len(own) >= 10 else ""
+        high = [path for path, row in (self.scores or {}).items() if row[0] >= line]
+        if self.scores:
+            rated = {path for path, in self.app.store.db.execute("SELECT path FROM ratings")} if high else ()
+            left = sum(path not in rated for path in high)
+            out += f" Неоценённых фото {text} сейчас {left}" + (
+                ": самое вкусное из скачанного вы уже оценили, нужны новые фото." if left < SURE_FROM else ".")
+        return out
 
     def progress_info(self, midnight):
         """Шкала «До 95%»: [{name, value, was}] и пояснение. was: сколько было до сегодняшних ответов."""
@@ -10520,7 +10549,9 @@ class Panel:
                 "Сегодня ещё не пересчитывала: это будет после 40 ответов." if now["ts"] else
                 "Это числа последнего обучения. Сравнивать начну после следующего полного, оно запустится само.")
         return out, ("Цель 95% для самых верных взята, теперь подходы расширяют этот круг. " if now["one"] >= SURE - 0.005 else
-                     "Цель 95% для самых верных. ") + "Считаю вслепую после каждого подхода. " + when
+                     "Цель 95% для самых верных. ") + "Считаю вслепую после каждого подхода. " + (
+                         "Большую часть прибавки дали исправленные старые оценки: проверка стала чище, сама модель растёт медленнее. "
+                         if now["pairs"] - rows[0]["pairs"] >= 0.01 else "") + when
 
     def progress_days(self, midnight):
         """Прибавка по дням, свежие сверху: [{day, more, value, rounds}] и сколько всего с первого замера."""
