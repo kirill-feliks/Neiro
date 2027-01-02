@@ -3084,6 +3084,66 @@ class NearLikesTests(unittest.TestCase):
         feats, score, _w, hsh = samples[0]
         self.assertNotEqual(APP.Model(before).phone_score(hsh) > 5, APP.Model(after).phone_score(hsh) > 5)
 
+    def test_fixed_ratings_move_the_scale_without_full_training(self):
+        """12% оценок нажаты случайно. Исправили подозрительные: шкала выросла сразу, а сама себя она не завышает."""
+        samples, vecs = self.islands(700, 1)
+        rng = random.Random(3)
+        wrong = {hsh for _f, _s, _w, hsh in samples if rng.random() < 0.12}
+        truth = {hsh: score for _f, score, _w, hsh in samples}
+        with tempfile.TemporaryDirectory() as tmp:
+            store = APP.Store(Path(tmp) / "c.db")
+            self.addCleanup(store.db.close)
+            with store.db:
+                for i, (feats, score, _w, hsh) in enumerate(samples):
+                    store.db.execute("INSERT INTO ratings VALUES(?,?,?,?,?,?,?,?,?,?)", (
+                        f"k{i}", f"{hsh:016x}", "", 10 - score if hsh in wrong else score, APP.pack(feats), 1, time.time() - 50, None, "manual", APP.FEATURE_VERSION))
+                    store.db.execute("INSERT INTO phone_vectors VALUES(?,?,?)", (f"{hsh:016x}", vecs[hsh].astype("float16").tobytes(), APP.VisionEngine.MODEL_ID))
+            APP.train(store, verbose=False)
+            first = store.get("progress")
+            self.assertEqual(len(first), 1)
+            asked = store.get("suspects")[:60]
+            self.assertGreater(sum(int(h, 16) in wrong for h in asked), 30)          # среди подозрительных в основном промахи
+            self.assertEqual(APP.doubted(store), {int(h, 16) for h in store.get("suspects")})
+            self.assertIsNotNone(APP.refresh_heads(store))                          # оценки те же: шкала стоит
+            same = store.get("progress")[-1]
+            self.assertLess(abs(same["pairs"] - first[0]["pairs"]), 0.02)
+            with store.db:
+                for h in asked:
+                    store.db.execute("UPDATE ratings SET score=? WHERE dhash=?", (truth[int(h, 16)], h))
+            store.put("confirmed", asked)
+            self.assertFalse(APP.doubted(store) & {int(h, 16) for h in asked})      # перепроверенным модель верит полностью
+            model = APP.refresh_heads(store)
+            last = store.get("progress")[-1]
+            self.assertGreater(last["pairs"], first[0]["pairs"] + 0.02)
+            self.assertAlmostEqual(model.d["metrics"]["check"]["strict"], last["pairs"], places=3)
+            self.assertFalse(set(store.get("suspects")) & set(asked))               # спрашиваем дальше уже других
+            store.db.execute("INSERT INTO ratings SELECT 'new',?,path,1,feats,session,ts,pred,origin,ver FROM ratings LIMIT 1", (f"{1 << 40:016x}",))
+            self.assertIsNotNone(APP.refresh_heads(store))                          # новое фото, которого полное обучение не видело
+            self.assertEqual(store.get("progress")[-1]["n"], 701)
+            with mock.patch.object(APP, "shoot_folds", lambda _s, _rows, folds: (folds, False)):
+                self.assertIsNotNone(APP.refresh_heads(store))                      # съёмки не разделить: шкала всё равно считается
+            self.assertEqual(len(store.get("progress")), 5)
+            self.assertLess(abs(store.get("progress")[-1]["pairs"] - store.get("progress")[-2]["pairs"]), 0.05)
+
+    def test_doubted_ratings_weigh_less_only_in_the_final_model(self):
+        import numpy as np
+        rng = np.random.default_rng(5)
+        X = rng.normal(size=(600, 40))
+        y = [9.0 if row[0] > 0 else 1.0 for row in X]
+        odd = [n for n in range(600) if X[n][1] > 1.4]
+        for n in odd:
+            y[n] = 10 - y[n]
+        samples = [([], t, 1.0, h) for h, t in enumerate(y, 1)]
+        fit = lambda soft: APP.emb_fit(samples, y, [1.0] * 600, [n % 5 for n in range(600)], [0, 1, 2, 3, 4], True, [5.0] * 600,
+                                       vectors={h: v for h, v in enumerate(X, 1)}, soft=soft)
+        plain, soft = fit(()), fit({n + 1 for n in odd})
+        self.assertEqual(plain["strict"], soft["strict"])                           # проверка вслепую не подыгрывает
+        vecs, codes = {h: v for h, v in enumerate(X, 1)}, [n + 1 for n in odd]
+        want = np.asarray([X[n][0] > 0 for n in odd])
+        gap = lambda found: (lambda own: own[want].mean() - own[~want].mean())(
+            np.asarray(APP.Model({"nets": []})._heads(found["state"], "emb2", vecs, codes)))
+        self.assertGreater(gap(soft), gap(plain) + 0.5)                             # промахи меньше сбивают итоговый балл
+
     def test_tags_only_hint_when_the_network_saw_the_photo(self):
         model = mock.Mock(predict=lambda *_a: (5.0, 0.0))
         got = []
@@ -4052,7 +4112,29 @@ class SmartModeTests(unittest.TestCase):
         self.assertGreater(lost["low"], APP.SUPER["low"])
         none = plan([{"check": [5, 16], "low": [0, 5]}] * 3)
         self.assertLess(none["low"], APP.SUPER["low"])
-        self.assertEqual({sum(p.values()) for p in (clean, lost, none)}, {40})
+        dirty = plan([{"check": [9, 20], "low": [1, 4]}] * 2)     # случайных нажатий много: сначала исправляем их
+        self.assertGreater(dirty["check"], APP.SUPER["check"])
+        self.assertEqual({sum(p.values()) for p in (clean, lost, none, dirty)}, {40})
+        both = plan([{"check": [9, 20], "low": [3, 4]}] * 3)
+        self.assertEqual((sum(both.values()), min(both.values()) >= 0), (40, True))
+
+    def test_scale_shows_what_changed_today(self):
+        store, panel, midnight = self.app.store, self.panel, time.time() - 3600
+        self.assertEqual(panel.progress_info(midnight)[0], [])
+        metrics = {"check": {"strict": 0.78}, "top": {"sure": {"steps": [[9.1, 0.93, 0.004], [8.9, 0.91, 0.011], [8.0, 0.8, 0.049]]}}}
+        with mock.patch.dict(panel.model.d, {"metrics": metrics}):                  # сразу после обновления: числа прежнего обучения
+            meters, about = panel.progress_info(midnight)
+        self.assertEqual([m["value"] for m in meters], [0.91, 0.8, 0.78])
+        self.assertIn("последнего обучения", about)
+        row = lambda ago, value: {"ts": time.time() - ago, "n": 9, "one": value, "five": value - 0.1, "pairs": value - 0.2}
+        store.put("progress", [row(9000, 0.9)])
+        self.assertIsNone(panel.progress_info(midnight)[0][0]["was"])               # сегодня ещё не считали
+        store.put("progress", [row(99000, 0.8), row(9000, 0.9), row(900, 0.91), row(60, 0.96)])
+        meters, about = panel.progress_info(midnight)
+        self.assertEqual([(m["value"], m["was"]) for m in meters], [(0.96, 0.9), (0.86, 0.8), (0.76, 0.7)])
+        self.assertIn("взята", about)
+        store.put("super", {"past": [{"ts": 1, "n": 40, "top": [7, 10]}] * 3})
+        self.assertIn("понравились 21 из 30", panel.super_info(time.time(), 5)["about"])
 
     def test_checked_ratings_leave_room_for_other_suspects(self):
         samples = [(None, None, None, n + 1) for n in range(1000)]

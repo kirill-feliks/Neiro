@@ -98,7 +98,7 @@ MIN_BEST_QUALITY = 4.0         # ниже — технический брак, �
 BROWSE_MODES = ("v_all", "v_liked", "v_disliked")   # режимы просмотра с кнопками «Назад/Дальше»
 IMPORT_BATCH = 300             # сколько фото из выбранной папки добавлять за один раз
 PHONE_VEC_SECONDS = 600        # векторы на телефоне: одна порция, потом очередь отдаётся обучению
-MODEL_REV = 7                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
+MODEL_REV = 8                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
 SMART_TICK = 15                # «Умный режим»: как часто решать, что делать дальше, сек
 SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0, "bulk": 1, "night": 1, "findgoal": 5}   # настройки поиска
 NIGHT_HOURS = range(0, 4)       # в эти часы автопилот сам начинает ночную учёбу, если телефоном час не пользовались
@@ -115,8 +115,11 @@ KERN_PROBE = 800               # по скольким из них подбир�
 KERN_TRIAL = 2500              # сколько их при проверке вслепую
 KERN_MARKS = 4000              # «островки вкуса»: с какими оценёнными фото сравнивать каждое новое. С 2500 до 4000: +0,3 пункта
 CONFLICTS, CONFLICT_SIMILAR = 30, 0.97   # сколько спорных пар показать и насколько похожими они должны быть
-SUPER = {"check": 16, "top": 12, "low": 5, "doubt": 5, "new": 2}     # «Супер-обучение»: из чего подход в 40 ответов. На оценках
+SUPER = {"check": 20, "top": 10, "low": 4, "doubt": 4, "new": 2}     # «Супер-обучение»: из чего подход в 40 ответов. На оценках
 #                                14 человек перепроверка спорных старых дала в 1,5–3 раза больше, чем столько же новых фото
+DOUBT_LINE, DOUBT_SHARE, DOUBT_WEIGHT = 0.8, 0.10, 0.25      # старые оценки, с которыми модель вслепую спорит сильнее всего: какие,
+#                                не больше какой доли и сколько весят, пока вы их не перепроверили. На тех же 14 людях точность на
+#                                новых фото +0,2 пункта без случайных нажатий, +0,5 при 6% таких нажатий, +1,0 при 12%
 SUPER_DEEP, SUPER_REST = 120, 3 * 3600      # после стольких ответов и через столько времени учиться целиком, а не быстро
 PAGE_OLD, PAGE_KEEP = 600, 3 * 86400      # сохранённая страница сайта: после скольких секунд обновлять в фоне; до какого возраста показывать сразу
 SITE_WAIT = 10.0                # сколько ждать страницу сайта, которую вы открыли
@@ -2270,12 +2273,13 @@ def vectors_needed(total):
     return max(300, min(total // 3, VEC_FROM))
 
 
-def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=None, ignored=(), days=None, shoots=False, spare=False):
+def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=None, ignored=(), days=None, shoots=False, spare=False, soft=()):
     """Участник «нейросеть видит фото»: линейная часть + «островки вкуса» (ядро RBF).
 
     Настройки и доля выбираются на строгой проверке (серия целиком в одном фолде), поэтому узнавание
     соседнего кадра не засчитывается. Возвращает {state, blind, strict, plain} или None:
     strict/plain — собственные прогнозы вслепую на строгих и на обычных фолдах {номер: прогноз}.
+    soft: сомнительные оценки; итоговая модель верит им меньше, а проверка вслепую нет, иначе она завышала бы себя.
     shoots: фолды уже делят по съёмкам. spare: если в модели участник не нужен, всё равно вернуть его с пометкой weak."""
     import numpy as np
     vectors = EMB_VECS if vectors is None else vectors
@@ -2345,9 +2349,95 @@ def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=No
     when = [(days or {}).get(samples[i][3]) for i in have]
     moods = day_moods(when, yy, oof)                        # проверка выше шла по вашим настоящим оценкам, без поправок
     calm = yy - np.asarray([moods.get(d, 0.0) for d in when])
-    state = {**head_state(X, calm, ww, [samples[i][3] for i in have], lam, kern, vectors, ignored),
+    trust = np.asarray([DOUBT_WEIGHT if samples[i][3] in soft else 1.0 for i in have])
+    state = {**head_state(X, calm, ww * trust, [samples[i][3] for i in have], lam, kern, vectors, ignored),
              "share": share, "mood": moods, **({"deep": True} if deep else {})}
     return {"state": state, "strict": own, "plain": plain, "weak": weak}
+
+
+def mix_views(base, views, shares, both):
+    """Основа и мнения нейросетей вместе, как в прогнозе: вдвоём, иначе главная сеть, иначе телефонная. views: {сеть: {номер: балл}}."""
+    out = list(base)
+    for i in range(len(out)):
+        seen = [key for key in views if i in views[key]]
+        if not seen:
+            continue
+        share, opinion = shares[seen[0]], views[seen[0]][i]
+        if both and len(seen) == 2:
+            share, opinion = both["share"], both["w"] * opinion + (1 - both["w"]) * views["emb2"][i]
+        out[i] = clamp((1 - share) * out[i] + share * opinion)
+    return out
+
+
+def head_blind(samples, y, wt, folds, state, vectors, shoots=True):
+    """Одна нейросеть вслепую с уже подобранными настройками: {номер: прогноз}."""
+    import numpy as np
+    have = [i for i, smp in enumerate(samples) if smp[3] in vectors and len(vectors[smp[3]]) == len(state["w"])]
+    if len(have) < 300:
+        return {}
+    X = np.stack([vectors[samples[i][3]] for i in have]).astype(np.float32)
+    yy, ww, fold = (np.asarray([column[i] for i in have]) for column in (y, wt, folds))
+    fold = fold if shoots else series_folds(X[:, :768] if vectors is EMB_DEEP else X, fold)      # как в обучении: кадры одной серии вместе
+    used, kern = np.unique(fold), state.get("kern")
+    Z = np.clip((X.astype(np.float64) - X.mean(0)) / np.maximum(X.std(0), 1e-6), -4, 4)
+    out = linear_blind(Z, yy, ww, fold, used, (state["lam"],))[state["lam"]]
+    if kern:
+        marks = kernel_marks(yy, KERN_TRIAL)
+        near = kernel_blind(*head_rows(X, X.mean(0), marks, kern["gamma"]), marks, yy, ww, fold, used, (kern["lam"],))[kern["lam"]]
+        out = (1 - kern["mix"]) * out + kern["mix"] * near
+    return dict(zip(have, out.tolist()))
+
+
+def note_progress(store, strict, y, seen):
+    """Строка для шкалы «До 95%»: насколько чисты верхний 1% и верхние 5%, в скольких парах модель права. Всё вслепую."""
+    rows = sorted(seen, key=lambda i: -strict[i])
+
+    def top(share):
+        best = rows[:max(SURE_FROM, int(len(rows) * share))]
+        return round((sum(y[i] >= TASTY_LINE for i in best) + 1) / (len(best) + 2), 4)
+    if len(rows) >= 4 * SURE_FROM:
+        store.put("progress", ((store.get("progress") or []) + [
+            {"ts": time.time(), "n": len(y), "one": top(0.01), "five": top(0.05), "pairs": round(pair_rate(strict, y) or 0.5, 4)}])[-300:])
+
+
+def blind_again(store, data, samples):
+    """После подхода: точность вслепую и подозрительные оценки заново, без полного обучения.
+
+    Основа (признаки, деревья, соседи) берётся из последнего полного, а «зрение» проверяется на всех нынешних оценках."""
+    import numpy as np
+    saved = store.get("blind_base") or {}
+    known = saved.get("v") or {}
+    if not known or not any((data.get(key) or {}).get("share") for key in ("emb", "emb2")):
+        return False
+    codes, y, wt = [f"{smp[3]:016x}" for smp in samples], [smp[1] for smp in samples], [smp[2] for smp in samples]
+    folds, shoots = shoot_folds(store, samples, [known[c][1] if c in known else smp[3] % 5 for c, smp in zip(codes, samples)])
+    fresh = [i for i, code in enumerate(codes) if code not in known]      # основа этих фото ещё не видела: её прогноз и так вслепую
+    # копия: деревья при загрузке дописывают в свои данные массивы, а data ещё сохранять
+    plain = Model(copy.deepcopy({key: value for key, value in data.items() if key not in ("emb", "emb2", "emb2old", "gold")}))
+    guess = dict(zip(fresh, (row[0] for row in plain.predict_many([samples[i][0] for i in fresh], [0] * len(fresh))))) if fresh else {}
+    base = [guess[i] if i in guess else known[code][0] for i, code in enumerate(codes)]
+    views = {key: head_blind(samples, y, wt, folds, data[key], vectors, shoots)
+             for key, vectors in (("emb", strong_eyes(data.get("emb"))), ("emb2", PHONE_VECS)) if (data.get(key) or {}).get("share")}
+    views = {key: own for key, own in views.items() if own}
+    if not views:
+        return False
+    strict = mix_views(base, views, {key: data[key]["share"] for key in views}, (data.get("emb") or {}).get("both"))
+    seen = sorted(set().union(*views.values()))
+    metrics, scores = data["metrics"], np.asarray([strict[i] for i in seen])
+    if metrics.get("check"):
+        metrics["check"]["strict"] = pair_rate(strict, y)
+    if metrics.get("top"):
+        metrics["top"]["sure"] = sure_line(scores, np.asarray([y[i] >= TASTY_LINE for i in seen]))
+    data["odds"] = odds_table(strict, y)
+    note_progress(store, strict, y, seen)
+    note_suspects(store, samples, y, strict)
+    return True
+
+
+def note_suspects(store, samples, y, strict):
+    sure = set(store.get("confirmed") or [])      # уже перепроверенное не занимает места
+    doubts = find_suspects(samples, y, strict, sure) if (pair_rate(strict, y) or 0) > 0.6 else []      # чем больше случайных нажатий, тем ниже и это число
+    store.put("suspects", [h for h in dict.fromkeys(find_conflicts(samples, y) + doubts) if h not in sure])
 
 
 def both_fit(big, phone, y, wt, final):
@@ -2586,10 +2676,10 @@ def renew_head(store, old, vectors, samples, days):
     rows = [smp for smp in samples if smp[3] in vectors] if old else []
     if len(rows) < 300 or len(rows) < 0.9 * old["n"]:
         return None
-    kern = {k: old["kern"][k] for k in ("gamma", "lam", "mix", "count")} if old.get("kern") else None
+    kern, soft = {k: old["kern"][k] for k in ("gamma", "lam", "mix", "count")} if old.get("kern") else None, doubted(store)
     state = head_state(np.stack([vectors[r[3]] for r in rows]).astype(np.float64),
                        np.asarray([r[1] - (old.get("mood") or {}).get(days.get(r[3]), 0.0) for r in rows]),
-                       np.asarray([r[2] for r in rows]),
+                       np.asarray([r[2] * (DOUBT_WEIGHT if r[3] in soft else 1.0) for r in rows]),
                        [r[3] for r in rows], old["lam"], kern, vectors, ignored_photos(store))
     return {**state, "share": old["share"], "mood": old.get("mood") or {},
             **{k: old[k] for k in ("both", "deep", "old") if old.get(k)}}
@@ -2616,6 +2706,11 @@ def refresh_heads(store):
             data[key], done = fresh, True
     if not done:
         return None
+    try:
+        set_status("Проверяю вслепую, насколько модель стала точнее…")
+        blind_again(store, data, samples)
+    except Exception as exc:                      # это проверка: дообучение из-за неё не падает
+        print(yellow(f"  шкала не пересчитана: {type(exc).__name__}: {str(exc)[:80]}"))
     data.update(stamp=time.time(), until=until, count=len(samples),
                 gold=gold_fit(samples, bool((data.get("emb") or {}).get("deep"))))
     save_model(store, data)
@@ -2742,10 +2837,15 @@ def find_suspects(samples, y, strict, sure=()):
     for place, i in enumerate(order):
         rank = place / max(1, len(order) - 1)
         doubt = 1 - rank if y[i] >= LIKE_LINE else rank if y[i] <= STRONG_MINUS else 0
-        if doubt > 0.85:
+        if doubt > DOUBT_LINE:
             out.append((round(doubt, 3), f"{samples[i][3]:016x}"))
     out = [row for row in sorted(out, reverse=True) if row[1] not in sure]
-    return [h for _d, h in out[:max(SUSPECTS * 5, len(y) * 6 // 100)]]
+    return [h for _d, h in out[:max(SUSPECTS * 5, int(len(y) * DOUBT_SHARE))]]
+
+
+def doubted(store):
+    """Отпечатки оценок, похожих на случайное нажатие, которые вы ещё не перепроверили."""
+    return {int(h, 16) for h in set(store.get("suspects") or []) - set(store.get("confirmed") or [])} if store is not None else set()
 
 
 def calibration_table(final, y):
@@ -3099,14 +3199,14 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
         except Exception as exc:                  # без подробностей обучение пройдёт как раньше
             deep = False
             print(yellow(f"  подробности пропущены: {str(exc)[:80]}"))
-    before_emb, strict, members, scout, trouble = final, list(final), {}, None, {}   # оба вида векторов сравниваем с одной основой
+    before_emb, members, scout, trouble = final, {}, None, {}   # оба вида векторов сравниваем с одной основой
     for key, name, loader, vectors in (("emb", "ViT-L-14", emb_vectors, EMB_DEEP if deep else EMB_VECS),
                                        ("emb2", "телефона", phone_vectors, PHONE_VECS)):
         try:
             if store is not None:
                 loader(store, view) if key == "emb2" else loader(store)
             found = emb_fit(samples, y, wt, folds, used, quick, before_emb, vectors=vectors,
-                            ignored=ignored_photos(store), days=rating_days(store), shoots=shoots,
+                            ignored=ignored_photos(store), days=rating_days(store), shoots=shoots, soft=doubted(store),
                             spare=key == "emb2" and "emb" in members) if k >= 2 else None
             if found and found["weak"]:           # рядом с сильной не нужна, но при сборе судит в разы быстрее
                 scout = found["state"]
@@ -3123,18 +3223,8 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
     both = both_fit(members["emb"], members["emb2"], y, wt, before_emb) if len(members) == 2 else None
     if both:
         members["emb"]["state"]["both"] = both
-    final = list(final)
-    for i in range(len(y)):                       # как в прогнозе: вдвоём, иначе главная сеть, иначе телефонная
-        seen = [key for key in members if i in members[key]["strict"]]
-        if not seen:
-            continue
-        for kind, target in (("plain", final), ("strict", strict)):
-            own = members[seen[0]]
-            share, opinion = own["state"]["share"], own[kind][i]
-            if both and len(seen) == 2:
-                share = both["share"]
-                opinion = both["w"] * opinion + (1 - both["w"]) * members["emb2"][kind][i]
-            target[i] = clamp((1 - share) * before_emb[i] + share * opinion)
+    shares = {key: found["state"]["share"] for key, found in members.items()}
+    final, strict = (mix_views(before_emb, {key: found[kind] for key, found in members.items()}, shares, both) for kind in ("plain", "strict"))
     emb_state = members["emb"]["state"] if "emb" in members else None
     phone_state = members["emb2"]["state"] if "emb2" in members else None
 
@@ -3188,6 +3278,9 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
             top_metrics = top_check(samples, y, strict, folds, deep=deep)
             if top_metrics:
                 metrics["top"] = top_metrics
+            if save:
+                store.put("blind_base", {"v": {f"{smp[3]:016x}": [round(p, 3), f] for smp, p, f in zip(samples, before_emb, folds)}})
+                note_progress(store, strict, y, sorted(set().union(*(found["strict"] for found in members.values()))))
         except Exception as exc:                  # это только отчёт: обучение из-за него не падает
             print(yellow(f"  проверка верхушки пропущена: {str(exc)[:80]}"))
     before = store.get("model") or {} if store is not None else {}
@@ -3212,9 +3305,10 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
                [{"ts": int(time.time()), "n": len(y), "acc": round(accuracy, 3),
                  "pairs": round(pairs, 3), "quick": bool(quick), "check": 2 if shoots else 1}])[-60:])
     if not quick:
-        doubts = find_suspects(samples, y, strict, set(store.get("confirmed") or [])) if pairs > 0.7 else []
-        sure = set(store.get("confirmed") or [])   # уже перепроверенное не занимает места
-        store.put("suspects", [h for h in dict.fromkeys(find_conflicts(samples, y) + doubts) if h not in sure] if members else [])
+        if members:
+            note_suspects(store, samples, y, strict)
+        else:
+            store.put("suspects", [])
         store.put("pairwise_history",
                   (store.get("pairwise_history", []) + [round(pairs * 100)])[-30:])
     return Model(data)
@@ -6419,7 +6513,7 @@ h3{font-size:14px;font-weight:600;color:var(--mute);margin:18px 2px 8px}.meter{b
 <section id="tab_train" hidden>
 <div class="card" id="g_first"><h2 id="g_title">Смотрю, что уже есть…</h2><p id="g_text"></p><button id="g_go" class="main" hidden></button>
 <small id="g_mark" style="display:block;margin-top:10px"></small></div>
-<div class="card" id="g_goal" hidden><h2>До 95%</h2><div class="meter" id="g_bar"><div></div></div><p id="g_about" style="margin:0"></p></div>
+<div class="card" id="g_goal" hidden><h2>До 95%</h2><div id="g_meters"></div><p id="g_about" style="margin:0"></p></div>
 <div id="g_need" hidden><h3>Нужно от вас</h3><div class="list" id="g_must"></div></div>
 <div id="g_self" hidden><h3>Делает сама</h3><div class="card" id="g_auto"></div></div>
 <div id="g_know" hidden><h3>Что уже есть</h3><div class="card"><dl class="nums"><div><dd id="g_guess">—</dd><dt>угадывает из двух</dt></div><div><dd id="g_ten">—</dd><dt>верных в топ-10</dt></div><div><dd id="g_today">—</dd><dt>оценок сегодня</dt></div></dl><p id="g_level"></p><div id="g_have"></div></div></div>
@@ -6683,11 +6777,16 @@ $('s_night').onchange=async()=>{const box=$('s_night'),on=box.checked;box.datase
 let trainerBusy=false;
 function factRow(x){const d=document.createElement('div'),i=document.createElement('i'),t=document.createElement('span');d.className='fact'+(x.ok?'':' warn');i.textContent=x.ok?'✓':'!';
  if(x.title){const b=document.createElement('b');b.textContent=x.title;t.appendChild(b)}t.append(x.text);d.append(i,t);return d}
+const pct=v=>(v*100).toFixed(1).replace('.',',');
+function meterRow(m){const d=document.createElement('div'),p=document.createElement('p'),b=document.createElement('b'),i=document.createElement('small'),bar=document.createElement('div'),fill=document.createElement('div');
+ const more=m.was===null?0:Math.round((m.value-m.was)*1000)/10;p.style.cssText='display:flex;gap:8px;align-items:baseline;margin:0 0 6px';
+ p.append(m.name);b.textContent=pct(m.value)+'%';b.style.marginLeft='auto';i.textContent=more?(more>0?'+':'−')+String(Math.abs(more)).replace('.',','):'';
+ if(more>0)i.style.color='var(--ok,#7cc48d)';p.append(i,b);bar.className='meter';fill.style.width=Math.max(4,Math.min(100,100*(m.value-.5)/.45))+'%';bar.append(fill);d.append(p,bar);return d}
 async function trainerGo(){if(trainerBusy||$('tab_train').hidden||document.hidden)return;trainerBusy=true;
  try{const r=await api('/trainer',{}),all=r.steps||[],u=r.super,first=u?null:all.find(x=>!x.done),must=all.filter(x=>x.must&&!x.done&&x!==first),rest=all.filter(x=>x!==first&&!must.includes(x));
   put('g_title',u?'Супер-обучение':first?first.title:'На сегодня план выполнен');put('g_text',u?u.text:first?first.text:'Дальше модель справится сама.');put('g_mark',u?u.mark:'');
   const go=$('g_go');go.hidden=!u&&!first;if(u||first)put('g_go',u?u.button:first.button);go.dataset.open=u?'g_super':first?first.open:'';
-  $('g_goal').hidden=!u;if(u){put('g_about',u.about);$('g_bar').hidden=!u.good;$('g_bar').firstChild.style.width=Math.max(4,Math.min(100,100*((u.good||0)-.5)/.45))+'%'}
+  $('g_goal').hidden=!u;if(u){put('g_about',u.about);$('g_meters').replaceChildren(...(u.meters||[]).map(meterRow))}
   const item=x=>{const b=document.createElement('button'),t=document.createElement('b'),n=document.createElement('small');b.className='item'+(x.done?' did':'');t.textContent=x.title;
    n.textContent=(x.goal?'Сегодня '+x.did+' из '+x.goal+'. ':'')+x.text;b.append(t,n);b.onclick=()=>$(x.open).click();return b};
   $('g_must').replaceChildren(...must.map(item));$('g_need').hidden=!must.length;$('g_steps').replaceChildren(...rest.map(item));$('g_plan').hidden=!rest.length;
@@ -9923,11 +10022,13 @@ class Panel:
         total = lambda kind: [sum((p.get(kind) or [0, 0])[n] for p in last) for n in (0, 1)]
         (fixed, asked), (liked, seen) = total("check"), total("low")
         if asked >= 30 and fixed < 0.1 * asked:   # старые оценки уже чистые
-            plan.update(check=6, top=plan["top"] + 6, doubt=plan["doubt"] + 4)
+            plan.update(check=6, top=plan["top"] + 8, doubt=plan["doubt"] + 6)
+        elif asked >= 30 and fixed >= 0.25 * asked:      # случайных нажатий много: ничто другое сейчас столько не даст
+            plan.update(check=28, top=6, low=3, doubt=2, new=1)
         if seen >= 10 and liked >= 0.25 * seen:   # модель теряет хорошее: ищем его там же
             plan.update(low=plan["low"] + 5, top=plan["top"] - 5)
         elif seen >= 10 and not liked:
-            plan.update(low=2, doubt=plan["doubt"] + 3)
+            plan.update(low=1, doubt=plan["doubt"] + plan["low"] - 1)
         return plan
 
     def super_fill(self, plan, rows):
@@ -10064,7 +10165,8 @@ class Panel:
         self.super, self.super_queue = {}, []
         full = self._last_full_ts()
         fresh = store.db.execute("SELECT COUNT(*) FROM ratings WHERE ts>?", (full,)).fetchone()[0]
-        deep = fresh >= SUPER_DEEP and now - full >= SUPER_REST or not self.super_checks(1) and now - full >= 3600
+        deep = (fresh >= SUPER_DEEP and now - full >= SUPER_REST or not self.super_checks(1) and now - full >= 3600
+                or not store.get("progress") and now - full >= 1800)      # шкале нужна основа из полного обучения
         waits = self.start("train" if deep else "train-quick", hand=True)
         text = [f"🏁 Подход окончен, ответов: {len(rows)}."]
         fixed, asked = done.get("check", [0, 0])
@@ -10075,7 +10177,7 @@ class Panel:
         if "low" in done:
             text.append(f"Среди тех, кому она дала мало, хороших {done['low'][0]} из {done['low'][1]}.")
         text.append(("Обучение начнётся после текущей задачи." if waits else "Модель уже учится на ваших ответах"
-                     + (", на этот раз целиком." if deep else ".")) + " Ждать не нужно, можно сразу следующий подход.")
+                     + (", на этот раз целиком." if deep else ".")) + " Шкала «До 95%» обновится следом. Ждать не нужно, можно сразу следующий подход.")
         return " ".join(text)
 
     def super_info(self, now, suspects):
@@ -10088,19 +10190,34 @@ class Panel:
         total, checks = sum(plan.values()), min(plan["check"], suspects + sum(r[0] == "check" for r in rows))
         answers = sum(p["n"] for p in today) + len(rows)
         fixed = sum((p.get("check") or [0])[0] for p in today) + sum(r[3] for r in rows if r[0] == "check")
-        rule = sure_rule(self.app.store, self.model)
         text = (f"{total} фото подряд на одном экране, остальное делаю сама. " + (
             f"Внутри {checks} ваших старых оценок, с которыми модель спорит: исправить их полезнее, чем оценить столько же новых. Ещё " if checks else "Внутри ")
             + "лучшие находки, пропущенный топ и сомнения. После каждого подхода модель учится.")
-        if not rule:
-            about = "Точность появится здесь после полного обучения: оно пройдёт само ночью или после подхода."
-        else:
-            share = f"{rule['share']:.1%}".replace(".", ",")
-            about = f"Самые верные фото (верхние {share}) нравятся вам в {rule['good']:.0%} случаев. " + (
-                "Цель 95% для них взята, теперь подходы расширяют этот круг." if rule["good"] >= SURE - 0.005 else "Цель 95%.")
-        return {"text": text, "about": about, "good": rule and rule["good"],
+        meters, about = self.progress_info(midnight)
+        seen = [sum((p.get("top") or [0, 0])[n] for p in past[-5:]) for n in (0, 1)]
+        if seen[1] >= 20:
+            about += f" Вживую: в последних подходах вам понравились {seen[0]} из {seen[1]} новых фото, которые она назвала лучшими."
+        return {"text": text, "about": about, "meters": meters,
                 "button": f"Продолжить: {len(rows)} из {total}" if rows else "Ещё подход" if today else "Начать подход",
                 "mark": f"Сегодня подходов: {len(today)}, ответов: {answers}, исправлено старых оценок: {fixed}." if answers else ""}
+
+    def progress_info(self, midnight):
+        """Шкала «До 95%»: [{name, value, was}] и пояснение. was: сколько было до сегодняшних ответов."""
+        rows, metrics = self.app.store.get("progress") or [], (self.model.d.get("metrics") or {}) if self.model else {}
+        if not rows:
+            steps, pairs = ((metrics.get("top") or {}).get("sure") or {}).get("steps"), (metrics.get("check") or {}).get("strict")
+            if not steps or not pairs:
+                return [], "Шкала появится после полного обучения. Оно пройдёт само, дальше она обновляется после каждого подхода."
+            near = lambda share: min(steps, key=lambda step: abs(step[2] - share))[1]      # числа последнего обучения
+            rows = [{"ts": 0, "one": near(0.01), "five": near(0.05), "pairs": pairs}]
+        now, was = rows[-1], next((row for row in reversed(rows) if row["ts"] < midnight), rows[0])
+        out = [{"name": name, "value": now[key], "was": was[key] if was is not now else None}
+               for key, name in (("one", "Самые верные: 1 фото из 100"), ("five", "Лучшие 5 фото из 100"), ("pairs", "Все фото: какое из двух лучше"))]
+        first = "" if rows[0]["ts"] else "Это числа последнего обучения. Первый пересчёт будет после полного обучения, оно запустится само. "
+        return out, first + (("Цель 95% для самых верных взята, теперь подходы расширяют этот круг. " if now["one"] >= SURE - 0.005 else
+                      "Цель 95% для самых верных. ")
+                     + "Считаю вслепую, после каждого подхода заново. Случайные нажатия портят и модель, и саму проверку, "
+                       "поэтому быстрее всего шкалу поднимают исправленные старые оценки.")
 
     def mirror_fill(self):
         """Поровну случайных лайков и дизлайков, которые ещё не переспрашивали."""
