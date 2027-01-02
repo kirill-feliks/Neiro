@@ -100,7 +100,7 @@ IMPORT_BATCH = 300             # сколько фото из выбранной
 PHONE_VEC_SECONDS = 600        # векторы на телефоне: одна порция, потом очередь отдаётся обучению
 MODEL_REV = 7                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
 SMART_TICK = 15                # «Умный режим»: как часто решать, что делать дальше, сек
-SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0, "bulk": 1, "night": 1, "newsites": 0, "findgoal": 5}   # настройки поиска
+SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0, "bulk": 1, "night": 1, "findgoal": 5}   # настройки поиска
 NIGHT_HOURS = range(0, 4)       # в эти часы автопилот сам начинает ночную учёбу, если телефоном час не пользовались
 SMART_TAG_REST = 3 * 86400     # недавно собранный тег отдыхает, пока есть другие
 TASTY_LINE = 8.0               # «вкусное»: 👍 и 🔥, но не 👌
@@ -145,10 +145,10 @@ SWEEP_PART = 60                # столько файлов уборка пер
 SLOW_NOTE = 2.0                # дольше этого один ответ панели попадает в журнал Termux
 THUMBS_KEEP = 6000             # сколько миниатюр хранить: листать знакомые экраны можно без перекодирования
 READY_REST, READY_IDLE, READY_OLD = 10, 300, 900      # готовые экраны: пауза между подсчётами, пока вы в панели и когда нет, предельный возраст
-FINDER_EVERY, FINDER_SOON = 24 * 3600, 8 * 3600      # автопилот ищет новые сайты раз в сутки, а когда почти всё повторы, чаще
 FINDER_LIMIT, FINDER_GIVEN = 800, 60      # больше сайтов за один поиск не проверяем; столько своих можно вставить
-FINDER_AUTO, FINDER_HAND = 15 * 60, 40 * 60      # сколько искать, если столько хороших не находится: автопилоту и по вашей кнопке
-FINDER_SURE, FINDER_SEEN, FINDER_TAKE = 0.25, 12, 3      # сам добавляет сайт, если модели нравится такая доля из стольких превью; не больше за раз
+FINDER_TIME = 40 * 60          # сколько искать новые сайты, если столько хороших не находится
+SITES_FRESH = 60               # страница сайтов: обход всех фото не чаще раза в столько секунд
+SITES_WHOLE = 20000            # столько знаков занимают все отмеченные ссылки вместе, не больше
 # Почему сайт не подошёл: слова из ответа искателя → что показать человеку
 FIND_WHY = (("не открыл|Адрес не найден", "Не открылись: сайт не работает или его не пускает ваш интернет"),
             ("превью на|из \\d+ превью", "Модели почти ничего не понравилось"),
@@ -3594,6 +3594,13 @@ def _harvest_module():
 HARVEST_NAME = re.compile(r"([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)_\d{5,}_[0-9a-f]{8}\.\w+$")      # так парсер называет файлы
 
 
+def web_addresses(text):
+    """Адреса сайтов из любого текста: адрес могли вставить и без https://."""
+    words = [w.strip("()<>\"'.…") for w in re.split(r"[\s,;›]+", str(text))]
+    return list(dict.fromkeys(w if w.startswith(("http://", "https://")) else f"https://{w}" for w in words
+                              if re.fullmatch(r"https?://[^/\s@]+(?:[/?#]\S*)?|(?:[\w-]+\.)+[^\W\d_]{2,}(?:[/?#]\S*)?", w)))
+
+
 def site_host(url):
     """Имя сайта из адреса: «www.Site.com/page» → «site.com». Не адрес: пусто."""
     try:
@@ -5853,9 +5860,9 @@ def take_best(app, model, count, scores=None):
         sure_note(store, done)
     if not done and rule and not problem:
         return (f"🎯 Режим 95%: среди {len(items)} новых фото почти верных сейчас нет (проходят верхние {rule['share']:.1%}). "
-                "Нажмите «Искать сейчас» или выключите режим в «Топ-48».")
+                "Нажмите «Качать отмеченные» или выключите режим в «Топ-48».")
     if not done:
-        return problem.strip() or "Новых достойных фото нет: всё лучшее вы уже оценили или отобрали. Нажмите «Искать сейчас»."
+        return problem.strip() or "Новых достойных фото нет: всё лучшее вы уже оценили или отобрали. Нажмите «Качать отмеченные»."
     text = (f"🏆 Отобрал {len(done)} лучших из {len(items)} новых фото всех папок. "
             + ", ".join(f"{level}/10: {n}" for level, n in sorted(levels.items(), reverse=True))
             + f". Папка {BEST_DIR_NAME}/{AUTO_DIR}.")
@@ -6361,6 +6368,11 @@ h3{font-size:14px;font-weight:600;color:var(--mute);margin:18px 2px 8px}.meter{b
 #sgrid .g b{position:absolute;right:0;bottom:0;padding:8px 12px;font-size:24px;line-height:1;background:#1a1917aa;border-radius:12px 0 0 0;cursor:pointer}
 #sgrid .g u{position:absolute;left:4px;top:4px;text-decoration:none;font-size:16px;background:#1a1917aa;border-radius:8px;padding:2px 5px}
 .find{border-top:1px solid var(--line);padding:12px 0;overflow-wrap:anywhere}.shots{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin:8px 0}.shots:empty{display:none}.shots img{width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:8px}
+.st{display:grid;grid-template-columns:44px minmax(0,1fr);border-top:1px solid var(--line)}.st:first-child{border-top:0}.st>label{display:flex;justify-content:center;padding-top:14px}.st>label input{width:24px;height:24px}
+.st summary{display:block;position:relative;padding:12px 24px 12px 0;color:var(--ink)}.st summary::after{position:absolute;right:6px;top:20px}.st summary b{font-size:16px;overflow-wrap:anywhere}.st.off summary b{color:var(--mute)}
+.st dl{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin:6px 0}.st dl div{display:flex;flex-direction:column-reverse;justify-content:flex-end}.st dd{margin:0;font-size:18px;line-height:1.2;font-weight:650;font-variant-numeric:tabular-nums}.st dd.now{color:var(--lamp)}.st dt{color:var(--mute);font-size:12px}
+.say{margin:0;color:#ded6c9;font-size:14px;line-height:1.35}.say[data-mark=good]{color:var(--leaf)}.say[data-mark=weak],.say[data-mark=dry],.say[data-mark=new]{color:var(--lamp)}.say[data-mark=bad]{color:#e59a8f}
+.lnk{display:grid;grid-template-columns:20px minmax(0,1fr) 44px;gap:10px;align-items:center;padding:4px 0}.lnk span{overflow-wrap:anywhere;font-size:14px}.lnk small{display:block}.lnk button{min-height:44px;padding:0;background:none;border:0;color:var(--mute)}.st .tabs{flex-wrap:wrap;overflow:visible;margin:4px 0 10px}#st_tips p{color:#ded6c9}
 .tabs:empty{display:none}.tabs button.sel{background:#2f4a35}
 #wgrid.alone #w_refs{display:none}#wgrid.alone #w_now{height:60vh}#grid .g div.mid{border-color:#f0a63a}#grid .g div.mid::after{content:"👌";position:absolute;right:6px;top:4px;font-size:22px}
 #wgrid.over img,#wgrid.over #w_refs,#wgrid.over [data-w]{display:none}#wgrid.over #w_info{font-size:18px;line-height:1.5;color:#f4efe6!important;margin:24px 8px!important}#w_now{width:100%;height:42vh;object-fit:contain}#w_refs{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:6px 0}
@@ -6425,13 +6437,18 @@ h3{font-size:14px;font-weight:600;color:var(--mute);margin:18px 2px 8px}.meter{b
 <button id="k_open" class="item"><b>Уборка папки</b><small>Папка автопилота, NEIRO_Best и любая другая</small></button>
 </div></section>
 <section id="tab_sites" hidden>
-<div class="card"><h2>Где искать</h2><p>Сайты, разделы или теги, по одной ссылке в строке. Пусто: выберу сама по вашим любимым тегам.</p>
-<textarea class="sin" id="s_links" rows="3" placeholder="Ссылки, по одной в строке. Можно вместе:&#10;https://сайт/ (весь сайт)&#10;https://сайт/tag/ (все теги)&#10;https://сайт/tag/название (один тег)&#10;Пусто: сам выберу теги по вашему вкусу"></textarea>
-<div class="row"><button id="s_go" class="on">Искать сейчас</button><button id="s_stop">Остановить</button></div>
-<div id="smart_text" class="pre"></div><div id="h_state" class="pre"></div></div>
-<div class="list"><button id="find_open" class="item"><b>Найти новые сайты</b><small>Сама ищу похожие и проверяю на ваш вкус</small></button>
-<button id="v_open" class="item"><b>Смотреть сайт и лайкать</b><small>Понравилось: фото сразу скачается</small></button>
-<button id="q_open" class="item"><b>Проверить сайты</b><small>Можно ли с них качать и есть ли там новое</small></button></div>
+<div class="card"><h2>Мои сайты</h2><p id="st_head"></p>
+<textarea class="sin" id="st_new" rows="2" placeholder="https://сайт/ или https://сайт/tag/название, можно несколько"></textarea>
+<button id="st_add" style="width:100%">Добавить</button>
+<div class="row"><button id="s_go" class="on">Качать отмеченные</button><button id="s_stop">Остановить</button></div>
+<div id="st_msg" class="pre" role="status"></div><button id="st_undo" style="width:100%;margin-top:8px" hidden>Вернуть как было</button></div>
+<div id="st_tip" class="card" hidden><h2>Советую</h2><div id="st_tips"></div><button id="st_plan" style="width:100%">Сделать как советую</button></div>
+<div id="st_card" class="card" hidden><div id="st_rows"></div>
+<small>Топ: ваши 🔥 и 👍 и неоценённые, которым модель даёт 8/10 и выше. Удачных: сколько из 100 понравилось вам, а неоценённые модель ставит в лучшие 10%. В минуту: сколько новых фото даёт сайт, когда с него качаю.</small></div>
+<div class="card"><h2>Как идёт сбор</h2><div id="smart_text" class="pre"></div><div id="h_state" class="pre"></div></div>
+<div class="list"><button id="v_open" class="item"><b>Смотреть сайты и лайкать</b><small>Понравилось: фото сразу скачается</small></button>
+<button id="st_check" class="item"><b>Проверить все сайты</b><small>Открываются ли и можно ли с них качать</small></button>
+<button id="find_open" class="item"><b>Найти новые сайты</b><small>Ищет только по этой кнопке</small></button></div>
 <div id="find_box" class="card" style="display:none"><h2>Новые сайты</h2><p id="find_head"></p>
 <label>Любые теги через запятую. Пусто: ищу сама по вашему вкусу<input class="sin" id="find_q" type="search" enterkeyhint="search" maxlength="400" placeholder="red dress, чулки, latex…"></label>
 <div id="find_tags" class="tabs"></div>
@@ -6444,11 +6461,8 @@ h3{font-size:14px;font-weight:600;color:var(--mute);margin:18px 2px 8px}.meter{b
 <details id="find_why" hidden><summary></summary><div></div></details>
 <div id="find_dead" hidden><button id="find_again" style="width:100%">Проверить неоткрывшиеся ещё раз</button>
 <small>Сайт открывается только через VPN? Включите VPN на телефоне и нажмите эту кнопку: программа пойдёт через него сама. Чтобы качать с такого сайта, VPN тоже должен быть включён.</small></div>
-<details id="find_opts"><summary>Сколько искать и подключать ли самой</summary>
-<div class="row"><label>Искать, пока не найду хороших сайтов<input class="sin" id="find_goal" type="number" min="1" max="50"></label></div>
-<label class="tick"><input type="checkbox" id="find_auto"> Подключать лучшие самой</label>
-<small>Включено: после поиска до трёх лучших сайтов сами попадут в «Где искать», и я начну с них качать. Выключено: только когда вы нажмёте «Добавить».</small>
-</details>
+<details id="find_opts"><summary>Сколько искать</summary>
+<div class="row"><label>Искать, пока не найду хороших сайтов<input class="sin" id="find_goal" type="number" min="1" max="50"></label></div></details>
 <details id="find_more"><summary>Вставить свои сайты или список</summary>
 <p>Каталог, «топ сайтов» или просто понравившийся сайт: проверю его и всё, на что он ссылается.</p>
 <textarea class="sin" id="find_from" rows="2" placeholder="https://…"></textarea>
@@ -6457,7 +6471,6 @@ h3{font-size:14px;font-weight:600;color:var(--mute);margin:18px 2px 8px}.meter{b
 <p>Google и другие не пускают программы на страницу поиска, но у поисковика Brave есть официальный доступ по ключу. С ключом сайты по запросу находятся сами, до 60 за раз.</p>
 <small>Ключ берут на api-dashboard.search.brave.com. Там просят карту, условия и бесплатный объём смотрите на их странице. Ключ хранится только на телефоне.</small>
 <input class="sin" id="find_key" type="password" autocomplete="off" placeholder="Ключ"><button id="find_keyok">Сохранить ключ</button></details></div>
-<div id="q_box" class="card" style="display:none"></div>
 <div class="card"><details><summary>Настройки поиска</summary>
 <div class="row"><label>Скорость<select id="s_speed"><option value="polite">🐢 Вежливо</option><option value="fast">🚀 Быстро</option><option value="max">⚡ Максимум</option></select></label>
 <label>Фото с каждой ссылки<input class="sin" id="s_count" type="number" min="1" max="50000"></label>
@@ -6623,12 +6636,12 @@ function call(path,body){
 // Подробности и фото для ручных инструментов видны на двух вкладках: остальным экранам их не ждать.
 let detailsOld=true,detailsReady=false;
 const detailsSeen=()=>!$('tab_more').hidden||!$('tab_sites').hidden;
-function details(){if(!$('tab_train').hidden)trainerGo();if(!detailsSeen()){detailsOld=true;return}detailsOld=false;call('/next',{mode,min_score:minScore})}
+function details(){if(!$('tab_train').hidden)trainerGo();if(!$('tab_sites').hidden)sitesGo();if(!detailsSeen()){detailsOld=true;return}detailsOld=false;call('/next',{mode,min_score:minScore})}
 const put=(id,text)=>{const e=$(id);if(e.textContent!==text)e.textContent=text};
 const TABS=['home','train','rate','photos','sites','more'];
 function openTab(name){for(const t of TABS){$('tab_'+t).hidden=t!==name;t===name?$('nav_'+t).setAttribute('aria-current','page'):$('nav_'+t).removeAttribute('aria-current')}
  scrollTo(0,0);try{sessionStorage.setItem('neiro_tab',name)}catch(e){}
- if(detailsOld&&detailsReady)details();if(detailsReady&&name==='train')trainerGo()}
+ if(detailsOld&&detailsReady)details();if(detailsReady&&name==='train')trainerGo();if(detailsReady&&name==='sites'){stOrder=[];sitesGo()}}
 for(const t of TABS)$('nav_'+t).onclick=()=>openTab(t);
 try{const t=sessionStorage.getItem('neiro_tab');if(TABS.includes(t))openTab(t)}catch(e){}
 // Ответ на нажатие всплывает над меню на любом экране и уходит сам; касание убирает его сразу.
@@ -6844,11 +6857,12 @@ async function siteMore(){if(siteMoreBusy||siteBusy||siteEnd||!siteCur||!siteCur
   if(r.url)page.last=r.url;const n=siteAdd(r);page.empty=n?0:(page.empty||0)+1;if(!r.url||page.empty>1){siteEnd=true;page.why=r.msg}}
  catch(e){$('v_info').textContent='Не загрузилось. Нажмите «Показать ещё».'}finally{siteMoreBusy=false;siteFoot()}}
 $('sgrid').addEventListener('scroll',()=>{const g=$('sgrid');if(g.scrollTop+g.clientHeight>g.scrollHeight-900)siteMore()});
-$('v_open').onclick=()=>{findCur='';$('v_find').style.display='none';const links=$('s_links').value.split(/[\\s,;]+/).filter(Boolean);
+$('v_open').onclick=()=>siteLook(stLinks());
+function siteLook(links){findCur='';$('v_find').style.display='none';
  $('sgrid').style.display='block';$('v_tabs').textContent='';favLoad();
- siteCur=null;if(!links.length){siteStack=[];siteDraw({items:[],msg:'Выберите любимый тег сверху или вставьте ссылку на сайт в поле «Ссылки». Тегов нет? Откройте любой тег на сайте и нажмите «🤍 В любимые».'});return}
+ siteCur=null;if(!links.length){siteStack=[];siteDraw({items:[],msg:'Выберите любимый тег сверху или впишите сайт в «Мои сайты». Тегов нет? Откройте любой тег на сайте и нажмите «🤍 В любимые».'});return}
  links.forEach(l=>{const b=document.createElement('button');b.textContent=l.replace(/^https?:\\/\\//,'').slice(0,40);b.onclick=()=>{siteStack=[];siteCur=null;siteGo({url:l})};$('v_tabs').appendChild(b)});
- siteStack=[];siteGo({url:links[0]})};
+ siteStack=[];siteGo({url:links[0]})}
 $('v_next').onclick=siteMore;
 $('v_back').onclick=()=>{if(!siteStack.length||siteBusy)return;const o=siteStack.pop();siteCur=o.cur;siteSrc=o.src;siteEnd=o.end;
  $('v_cells').replaceChildren(...o.cells);$('v_tags').replaceChildren(...o.tags);$('v_info').textContent=o.info;favDraw();siteFoot();$('sgrid').scrollTop=o.top};
@@ -6958,14 +6972,38 @@ async function readyGo(start){const run=start?++readyRun:readyRun,box=$('r_box')
    if(x.todo){const t=document.createElement('div');t.style.color='#b3aa9c';t.textContent='→ '+x.todo;d.appendChild(t)}box.appendChild(d)}
   if(r.wait)setTimeout(()=>{if(run===readyRun&&box.style.display!=='none')readyGo(false)},2000)}catch(e){box.textContent='Ошибка связи. Повторите.'}}
 $('r_open').onclick=()=>{const b=$('r_box');if(b.style.display!=='none'){b.style.display='none';return}b.style.display='block';b.textContent='Проверяю…';readyGo(true)};
-let probeRun=0;
-async function probeGo(links){const run=links===undefined?probeRun:++probeRun,box=$('q_box');try{const r=await api('/probe',links===undefined?{}:{links});if(run!==probeRun)return;box.textContent='';
-  const h=document.createElement('b');h.textContent=r.title;box.appendChild(h);
-  for(const x of r.rows){const d=document.createElement('div');d.style.cssText='margin:6px 0;overflow-wrap:anywhere';d.textContent=readyMarks[x.mark]+' '+x.url.split('://')[1]+': '+x.text;box.appendChild(d)}
-  const bad=r.rows.filter(x=>x.mark==='bad').map(x=>x.url);
-  if(!r.wait&&bad.length&&bad.length<r.rows.length){const b=document.createElement('button');b.textContent='Убрать негодные из списка';b.style.width='100%';
-   b.onclick=()=>{$('s_links').value=$('s_links').value.split(/[\\s,;]+/).filter(u=>u&&!bad.includes(u)).join('\\n');$('s_links').dispatchEvent(new Event('change'));b.remove()};box.appendChild(b)}
-  if(r.wait)setTimeout(()=>{if(run===probeRun)probeGo()},1500)}catch(e){box.textContent='Ошибка связи. Повторите.'}}
+let stRun=0,stTimer=0,stWait=false,stRows=[],stOrder=[],stEls={};const stOpen=new Set();
+const stLinks=on=>stRows.filter(x=>!x.old).flatMap(x=>x.links).filter(l=>!on||l.on).map(l=>l.url);
+const mk=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e};
+async function sitesGo(body){const run=++stRun;clearTimeout(stTimer);let r;
+ try{r=await api('/sites',body||{})}catch(e){r={msg:'Ошибка связи. Повторите.'}}
+ if(body||r.msg)$('st_msg').textContent=r.msg||'';if(r.rows&&!r.refused&&body&&body.text&&$('st_new').value===body.text)$('st_new').value='';if(run!==stRun)return;
+ stTimer=setTimeout(()=>{if(!$('tab_sites').hidden&&!document.hidden)sitesGo()},r.wait?1500:5000);if(!r.rows)return;
+ if(stWait&&!r.wait&&!r.msg){const all=r.rows.flatMap(x=>x.links).map(l=>l.check).filter(Boolean);$('st_msg').textContent='Проверила ссылок: '+all.length+', можно качать: '+all.filter(x=>x.mark!=='bad').length+'.'}stWait=r.wait;
+ put('st_head',r.head);$('st_undo').hidden=!r.undo;$('st_tip').hidden=!r.advice.length;$('st_plan').hidden=!r.plan;$('st_card').hidden=!r.rows.length;
+ $('st_tips').replaceChildren(...r.advice.map(t=>mk('p','',t)));
+ if(body&&(body.text||['plan','undo'].includes(body.do)))stOrder=[];   // иначе строки стоят на месте: под пальцем ничего не прыгает
+ const at=x=>{const i=stOrder.indexOf(x.site);return i<0?1e6:i};stRows=r.rows.slice().sort((a,b)=>at(a)-at(b));stOrder=stRows.map(x=>x.site);
+ const old=stEls;stEls={};const list=stRows.map(x=>{const now=JSON.stringify(x),e=old[x.site];return stEls[x.site]=e&&e.now===now?e:{now,el:siteRow(x)}}).map(e=>e.el),box=$('st_rows');
+ if(list.length!==box.children.length||list.some((e,i)=>e!==box.children[i]))box.replaceChildren(...list)}
+function siteTick(on,change){const i=mk('input');i.type='checkbox';i.checked=on;i.onchange=()=>change(i.checked);return i}
+function siteRow(x){const d=mk('div','st'+(x.on?'':' off')),box=mk('label'),more=mk('details'),head=mk('summary'),cells=mk('dl'),all=x.links.map(l=>l.url);
+ const tick=siteTick(x.on,on=>sitesGo({do:'tick',urls:all,on}));tick.setAttribute('aria-label','Качать с '+x.site);tick.indeterminate=x.on&&x.links.some(l=>!l.on);box.appendChild(tick);
+ for(const [value,name] of [[x.n,'скачано'],[x.top,'топ'],[x.good,'удачных'],[x.pace,'в минуту']]){const c=mk('div');c.append(mk('dt','',name),mk('dd',name==='в минуту'&&x.live?'now':'',value===null?'–':value.toLocaleString('ru')));cells.appendChild(c)}
+ const say=mk('p','say',x.say);say.dataset.mark=x.mark;head.append(mk('b','',(x.loved?'💖 ':'')+x.site),cells,say);more.append(head);if(x.more)more.append(mk('p','',x.more));
+ x.links.forEach(l=>{const row=mk('div','lnk'),name=mk('span'),c=l.check,rest=[l.n?'фото: '+l.n:'',l.good===null?'':'удачных '+l.good+' из 100',c===null?'⏳ проверяю…':c?readyMarks[c.mark]+' '+c.text:''].filter(Boolean).join(' · ');
+  name.append(l.url.replace(/^https?:\\/\\/(www\\.)?/,''));if(rest)name.append(mk('small','',rest));const t=siteTick(l.on,on=>sitesGo({do:'tick',urls:[l.url],on}));t.setAttribute('aria-label','Качать: '+l.url);
+  const b=mk('button','','✕');b.setAttribute('aria-label','Убрать ссылку '+l.url);b.onclick=()=>sitesGo({do:'drop',urls:[l.url]});row.append(t,name,b);more.appendChild(row)});
+ if(x.tags.length){const tags=mk('div','tabs');x.tags.forEach(t=>{const b=mk('button','','+ '+(t.mine?'💖 ':'')+t.name+(t.rate===null?'':' · '+t.rate+'%'));b.onclick=()=>sitesGo({do:'tick',urls:[t.url],on:true});tags.appendChild(b)});more.append(mk('p','','Здесь есть теги по вашему вкусу. Нажмите, чтобы качать и их:'),tags)}
+ const acts=mk('div','row'),act=(name,go)=>{const b=mk('button','',name);b.onclick=go;acts.appendChild(b)};
+ act('Смотреть и лайкать',()=>siteLook(x.links.map(l=>l.url)));act('Топ отсюда',()=>{freshF={...sieveNew(),site:x.site};freshOpen('top')});
+ act(x.loved?'Убрать из любимых':'💖 Любимый сайт',async()=>{let m;try{m=(await api('/sitefav',{site:x.site})).msg}catch(e){m='Ошибка связи. Повторите.'}await sitesGo();$('st_msg').textContent=m});
+ act('Проверить',()=>sitesGo({do:'check',urls:all}));act('Убрать сайт',()=>sitesGo({do:'drop',urls:all}));more.append(acts);
+ more.open=stOpen.has(x.site);more.ontoggle=()=>{more.open?stOpen.add(x.site):stOpen.delete(x.site)};d.append(box,more);return d}
+$('st_add').onclick=()=>{const t=$('st_new').value;if(!t.trim()){$('st_new').focus();return}$('st_msg').textContent='Добавляю…';sitesGo({text:t})};
+$('s_go').onclick=()=>{const t=$('st_new').value;$('st_msg').textContent='Запускаю…';sitesGo({do:'go',text:t})};
+$('st_plan').onclick=()=>sitesGo({do:'plan'});$('st_undo').onclick=()=>sitesGo({do:'undo'});$('st_check').onclick=()=>{sitesGo({do:'check'});$('st_card').scrollIntoView({block:'start'})};
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!$('tab_sites').hidden)sitesGo()});
 const findTags=()=>$('find_q').value.split(',').map(x=>x.trim()).filter(Boolean);
 function findMark(){const has=findTags().map(x=>x.toLowerCase());document.querySelectorAll('#find_tags [data-tag]').forEach(b=>{b.className=has.includes(b.dataset.tag.toLowerCase())?'sel':''})}
 $('find_q').oninput=findMark;
@@ -6978,7 +7016,7 @@ function findNext(act){const i=findRows.findIndex(x=>x.site===findCur),site=find
 $('v_fnext').onclick=()=>findNext();$('v_fadd').onclick=()=>findNext('add');$('v_fno').onclick=()=>findNext('no');
 async function findGo(body){const run=++findRun;$('find_go').disabled=true;let r;
  try{r=await api('/finds',body)}catch(e){if(run===findRun){$('find_msg').textContent='Ошибка связи. Повторите.';$('find_go').disabled=false}return}
- linksAdd(r.added);if(run!==findRun)return;$('find_head').textContent=r.head;$('find_go').disabled=r.running;$('find_stop').hidden=!r.running;$('find_auto').checked=!!r.auto;
+ if(r.added.length)sitesGo();if(run!==findRun)return;$('find_head').textContent=r.head;$('find_go').disabled=r.running;$('find_stop').hidden=!r.running;
  if(r.msg||body.do||!r.running)$('find_msg').textContent=r.msg;if(!r.running&&!r.rows.length)$('find_more').open=true;
  if(r.tags)$('find_tags').replaceChildren(...r.tags.map(t=>{const b=document.createElement('button');b.textContent=t;b.dataset.tag=t;b.onclick=()=>{const has=findTags(),n=has.findIndex(x=>x.toLowerCase()===t.toLowerCase());if(n<0)has.push(t);else has.splice(n,1);$('find_q').value=has.join(', ');findMark()};return b}));
  if(r.tags&&r.tags.length>1){const b=document.createElement('button');b.textContent='Все мои теги';b.onclick=()=>{$('find_q').value=r.tags.join(', ');findMark();if(!$('find_go').disabled)$('find_go').onclick()};$('find_tags').prepend(b)}
@@ -7008,8 +7046,7 @@ $('find_paste').onclick=async()=>{let t='';try{t=await navigator.clipboard.readT
  findGo({do:'go',paste:t,q:$('find_q').value,goal:$('find_goal').value})};
 $('find_keyok').onclick=()=>{findGo({do:'key',key:$('find_key').value});$('find_key').value=''};
 $('find_again').onclick=()=>findGo({do:'again'});$('find_goal').onchange=()=>findGo({goal:$('find_goal').value});
-$('find_stop').onclick=()=>findGo({do:'stop'});$('find_auto').onchange=()=>findGo({auto:$('find_auto').checked?1:0});
-$('q_open').onclick=()=>{const b=$('q_box');b.style.display='block';b.textContent='Проверяю…';probeGo($('s_links').value)};
+$('find_stop').onclick=()=>findGo({do:'stop'});
 let savedNext=0,savedBusy=false;
 async function savedGo(first){if(savedBusy||savedNext===null)return;savedBusy=true;try{const r=await api('/saved',{from:savedNext});savedNext=r.next;
   if(first)$('d_cells').textContent='';r.items.forEach(id=>{const d=document.createElement('div'),im=document.createElement('img');im.loading='lazy';im.src='/img?t='+T+'&id='+id+'&s=360';d.appendChild(im);
@@ -7022,17 +7059,12 @@ $('v_close').onclick=()=>{findCur='';$('v_find').style.display='none';$('sgrid')
 setInterval(async()=>{const w=[...document.querySelectorAll('#v_cells div')].filter(d=>d.dataset.state==='wait');
  if(!w.length||siteBusy)return;try{const r=await api('/sitestate',{ids:w.map(d=>+d.dataset.id)});
   w.forEach(d=>{const s=r.states[d.dataset.id];if(s&&s[0]!=='wait')siteSet(d,s[0],s[1])})}catch(e){}},1500);
-let smartLoaded=false,linksSeen='';
-function linksAdd(list){const box=$('s_links'),same=box.value===linksSeen;for(const u of list||[])if(!box.value.split(/[\\s,;]+/).includes(u))box.value=(box.value.trim()+'\\n'+u).trim();if(same)linksSeen=box.value}
-function smartShow(m){$('smart_text').textContent=m.text;const box=$('s_links'),links=m.settings.links;
- if(smartLoaded&&links!==linksSeen&&box.value===linksSeen&&document.activeElement!==box)box.value=linksSeen=links;
- if(smartLoaded)return;smartLoaded=true;linksSeen=links;
- for(const k of ['speed','count','tags','hours','links','total','take','floor','gate'])$('s_'+k).value=m.settings[k];$('s_sure').checked=!!m.settings.sure;$('s_bulk').checked=!!m.settings.bulk}
-function smartRead(){return {speed:$('s_speed').value,count:$('s_count').value,tags:$('s_tags').value,hours:$('s_hours').value,links:$('s_links').value,total:$('s_total').value,take:$('s_take').value,floor:$('s_floor').value,gate:$('s_gate').value,bulk:$('s_bulk').checked?1:0}}
-async function smartSend(go){if(!smartLoaded)return;if(go)$('smart_text').textContent='Запускаю поиск…';const body={...smartRead(),go};if(body.links===linksSeen)delete body.links;   // сайты мог добавить и автопилот
- try{const r=await api('/smart',body);if(body.links!==undefined)linksSeen=body.links;if(go)$('smart_text').textContent=r.msg}catch(e){$('smart_text').textContent='Ошибка связи. Повторите.'}}
-$('s_go').onclick=()=>smartSend(true);
-for(const k of ['speed','count','tags','hours','links','total','take','floor','gate','bulk'])$('s_'+k).onchange=()=>smartSend(false);
+let smartLoaded=false;
+function smartShow(m){$('smart_text').textContent=m.text;if(smartLoaded)return;smartLoaded=true;
+ for(const k of ['speed','count','tags','hours','total','take','floor','gate'])$('s_'+k).value=m.settings[k];$('s_sure').checked=!!m.settings.sure;$('s_bulk').checked=!!m.settings.bulk}
+function smartRead(){return {speed:$('s_speed').value,count:$('s_count').value,tags:$('s_tags').value,hours:$('s_hours').value,total:$('s_total').value,take:$('s_take').value,floor:$('s_floor').value,gate:$('s_gate').value,bulk:$('s_bulk').checked?1:0}}
+async function smartSend(){if(!smartLoaded)return;try{await api('/smart',smartRead())}catch(e){$('smart_text').textContent='Ошибка связи. Повторите.'}}
+for(const k of ['speed','count','tags','hours','total','take','floor','gate','bulk'])$('s_'+k).onchange=smartSend;
 $('s_sure').onchange=async()=>{const on=$('s_sure').checked;try{await api('/smart',{sure:on?1:0})}catch(e){$('s_sure').checked=!on;$('smart_text').textContent='Ошибка связи. Повторите.'}};
 $('s_stop').onclick=()=>call('/act',{mode,act:'harvest-stop'});
 try{$('b_bad').checked=localStorage.getItem('neiro_rest_bad')==='1'}catch(e){}
@@ -7060,10 +7092,10 @@ $('b_all').onclick=()=>bestGo('/bestsave',{chosen:bestShown,shown:bestShown});
 $('b_ok').onclick=()=>{if(bestMore)bestF.all=true;const bad=$('b_bad').checked;bestGo(bad?'/bestsave':'/best',{shown:bestShown,rest_bad:bad})};
 $('grab_btn').onclick=()=>{if(!cur)return;const c=cur;grabIt(c.id,r=>{$('msg').textContent=r.msg;
  if(cur===c&&r.on!==null)$('grab_btn').textContent=r.on?'✅ Скачано (нажмите, чтобы отменить)':'⬇ Скачать это фото'})};
-$('p_btn').onclick=async()=>{await smartSend(false);call('/act',{mode,act:'pilot-toggle',links:$('s_links').value})};
-$('n_btn').onclick=()=>call('/act',{mode,act:'night-toggle',hour:$('n_hour').value,links:$('s_links').value});
+$('p_btn').onclick=async()=>{await smartSend();call('/act',{mode,act:'pilot-toggle'})};
+$('n_btn').onclick=()=>call('/act',{mode,act:'night-toggle',hour:$('n_hour').value});
 $('autotrain_btn').onclick=()=>call('/act',{mode,act:'autotrain-toggle'});
-$('h_find').onclick=()=>call('/act',{mode,act:'tags-find',links:$('s_links').value});
+$('h_find').onclick=()=>call('/act',{mode,act:'tags-find',links:stLinks(true).join(' ')});
 $('h_tag_all').onclick=()=>{tagChecks().forEach(c=>c.checked=true);tagCount()};
 $('h_tag_none').onclick=()=>{tagChecks().forEach(c=>c.checked=false);tagCount()};
 $('h_tag_top').onclick=()=>{tagChecks().forEach((c,i)=>c.checked=i<20);tagCount()};
@@ -7165,6 +7197,7 @@ class Panel:
         self.thumbs_proc, self.thumbs_out = None, None
         self.harvest_last, self.judge_test, self.probes = "", None, {}
         self.finder, self._finds = None, (0, {})
+        self._site_table, self._sites_before = (0.0, 0.0, None, None), None      # страница «Сайты»
         self.fast_left, self.fast_asked, self.fast_tried, self.fast_seen = None, False, False, 0.0
         self._tag_cache = None
         self.grid_items, self.grid_serial, self.grid_done = {}, 1000000, []
@@ -7180,7 +7213,7 @@ class Panel:
         self.gallery_todo = []                    # что переехало: об этом скажем галерее телефона
         self.fresh_queue, self.low_queue, self.kept_queue, self.mine_queue, self.low_bands = [], [], [], [], []
         self.fresh_weak = self.fresh_waiting = 0
-        self._tag_files = (0.0, {})
+        self._tag_files = (0.0, {}, {})
         self.sweep_items, self.sweep_queue = {}, []      # сетка «Уборка папки»
         self.lesson_on, self.best_opened = False, time.time()
         self.versus, self.versus_queue, self.versus_refs, self.versus_rows = {}, [], None, {}      # режим «Сравнение»
@@ -7690,6 +7723,7 @@ class Panel:
             log.close()
         self.harvest = {"proc": proc, "log": log_path, "count": number, "links": len(links),
                         "judge_until": time.time() + JUDGE_FIRST if judge else 0, "net": judge["net"] if judge else "",
+                        "marked": data.get("marked", 0),        # сбор по отмеченным сайтам: галочки на эту минуту
                         "live": live_path, "samples": [], "after": bool(data.get("after", True))}
         names = {"polite": "вежливо", "fast": "быстро", "max": "максимум"}
         return (f"Сбор запущен ({names[speed]}): {len(links)} ссыл., до {number} фото с каждой, без дублей "
@@ -7818,8 +7852,6 @@ class Panel:
         self.autotrain_on = True
         self.app.store.put("autotrain_on", True)
         self.smart_set(harvest_next=0, vision_next=0)
-        if not self.tag_list and not self.harvest_running() and "http" in str(data.get("links", "")):
-            self.tags_find(data)                  # ссылку дали, а тегов ещё нет: находим сами
         self.smart_tick()
         return ("Умный режим включён. Ставьте лайки; когда захотите, нажмите «Лучшие фото». "
                 "Держите телефон на зарядке и Wi-Fi, Termux не закрывайте.")
@@ -7835,7 +7867,7 @@ class Panel:
         ready = "http" in self.smart_settings()["links"] or self.tag_list or self.favourite_links()
         return ("🤖 Автопилот включён: ищу, качаю подряд, пока есть новое, оцениваю, учусь и раз в день отбираю лучшие новые фото. "
                 + ("Держите телефон на зарядке и Wi-Fi, Termux не закрывайте." if ready else
-                   "⚠ Вставьте ссылки на теги или сайты в поле ниже: без них мне негде искать."))
+                   "⚠ Впишите сайты в разделе «Сайты»: без них мне негде искать."))
 
     def sure_mode(self):
         """Черта «режима 95%», если он включён и модель её знает."""
@@ -8155,12 +8187,13 @@ class Panel:
                 and not self.night().get("stage") and now - state.get("pick_ts", 0) >= AUTO_PICK_HOURS * 3600)
 
     def smart_settings(self, data=None):
-        """Настройки поиска: общие для кнопки «Искать сейчас» и для автоматического сбора."""
+        """Настройки поиска: общие для кнопки «Качать отмеченные» и для автоматического сбора."""
         saved = {**SMART_DEFAULTS, **(self.smart_get().get("settings") or {})}
         if data:
+            before = {**saved, "links": ""}
             for key, low, high in (("count", 1, 50000), ("tags", 1, 60), ("hours", 1, 168),
                                    ("total", 0, 50000), ("take", 1, 500), ("floor", 0, 7), ("gate", 0, 9),
-                                   ("strict", 0, 95), ("variety", 0, 1), ("sure", 0, 1), ("bulk", 0, 1), ("night", 0, 1), ("newsites", 0, 1), ("findgoal", 1, 50)):
+                                   ("strict", 0, 95), ("variety", 0, 1), ("sure", 0, 1), ("bulk", 0, 1), ("night", 0, 1), ("findgoal", 1, 50)):
                 try:
                     saved[key] = max(low, min(int(data[key]), high))
                 except (KeyError, TypeError, ValueError):
@@ -8168,11 +8201,11 @@ class Panel:
             if data.get("speed") in ("polite", "fast", "max"):
                 saved["speed"] = data["speed"]
             if isinstance(data.get("links"), str):
-                if data["links"].strip()[:20000] != saved["links"]:
+                if data["links"].strip()[:SITES_WHOLE] != saved["links"]:
                     self.smart_set(links_ts=time.time())
-                saved["links"] = data["links"].strip()[:20000]
+                saved["links"] = data["links"].strip()[:SITES_WHOLE]
             self.smart_set(settings=saved)
-            self.settings_rev += 1
+            self.settings_rev += before != {**saved, "links": ""}      # готовые экраны от списка сайтов не зависят
         return saved
 
     def home_info(self):
@@ -8196,6 +8229,8 @@ class Panel:
             return step("Поставьте первые оценки", f"Нужно хотя бы 30, и лайки, и дизлайки. Сейчас {total}.", "Оценить фото", "grid_btn")
         if not (self.smart_on and state.get("pilot")):
             return step("Включите автопилот", "Дальше модель сама ищет, качает, отбирает и учится. Вам остаётся ставить оценки.", "Включить", "p_btn")
+        if "http" not in self.smart_settings()["links"] and self.links_off():
+            return step("Отметьте сайты", "Ни один сайт не отмечен галочкой, поэтому качать мне неоткуда.", "Открыть «Сайты»", "nav_sites")
         if "http" not in self.smart_settings()["links"] and not self.tag_list and not self.favourite_links():
             return step("Добавьте сайты", "Вставьте ссылки на сайты или теги: без них искать негде.", "Открыть «Сайты»", "nav_sites")
         return next(({key: row[key] for key in ("title", "text", "button", "open")} for row in self.trainer_steps(now) if not row["done"]),
@@ -8241,19 +8276,13 @@ class Panel:
             out.append({"need": need, "title": title, "text": text, "button": button, "open": opens,
                         "did": did, "goal": goal, "done": goal is not None and did >= goal})
         rate, seen = f["low"] or (None, 0)
-        finds = [] if self.smart_settings()["newsites"] else self.find_rows()
-        if finds:
-            best = finds[0]
-            add(50 + 60 * max(0.2, f["repeats"]), "Добавьте найденные сайты", f"Я нашла новые сайты: {len(finds)}. Первый в списке {best['site']}"
-                + (f", модели нравится {best['good']} из {best['seen']} превью" if best.get("judged") and best["seen"] else "") + ". Посмотрите и добавьте подходящие.",
-                "Посмотреть", "find_open")
-        elif f["met"] >= 200 and f["repeats"] >= 0.3 and not f["links_new"]:
-            add(50 + 60 * f["repeats"], "Найдите новые сайты",
-                f"Из 100 встреченных фото {f['repeats'] * 100:.0f} у вас уже есть. На новых сайтах сбор пойдёт быстрее, а модель увидит то, "
-                "о чём ещё не знает ваше мнение.", "Найти сайты", "find_open")
+        if f["met"] >= 200 and f["repeats"] >= 0.3 and not f["links_new"]:
+            add(50 + 60 * f["repeats"], "Впишите новые сайты или теги",
+                f"Из 100 встреченных фото {f['repeats'] * 100:.0f} у вас уже есть. На странице «Сайты» видно, какой сайт уже исчерпан, "
+                "какой стоит качать и какие теги взять.", "Открыть «Сайты»", "nav_sites")
         elif f["hosts"] == 1:
-            add(42, "Добавьте ещё сайты", "Сейчас ищу на одном сайте. Чем разнообразнее источники, тем лучше модель понимает ваш вкус, "
-                "и тем быстрее сбор: сайты качаются одновременно.", "Найти сайты", "find_open")
+            add(42, "Добавьте ещё сайты", "Сейчас качаю с одного сайта. Чем разнообразнее источники, тем лучше модель понимает ваш вкус, "
+                "и тем быстрее сбор: сайты качаются одновременно.", "Открыть «Сайты»", "nav_sites")
         if rate is not None:
             add(45 + 90 * rate, "Найдите пропущенный топ",
                 f"Фото, которым модель дала меньше {f['line']}, понравились вам в {rate:.0%} случаев (из {seen}). "
@@ -8301,10 +8330,6 @@ class Panel:
             wait = state.get("harvest_next", 0) - now
             add("Качает", "Выключено. Включите автопилот на главной." if not on else
                 f"Отдыхаю, следующий сбор {day_time(now + wait)}." if wait > 60 else "Начинаю следующий сбор.", on)
-        found, hunted = len(self.find_rows()), state.get("finder_ts", 0)
-        add("Ищет сайты", "Сейчас проверяет новые сайты." if self.finder_running() else
-            (f"Последний поиск: {day_time(hunted)}" if hunted else "Ещё не искала") + (f", ждут вашего решения: {found}. " if found else ". ")
-            + ("Раз в сутки ищет сама." if pilot else "С автопилотом ищет сама раз в сутки."))
         phone, big = store.get("phone_vec") or {}, store.get("big_vec") or {}
         left = [(phone.get("rated", 0) + phone.get("rest", 0), phone.get("speed") or 0),
                 (big.get("rated", 0) + big.get("top", 0) if self.big_installed() else 0, store.get("big_speed") or 0)]
@@ -8469,7 +8494,9 @@ class Panel:
         now, state, store = time.time(), self.smart_get(), self.app.store
         if self.sweep_moves:
             self.sweep_some(SWEEP_PART)
-        self.finder_tick(now)
+        if state.get("sites_go") and not self.harvest_running():      # «Качать отмеченные» посреди сбора: прежний остановился
+            self.smart_set(sites_go=False)
+            self.smart_harvest(now)
         if self.night_due(now):
             self.night_toggle({"hour": 7})
         if self.night_tick(now):
@@ -8836,9 +8863,11 @@ class Panel:
             site = (good + 20 * base) / (n + 20)
             n, good = links.get(url, (0, 0))
             value[url] = (good + 20 * site) / (n + 20) + (0.1 if site_host(url) in loved else 0)
-        weight = sum(v * v for v in value.values()) or 1.0
-        return ({url: max(1, round(total * (0.2 / len(urls) + 0.8 * v * v / weight))) for url, v in value.items()},
-                value)
+        counts, pull = self.site_counts(), {}
+        for url, v in value.items():              # где почти всё уже есть у вас, нового столько не набрать
+            pull[url] = (v * (1 - 0.7 * (self.site_repeats(counts.get(site_host(url))) or 0))) ** 2
+        weight = sum(pull.values()) or 1.0
+        return {url: max(1, round(total * (0.2 / len(urls) + 0.8 * v / weight))) for url, v in pull.items()}, value
 
     def favourite_links(self):
         """Поле ссылок пустое: любимые теги, а без них ссылки, которые уже давали удачные фото."""
@@ -8850,7 +8879,7 @@ class Panel:
         return [url for _v, url in sorted(good)]
 
     def fresh_places(self, links, pilot=False):
-        """К вашим ссылкам: места по вашему вкусу. Автопилоту несколько всегда, а когда новое по ссылкам кончается, больше.
+        """К вашим ссылкам: места по вашему вкусу на отмеченных сайтах. Автопилоту несколько всегда, а когда новое кончается, больше.
 
         Это любимые теги и теги удачных фото (их адреса сборщик запоминает на тех же сайтах), удачные ссылки и найденные теги."""
         try:
@@ -8864,12 +8893,13 @@ class Panel:
         count = PLACES_STUCK if stuck else PLACES_DRY if dry else PLACES_MORE if pilot else 0
         if not count:
             return []
-        known, now = set(re.split(r"[\s,;]+", links)), time.time()
+        known, now, key = set(re.split(r"[\s,;]+", links)), time.time(), _harvest_module().site_key
+        mine, off = {key(url) for url in known}, set(self.links_off())
         found = self.favourite_links()[:60]
         if self.tag_list:
             found += [self.tag_list[i].get("url", "") for i in self.smart_tags(max(5, count))[0]]
         used = self.app.store.get("place_used") or {}     # недавние отдыхают: каждый раз другие места
-        found = [url for url in dict.fromkeys(found) if url.startswith("http") and url not in known]
+        found = [url for url in dict.fromkeys(found) if url.startswith("http") and url not in known | off and key(url) in mine]
         return sorted(found, key=lambda url: now - used.get(url, 0) < SMART_TAG_REST)[:count]
 
     def smart_harvest(self, now):
@@ -8878,7 +8908,7 @@ class Panel:
         if free < SMART_FREE_GB:
             self.smart_note = f"Сбор на паузе: свободно {free:.1f} ГБ, нужно хотя бы {SMART_FREE_GB}."
             return
-        request = {"count": settings["count"], "speed": settings["speed"], "after": False}
+        request = {"count": settings["count"], "speed": settings["speed"], "after": False, "marked": now}
         if "http" in settings["links"]:
             more = self.fresh_places(settings["links"], bool(state.get("pilot")))
             request.update(links="\n".join([settings["links"], *more]), tags=settings["tags"], spread=True)
@@ -8886,6 +8916,9 @@ class Panel:
             if more:
                 used = {**(self.app.store.get("place_used") or {}), **dict.fromkeys(more, now)}
                 self.app.store.put("place_used", dict(sorted(used.items(), key=lambda kv: -kv[1])[:2000]))
+        elif self.links_off():
+            self.smart_note = "Ни один сайт не отмечен. Поставьте галочки на странице «Сайты»."
+            return
         elif self.tag_list:
             chosen, why = self.smart_tags(settings["tags"])
             request.update(tag_idx=chosen, exact=True)
@@ -8907,6 +8940,258 @@ class Panel:
             used = self.app.store.get("smart_tag_used") or {}
             used.update({self.tag_list[i].get("url", ""): now for i in chosen})
             self.app.store.put("smart_tag_used", dict(sorted(used.items(), key=lambda kv: -kv[1])[:5000]))
+
+    # ── Страница «Сайты»: сколько дал каждый, с каких качать (галочки) и что советую ──
+    def links_off(self):
+        """Ссылки без галочки: остаются в списке, но сбор их не берёт."""
+        on = set(self.my_links())
+        return [url for url in self.app.store.get("links_off") or [] if url not in on]
+
+    def links_put(self, on, off):
+        self.smart_settings({"links": "\n".join(on)})
+        self.app.store.put("links_off", [url for url in off if url not in on][-2000:])
+
+    def site_counts(self, ended=None, end=0.0):
+        """Чем кончались встречи с фото на каждом сайте: {сайт: {ts, last: последний сбор, run: этот сбор, mix: недавние сборы}}.
+
+        ended: закончившийся сбор, запомнить его (в mix прошлые сборы весят вдвое меньше). Без него: вместе с идущим сейчас."""
+        kept, live = self.app.store.get("site_counts") or {}, ended
+        if live is None:
+            try:
+                live = json.loads((Path(self.app.db_path).parent / "harvest_live.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                live = {}
+        sites = dict(kept.get("sites") or {})
+        if not isinstance(live, dict) or not live.get("started") or live["started"] == kept.get("start"):
+            return sites
+        now = ended is None and self.harvest_running()
+        for name, row in (live.get("sites") or {}).items():
+            site, row = name.lower().removeprefix("www."), {k: v for k, v in row.items() if v}
+            old = sites.get(site) or {}
+            if row:
+                mix = old.get("mix") or {}
+                sites[site] = {**old, "mix": {k: round(mix.get(k, 0) / 2 + row.get(k, 0), 1) for k in mix.keys() | row.keys()},
+                               **({"run": row} if now else {"last": row, "ts": end or live["started"]})}
+        if ended is not None:
+            self.app.store.put("site_counts", {"start": live["started"], "sites": sites})
+        return sites
+
+    @staticmethod
+    def site_repeats(count):
+        """Какая доля встреченных на сайте фото у вас уже есть. None: встретилось меньше 50."""
+        mix = (count or {}).get("mix") or {}
+        total = lambda *keys: sum(mix.get(key, 0) for key in keys)
+        known, new = total("skipped", "duplicates"), max(total("looked", "trusted"), total("saved", "refused"))
+        return known / (known + new) if known + new >= 50 else None
+
+    def site_table(self):
+        """Счёт по всем фото: ({сайт: {n, day, top, pace, seen, good}}, обычная доля удачных, {ссылка: [фото, удачных]})."""
+        db, began, (made, took, had, ready) = self.app.store.db, time.time(), self._site_table
+        mark = (db.execute("SELECT COUNT(*) FROM photo_from").fetchone()[0], self.scores_mark())
+        if began - made < (SITES_FRESH if had == mark else 3 + 20 * took):      # пришли новые фото: чуть раньше
+            return ready
+        midnight = time.mktime((*time.localtime()[:3], 0, 0, 0, 0, 0, -1))
+        links, hosts, base = self.source_stats()
+        rates, rated = self.site_rates()[0], {h for h, in db.execute("SELECT dhash FROM ratings WHERE dhash IS NOT NULL")}
+        table = {site: {"n": n, "day": 0, "top": rates.get(site, (0, 0, 0))[2], "pace": None, "seen": 0, "good": 0}
+                 for site, n in db.execute("SELECT site,COUNT(*) FROM photo_from GROUP BY site")}
+        times, bounds = {}, path_bounds(str(Path(self.app.source) / "Harvest") + "/")
+        for site, hsh, path, when in db.execute("SELECT f.site,f.dhash,p.path,p.mtime FROM photos p JOIN photo_from f ON f.dhash=p.dhash "
+                                                "WHERE p.path>=? AND p.path<?", bounds):
+            table[site]["day"] += when >= midnight
+            table[site]["top"] += path in self.scores and self.scores[path][0] >= 7.5 and hsh not in rated
+            times.setdefault(site, []).append(when)
+        for site, moments in times.items():       # скорость по времени файлов: перерывы между сборами не в счёт
+            moments = sorted(moments)[-500:]
+            spent = sum(gap if gap <= 600 else 60 for gap in (b - a for a, b in zip(moments, moments[1:])))
+            table[site]["pace"] = min(999.0, len(moments) / max(1, spent) * 60) if len(moments) >= 20 else None
+        for host, (seen, good) in hosts.items():
+            cell = table.get(host.lower().removeprefix("www."))
+            if cell:
+                cell["seen"] += seen
+                cell["good"] += good
+        self._site_table = (time.time(), time.time() - began, mark, (table, base, links))
+        return self._site_table[3]
+
+    def site_rows(self):
+        """Строки страницы: по каждому сайту ссылки с галочками, счёт, теги по вкусу и совет."""
+        (table, base, starts), counts, flow = self.site_table(), self.site_counts(), {}
+        if self.harvest_running() and self.harvest.get("kind") != "tags":
+            live = self.harvest_read()            # первую минуту: средняя с начала сбора
+            recent = self.harvest_recent(live) or {"sites": live.get("sites") or {}, "minutes": max(0.2, (time.time() - live.get("started", time.time())) / 60)}
+            flow = {name.removeprefix("www."): row.get("saved", 0) / recent["minutes"] for name, row in recent["sites"].items()}
+        groups, store = {}, self.app.store
+        for on, urls in ((True, self.my_links()), (False, self.links_off())):
+            for url in urls:
+                groups.setdefault(site_host(url), []).append((url, on))
+        mine, gone, loved = set(groups), set(store.get("sites_gone") or []), set(store.get("liked_sites") or [])
+        for url in sorted(starts, key=lambda u: -(starts[u][1] + 5 * base) / (starts[u][0] + 5)):      # откуда качала раньше: лучшие ссылки
+            site = site_host(url)
+            if site and site not in mine and site not in gone and len(groups.get(site, ())) < 3:
+                groups.setdefault(site, []).append((url, False))
+        likes, unsafe = self.fav_tags()["tags"], _harvest_module().UNSAFE
+        self.site_tags()
+        rows = []
+        for site, links in groups.items():
+            cell = table.get(site) or {"n": 0, "day": 0, "top": 0, "pace": None, "seen": 0, "good": 0}
+            count, here, listed = counts.get(site) or {}, self._tag_files[2].get(site, {}), {url for url, _on in links}
+            repeats, last, run = self.site_repeats(count), count.get("last") or {}, count.get("run") or {}
+            tags = [{"name": t["name"], "url": here[t["name"]], "rate": t["rate"], "mine": t["mine"]} for t in likes
+                    if here.get(t["name"]) and here[t["name"]] not in listed and not unsafe.search(t["name"])][:6]
+            more = [f"Сегодня скачано {cell['day']}." if cell["day"] else "", f"В этом сборе уже {run['saved']}." if run.get("saved") else "",
+                    f"Прошлый сбор, {day_time(count['ts'])}: {last.get('saved', 0)} фото." if count.get("ts") else "",
+                    f"Из 100 встреченных {repeats * 100:.0f} уже есть у вас." if repeats is not None else ""]
+            row = {"site": site, "on": any(on for _url, on in links), "old": site not in mine, "loved": site in loved, "n": max(cell["n"], run.get("saved", 0)), "top": cell["top"],
+                   "good": round(100 * cell["good"] / cell["seen"]) if cell["seen"] >= 20 else None,
+                   "pace": round(flow[site]) if flow.get(site) else round(cell["pace"]) if cell["pace"] else None, "live": bool(flow.get(site)),
+                   "more": " ".join(filter(None, more)), "tags": tags,
+                   "links": [{"url": url, "on": on, "n": starts.get(url, (0, 0))[0], "check": self.probes.get(url, False),
+                              "good": round(100 * starts[url][1] / starts[url][0]) if starts.get(url, (0, 0))[0] >= 20 else None} for url, on in links]}
+            row["mark"], row["say"], row["want"] = self.site_say(row, cell, base, repeats, last)
+            row["value"] = (cell["good"] + 20 * base) / (cell["seen"] + 20) * (1 - 0.7 * (repeats or 0))
+            rows.append(row)
+        return sorted(rows, key=lambda row: (not row["on"], row["mark"] == "bad", -row["value"])), base
+
+    @staticmethod
+    def site_say(row, cell, base, repeats, last):
+        """Совет по одному сайту: (метка, слова, ставить ли галочку; None: решайте сами)."""
+        checks = [link["check"] for link in row["links"] if link["check"]]
+        rate, usual = (cell["good"] + 20 * base) / (cell["seen"] + 20), f"обычно {base * 100:.0f}"
+        if checks and len(checks) == len(row["links"]) and all(x["mark"] == "bad" for x in checks) and not row["live"]:
+            return "bad", f"Не получится: {checks[0]['text']}", False
+        if last and not last.get("saved") and not last.get("pages") and not row["live"] and not any(x["mark"] == "ok" for x in checks):
+            if last.get("robots"):
+                return "bad", "Сайт запрещает программам ходить по нему. Снимите галочку.", False
+            if last.get("errors"):
+                return "bad", "В прошлый раз не открылся. Нужен VPN? Включите его и нажмите «Проверить». Иначе снимите галочку.", None
+        if not last and cell["seen"] < 30 and row["n"] > cell["n"]:
+            return "ok", "Качаю отсюда впервые. Совет будет, когда наберутся фото.", None
+        if not cell["n"] and not last:
+            return "new", "Ещё не качала. Один сбор, и станет видно, стоит ли.", True
+        if cell["seen"] >= 60 and rate < 0.5 * base and not row["loved"]:
+            return "weak", f"Удачных мало: {row['good']} из 100, {usual}. Снимите галочку, время уйдёт на сайты получше.", False
+        if repeats is not None and repeats >= 0.8:
+            return "dry", f"Почти всё уже скачано: из 100 встреченных {repeats * 100:.0f} есть у вас. " + (
+                "Возьмите другие теги, они внутри." if row["tags"] else "Впишите другой раздел или тег этого сайта."), None
+        if cell["seen"] >= 30 and rate >= 1.25 * base:
+            return "good", f"Один из лучших: удачных {row['good']} из 100, {usual}. Качайте отсюда.", True
+        if cell["seen"] < 30:
+            return "ok", "Пока мало фото, чтобы судить.", None
+        return "ok", f"Обычный сайт: удачных {row['good']} из 100, {usual}.", None
+
+    @staticmethod
+    def site_plan(rows):
+        """Общий совет: (строки для человека, что поменять: {on, off, tags})."""
+        names = lambda found: ", ".join(row["site"] for row in found[:5]) + (f" и ещё {len(found) - 5}" if len(found) > 5 else "")
+        pick = lambda on, *marks: [row for row in rows if row["on"] == on and row["mark"] in marks]
+        best, back, fresh = pick(True, "good"), pick(False, "good"), pick(False, "new")
+        weak, dead, dry = pick(True, "weak"), [r for r in pick(True, "bad") if r["want"] is False], pick(True, "dry")
+        if len(weak) + len(dead) == sum(row["on"] for row in rows) and not back + fresh:
+            weak, dead = [], []                   # совсем без сайтов не оставляем
+        lines, tags = [], []
+        for found, text in ((back, "Поставьте галочку: {}. Там вам нравится чаще обычного."), (fresh, "Попробуйте: {}. Ещё ни разу не качала."),
+                            (weak, "Снимите галочку: {}. Удачных фото там мало."), (dead, "Снимите галочку: {}. Качать оттуда не получится.")):
+            if found:
+                lines.append(text.format(names(found)))
+        for row in dry + [row for row in best if sum(link["on"] for link in row["links"]) < 6]:
+            chosen = [tag for tag in row["tags"] if tag["url"] not in tags][:3]
+            if chosen and len(tags) < 12:
+                tags += [tag["url"] for tag in chosen]
+                lines.append((f"{row['site']} почти исчерпан, возьмите там другие теги: " if row["mark"] == "dry" else f"На {row['site']} есть теги по вашему вкусу: ")
+                             + ", ".join(tag["name"] for tag in chosen) + ".")
+        stuck = [row for row in dry if not row["tags"]]
+        if stuck:
+            lines.append(f"Почти всё скачано: {names(stuck)}. Впишите другой раздел или другой сайт.")
+        if best:
+            lines.append(f"Лучше всего сейчас: {names(best)}.")
+        if sum(row["on"] for row in rows) == 1:
+            lines.append("Впишите ещё сайт или два: разные сайты качаются одновременно, и сбор идёт быстрее.")
+        return lines, {"on": [r["site"] for r in back + fresh], "off": [r["site"] for r in weak + dead], "tags": tags}
+
+    def sites_add(self, text):
+        """Вписанные вами адреса: сразу с галочкой и сразу на проверку."""
+        found = [url if urlparse(url).path or "?" in url else url + "/" for url in web_addresses(str(text)[:200000])]
+        safe = [url for url in found if not _harvest_module().UNSAFE.search(url)]
+        on, off = self.my_links(), self.links_off()
+        fresh = [url for url in safe if url not in on]
+        if not found:
+            return "Не вижу здесь адреса. Пример: https://сайт/tag/название"
+        if not safe:
+            return "Такое не качаю: это запрещают правила безопасности программы."
+        if not fresh:
+            return "Это уже есть в списке и отмечено."
+        if len("\n".join(on + fresh)) > SITES_WHOLE:
+            return "Список слишком длинный. Уберите лишние сайты или снимите с них галочки."
+        gone = set(self.app.store.get("sites_gone") or []) - {site_host(url) for url in fresh}
+        self.app.store.put("sites_gone", sorted(gone))
+        self.links_put(on + fresh, off)
+        self.probe(fresh)
+        return f"Добавлено ссылок: {len(fresh)}. Проверяю, можно ли с них качать."
+
+    def sites(self, data):
+        """Страница «Сайты»: галочки, добавить, убрать, проверить, качать отмеченные. В ответ строки со счётом и советы."""
+        do, msg, store = str(data.get("do") or ""), "", self.app.store
+        urls = [url for url in data.get("urls") or [] if isinstance(url, str) and url.startswith(("http://", "https://"))]
+        refused = False
+        if str(data.get("text") or "").strip():
+            msg = self.sites_add(data["text"])
+            refused = msg.startswith(("Не вижу", "Такое", "Список"))
+        on, off, gone = self.my_links(), self.links_off(), store.get("sites_gone") or []
+        keep = lambda: setattr(self, "_sites_before", (on, off, gone))
+        if do == "tick" and urls:
+            asked = {site_host(url) for url in urls}
+            off += [link["url"] for row in self.site_rows()[0] if row["old"] and row["site"] in asked for link in row["links"]]
+            on, off = (on + [u for u in urls if u not in on], off) if data.get("on") else ([u for u in on if u not in urls], off + urls)
+            if len("\n".join(on)) > SITES_WHOLE:
+                msg = "Отмечено слишком много ссылок. Снимите галочки с лишних."
+            else:
+                self.links_put(on, list(dict.fromkeys(off)))
+                if self.harvest_running():
+                    msg = "Запомнила, учту в следующем сборе. Нужно сразу: «Качать отмеченные»."
+        elif do == "drop" and urls:
+            keep()
+            self.links_put([u for u in on if u not in urls], [u for u in off if u not in urls])
+            left = {site_host(u) for u in self.my_links() + self.links_off()}
+            store.put("sites_gone", sorted({*gone, *(site_host(u) for u in urls)} - left))
+            msg = "Убрала из списка. Скачанные фото остались."
+        elif do == "plan":
+            keep()
+            rows = self.site_rows()[0]
+            plan, links = self.site_plan(rows)[1], {row["site"]: [link["url"] for link in row["links"]] for row in rows}
+            more = [u for site in plan["on"] for u in links[site]] + plan["tags"]
+            less = {u for site in plan["off"] for u in links[site]}
+            on = list(dict.fromkeys([u for u in on if u not in less] + more))
+            if len("\n".join(on)) <= SITES_WHOLE:
+                self.links_put(on, list(dict.fromkeys([*off, *less])))
+                msg = "Готово, сделала по совету. Чтобы качать сразу, нажмите «Качать отмеченные»."
+            else:
+                msg = "Список слишком длинный. Уберите лишние сайты."
+        elif do == "undo" and self._sites_before:
+            on, off, gone = self._sites_before
+            self._sites_before = None
+            self.links_put(on, off)
+            store.put("sites_gone", gone)
+            msg = "Вернула как было."
+        elif do == "check":
+            self.probe(urls or on + off)
+        elif do == "go" and not refused:
+            self._sites_before = None
+            if not self.harvest_running():
+                msg = self.smart_config({"go": True})["msg"]
+            elif self.harvest.get("marked", 0) >= self.smart_get().get("links_ts", 0) and self.harvest.get("marked"):
+                msg = "Уже качаю с отмеченных сайтов."
+            else:
+                self.harvest_stop("перезапущен с новыми галочками")
+                self.smart_set(sites_go=True, once=True, once_ts=time.time())
+                msg = "Останавливаю прежний сбор и сразу начинаю с отмеченных сайтов."
+        rows, base = self.site_rows()
+        lines, plan = self.site_plan(rows)
+        marked = sum(row["on"] for row in rows)
+        head = (f"Отмечено сайтов: {marked} из {len(rows)}. Скачано с них всего {sum(row['n'] for row in rows)}, из них топ: {sum(row['top'] for row in rows)}."
+                if rows else "Впишите сайт, раздел или тег. Проверю, можно ли с него качать, и буду показывать, что он даёт.")
+        return {"msg": msg, "head": head, "rows": [{k: v for k, v in row.items() if k not in ("want", "value")} for row in rows], "advice": lines,
+                "plan": any(plan.values()), "undo": bool(self._sites_before), "refused": refused,
+                "wait": any(link["check"] is None for row in rows for link in row["links"])}
 
     # ── Искатель новых сайтов: отдельный процесс neiro_finder.py, сюда приходят его находки ──
     def finder_state(self):
@@ -8930,7 +9215,7 @@ class Panel:
         """Имена сайтов, которые у вас уже подключены или с которых уже качали."""
         key = _harvest_module().site_key
         folders = [f"http://{path.name}/" for path in Path(self.app.source).glob("Harvest/*") if path.is_dir()]
-        return {key(url) for url in [*self.my_links(), *folders]} - {""}
+        return {key(url) for url in [*self.my_links(), *self.links_off(), *folders]} - {""}
 
     def my_links(self):
         return [url for url in re.split(r"[\s,;]+", self.smart_settings()["links"]) if url.startswith(("http://", "https://"))]
@@ -8956,7 +9241,7 @@ class Panel:
         except OSError:
             return ""
 
-    def finder_start(self, given="", again=False, auto=False, query="", paste=""):
+    def finder_start(self, given="", again=False, query="", paste=""):
         if self.finder_running():
             return "Уже ищу новые сайты."
         script = Path(__file__).resolve().parent / "neiro_finder.py"
@@ -8968,11 +9253,7 @@ class Panel:
         if harvest.UNSAFE.search(f"{query} {phrase}"):
             return "Такое не ищу: это запрещают правила безопасности программы."
 
-        def addresses(text):                      # адрес могли вставить и без https://
-            words = [w.strip("()<>\"'.…") for w in re.split(r"[\s,;›]+", str(text))]
-            return list(dict.fromkeys(w if w.startswith(("http://", "https://")) else f"https://{w}" for w in words
-                                      if re.fullmatch(r"https?://[^/\s@]+(?:[/?#]\S*)?|(?:[\w-]+\.)+[^\W\d_]{2,}(?:[/?#]\S*)?", w)))
-        given, found = addresses(given)[:FINDER_GIVEN], addresses(str(paste)[:200000])[:FINDER_LIMIT]
+        given, found = web_addresses(given)[:FINDER_GIVEN], web_addresses(str(paste)[:200000])[:FINDER_LIMIT]
         if paste and not found:
             return "В скопированном нет адресов сайтов. Выделите на странице поиска всё и скопируйте ещё раз."
         seeds = []
@@ -8981,7 +9262,7 @@ class Panel:
             seeds += [f"{parts.scheme}://{parts.netloc}/", url] if sum(urlparse(s).netloc == parts.netloc for s in seeds) < 3 else []
         seeds = list(dict.fromkeys(seeds))[:60]
         if not (seeds or given or found or again or phrase and self.search_key() or self.finder_state().get("queue")):
-            return "Мне нужно от чего-то оттолкнуться: вставьте в поле «Где искать» хотя бы один сайт или дайте страницу со списком сайтов."
+            return "Мне нужно от чего-то оттолкнуться: впишите в «Мои сайты» хотя бы один сайт или дайте страницу со списком сайтов."
         try:
             near = json.loads((folder / harvest.NEAR_SITES).read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -9000,7 +9281,7 @@ class Panel:
                 "look": 8 if judge and judge["net"] == "emb" else 16, "limit": FINDER_LIMIT, "goal": self.smart_settings()["findgoal"],
                 "phrase": phrase, "ask": ask, "found": found,
                 "own": list(dict.fromkeys(f"{p.scheme}://{p.netloc}/" for p in map(urlparse, self.my_links()))),
-                "budget": FINDER_AUTO if auto else FINDER_HAND, "again": again, "given": given, "seeds": seeds, "near": near,
+                "budget": FINDER_TIME, "again": again, "given": given, "seeds": seeds, "near": near,
                 "tags": {t["name"]: 1.0 if t["mine"] else (t["rate"] or 0) / 100 for t in self.fav_tags()["tags"]}, "rates": rates,
                 "skip": sorted(self.my_sites() | (set(self.app.store.get("site_finds") or {}) - asked))}
         conf_path, log_path = folder / "finder.json", folder / "logs" / "finder.log"
@@ -9025,28 +9306,6 @@ class Panel:
         else:
             return "Поиск сайтов сейчас не идёт."
         return "Поиск сайтов остановлен, найденное сохранено."
-
-    def finder_due(self, now):
-        """Пора ли автопилоту искать сайты: раз в сутки, а если в последнем сборе почти всё повторы, то чаще."""
-        state = self.smart_get()
-        if not (self.smart_on and state.get("pilot") and "http" in self.smart_settings()["links"]):
-            return False
-        last = (self.harvest_runs() or [{}])[-1]
-        known, new = last.get("known", 0), max(last.get("looked", 0), last.get("saved", 0) + last.get("refused", 0))
-        return now - state.get("finder_ts", 0) >= (FINDER_SOON if known > 0.5 * max(known + new, 200) else FINDER_EVERY)
-
-    def finder_tick(self, now):
-        """Запустить поиск, когда пора, а по его окончании добавить лучшие сайты, если это разрешено."""
-        live = self.finder_state().get("live") or {}
-        if live.get("ended") and live["ended"] != self.smart_get().get("finder_seen") and not self.finder_running():
-            added = []
-            if self.smart_settings()["newsites"]:
-                sure = [row for row in self.find_rows() if row["seen"] >= FINDER_SEEN and row["good"] >= FINDER_SURE * row["seen"]
-                        and row["known"] < row["seen"] / 2 and row["mark"] == "ok" and not row["own"]]
-                added = [row["site"] for row in sure[:FINDER_TAKE] if self.find_add(row["site"])]
-            self.smart_set(finder_seen=live["ended"], finder_added=added)
-        if not self.harvest_running() and not self.finder_running() and self.finder_due(now):
-            self.finder_start(auto=True)
 
     def find_rows(self):
         """Подходящие сайты, о которых вы ещё не решили: сначала с ответом на запрос, дальше лучшие первыми."""
@@ -9088,8 +9347,6 @@ class Panel:
     def finds(self, data):
         """Экран «Найти новые сайты»."""
         msg, added, site = "", [], str(data.get("site") or "")
-        if data.get("auto") is not None:
-            self.smart_settings({"newsites": 1 if data["auto"] else 0})
         if data.get("goal"):
             self.smart_settings({"findgoal": data["goal"]})
         if data.get("do") == "key":
@@ -9097,7 +9354,7 @@ class Panel:
                    "Это не похоже на ключ." if data.get("key") else "Ключ удалён.")
         elif data.get("do") == "add":
             added = self.find_add(site)
-            msg = (f"{site} подключён. " + ("Возьму его в следующий сбор." if self.smart_on else "Нажмите «Искать сейчас», чтобы качать с него.")
+            msg = (f"{site} подключён. " + ("Возьму его в следующий сбор." if self.smart_on else "Нажмите «Качать отмеченные», чтобы качать с него.")
                    if added else "Не получилось добавить: список ссылок переполнен, уберите лишние.")
         elif data.get("do") == "no":
             self.find_decide(site, "no")
@@ -9139,13 +9396,10 @@ class Panel:
                 + (": найдите ещё в браузере, кнопка ниже." if ask else ": вставьте ниже свои сайты или страницу со списком, или напишите, что искать.") if over and not live.get("note") else "")
         else:
             head = "Посмотрю, на кого ссылаются ваши сайты, зайду на каждый новый и покажу, что там нравится модели."
-        added_self = self.smart_get().get("finder_added") or []
-        if added_self and not running:
-            head += " Сама подключила: " + ", ".join(added_self) + "."
         unsafe = _harvest_module().UNSAFE
         tags = [t["name"] for t in self.fav_tags()["tags"] if not unsafe.search(t["name"])][:12] if data.get("do") == "open" else None
         web = f"https://duckduckgo.com/?kp=-2&q={quote(' OR '.join(phrase.split(', ')[:5]) + ' photo gallery')}" if ask else ""      # откроет ваш браузер
-        return {"ask": phrase, "web": web, "key": bool(self.search_key()), "running": running, "msg": msg, "head": head.strip(), "rows": out, "added": added, "auto": self.smart_settings()["newsites"], "tags": tags,
+        return {"ask": phrase, "web": web, "key": bool(self.search_key()), "running": running, "msg": msg, "head": head.strip(), "rows": out, "added": added, "tags": tags,
                 "goal": self.smart_settings()["findgoal"], "dead": sum(bool(r.get("net")) for r in (state.get("checked") or {}).values()),
                 "given": self.find_given(state, running), "left": len(state.get("queue") or {}), "why": self.find_why(live.get("started", 0), state)}
 
@@ -9186,7 +9440,7 @@ class Panel:
         state, lines, settings = self.smart_get(), [], self.smart_settings()
         if not self.smart_on and not state.get("once"):
             return {"on": False, "settings": settings, "text": self.smart_note or
-                    "Включите автопилот на главной или нажмите «Искать сейчас», чтобы поискать один раз."}
+                    "Включите автопилот на главной или нажмите «Качать отмеченные», чтобы поискать один раз."}
         vectors = self.app.store.get("phone_vec") or {}
         if vectors.get("rated", 0) + vectors.get("rest", 0):
             left, speed = vectors["rated"] + vectors["rest"], vectors.get("speed") or 0
@@ -9302,12 +9556,12 @@ class Panel:
         if repeats:
             return {"items": [], "more": True, "sieve": buttons,
                     "msg": "Новое закончилось. Остались кадры из тех же съёмок, что вы уже видели, и фото послабее. "
-                           "Нажмите «Искать сейчас», чтобы найти свежие."}
+                           "Нажмите «Качать отмеченные», чтобы найти свежие."}
         if want and not out:
             return {"items": [], "more": False, "sieve": buttons,
                     "msg": f"Новые фото закончились: {want}. Выберите другое или «Все»."}
         return {"items": out, "more": more and not out and not data.get("all"), "sieve": buttons, "msg": note if out else
-                f"Достойных 9–10 больше нет: лучшие {BEST_GRID_TOP}% просмотрены. Найдите новые («Искать сейчас») или посмотрите остальные." if more else
+                f"Достойных 9–10 больше нет: лучшие {BEST_GRID_TOP}% просмотрены. Найдите новые («Качать отмеченные») или посмотрите остальные." if more else
                 "Новых лучших фото пока нет: дождитесь подсчёта рейтинга или следующего сбора."}
 
     def grab_item(self, item, score=9.0, origin="manual"):
@@ -9408,7 +9662,7 @@ class Panel:
         if not self.versus_queue and rows:
             return {"msg": self.lesson_finish(rows)}
         if not self.versus_queue:
-            return {"msg": "Новых фото нет: найдите их («Искать сейчас») или дождитесь рейтинга."}
+            return {"msg": "Новых фото нет: найдите их («Качать отмеченные») или дождитесь рейтинга."}
         item = self.versus_queue.pop(0)
         near = [dict(n) for n in item.pop("near", None) or () if Path(n["path"]).is_file()]      # посчитано заранее
         if len(near) < 2:
@@ -9926,8 +10180,8 @@ class Panel:
             note = f"Новых фото с баллом от {line} сейчас нет. " + (
                 "Сбор идёт, загляните сюда чуть позже." if self.harvest_running() else
                 "Новых ещё проверяет нейросеть, подождите немного." if self.fresh_waiting else
-                "Нажмите «Искать сейчас»." if settings["links"] or self.tag_list else
-                "Вставьте ссылки в разделе «Сайты» и нажмите «Искать сейчас».")
+                "Нажмите «Качать отмеченные»." if settings["links"] or self.tag_list else
+                "Вставьте ссылки в разделе «Сайты» и нажмите «Качать отмеченные».")
         return {"items": out, "next": at if at < len(self.fresh_queue) else None, "weak": self.fresh_weak,
                 "waiting": self.fresh_waiting, "floor": line, "note": note, "sieve": self.fresh_sieve,
                 "bands": self.fresh_bands, "first": self.fresh_first, "orders": ["new", "best", "low"]}
@@ -10010,7 +10264,7 @@ class Panel:
         return {"items": out, "next": at if at < len(self.live_queue) else None, "weak": 0, "waiting": 0, "floor": 0,
                 "bands": self.live_bands, "first": f"За сутки · {self.live_total}", "orders": ["new", "best", "low"], "live": now,
                 "note": "" if out else "За это время новых фото нет. " + (
-                    "Сбор идёт, появятся сами." if self.harvest_running() else "Сбор сейчас стоит: включите автопилот или нажмите «Искать сейчас».")}
+                    "Сбор идёт, появятся сами." if self.harvest_running() else "Сбор сейчас стоит: включите автопилот или нажмите «Качать отмеченные».")}
 
     def live_index(self, item):
         """Фото ещё не просканировано: посчитать признаки сейчас, чтобы оценка сразу пошла в учёбу."""
@@ -10143,11 +10397,11 @@ class Panel:
                     " Поставьте «Показать все» или выберите другое." if kind == "top" and not every else "")
             elif not out and mode and self.scores:
                 note = (f"🎯 Режим 95%: почти верных фото сейчас нет, проходят только верхние {mode['share']:.1%}. Найдите новые "
-                        "(«Искать сейчас») или выключите режим кнопкой выше.")
+                        "(«Качать отмеченные») или выключите режим кнопкой выше.")
             elif not out and self.model and self.scores:
                 note = ("Спорных фото сейчас нет." if kind == "doubt" else
                         f"В этой пачке 9–10 не найдено: ни у одного фото шанс понравиться не дотягивает до {settings['strict']}%. "
-                        "Найдите новые («Искать сейчас») или сдвиньте строгость влево.")
+                        "Найдите новые («Качать отмеченные») или сдвиньте строгость влево.")
             return {"items": out, "next": at + TOP_SHOW if (picked or every) and len(out) == TOP_SHOW and kind == "top" else None,
                     "weak": 0, "waiting": 0, "floor": floor, "note": note, "sieve": self.top_sieve, "strict": settings["strict"], "variety": settings["variety"],
                     **({"bands": self.top_bands, "first": "🏆 Топ-48", "orders": ["best", "low"]}
@@ -10543,6 +10797,7 @@ class Panel:
     def harvest_log_add(self, live, end, stopped=""):
         """Записать сбор в журнал (один раз): из него утренний отчёт, счётчик за день и «Прошлые сборы»."""
         runs = self.harvest_runs()
+        self.site_counts(live, end)
         if not live.get("started") or any(r["start"] == live["started"] for r in runs):
             return
         rows = list(live.get("sites", {}).values())
@@ -10737,26 +10992,17 @@ class Panel:
             store.put("site_usual", dict(list(usual.items())[-300:]))
         return text and text + ". Похоже, плохая связь именно с ним: включите или смените VPN и сравните"
 
-    def probe(self, data):
-        """«Проверить сайты»: годятся ли вставленные ссылки. Сеть в своём потоке, страница спрашивает ещё раз (wait)."""
-        if data.get("links") is not None:
-            links = list(dict.fromkeys(x for x in re.split(r"[\s,;]+", str(data["links"])) if x.startswith(("http://", "https://"))))[:20]
-            if not links:
-                return {"rows": [], "wait": False, "title": "Вставьте ссылки в поле выше, по одной в строке."}
-            self.probes = {link: None for link in links}
-            threading.Thread(target=self.run_probe, args=(self.probes,), daemon=True).start()
-        found = self.probes
-        ready = [row for row in found.values() if row]
-        good = sum(row["mark"] != "bad" for row in ready)
-        return {"rows": [{"url": link, **(row or {"mark": "wait", "text": "проверяю…"})} for link, row in found.items()],
-                "wait": len(ready) < len(found),
-                "title": f"Проверено {len(ready)} из {len(found)}" if len(ready) < len(found) else f"Годятся {good} из {len(found)}"}
+    def probe(self, links):
+        """Годятся ли ссылки: сеть в своём потоке, ответы ложатся в self.probes, страница «Сайты» их подхватывает."""
+        links = list(dict.fromkeys(links))[:60]
+        self.probes.update(dict.fromkeys(links))
+        threading.Thread(target=self.run_probe, args=(self.probes, links), daemon=True).start()
 
     @staticmethod
-    def run_probe(found):
+    def run_probe(found, links):
         """Разные сайты проверяются одновременно, ссылки одного сайта по очереди, с паузой."""
         harvest, sites = _harvest_module(), {}
-        for link in found:
+        for link in links:
             sites.setdefault(urlparse(link).netloc.lower(), []).append(link)
 
         def check(links):
@@ -11247,22 +11493,24 @@ class Panel:
             self.app.store.put("tag_links", dict(list(links.items())[-500:]))
 
     def site_tags(self):
-        """Адреса тегов, которые сборщик видел на ваших сайтах: {имя: адрес}."""
+        """Адреса тегов, которые сборщик видел на ваших сайтах: {тег: адрес}; в _tag_files ещё и по сайтам."""
         if time.time() - self._tag_files[0] > 300:
-            found = {}
+            found, sites = {}, {}
             for path in sorted(Path(self.app.source).glob("Harvest/*/" + _harvest_module().TAG_LINKS)):
                 try:
-                    found.update({k: v for k, v in json.loads(path.read_text(encoding="utf-8")).items() if isinstance(v, str)})
+                    for name, url in json.loads(path.read_text(encoding="utf-8")).items():
+                        if isinstance(url, str):
+                            found[self.norm_tag(name)] = sites.setdefault(site_host(url), {})[self.norm_tag(name)] = url
                 except (OSError, ValueError, AttributeError):
                     continue
-            self._tag_files = (time.time(), found)
+            self._tag_files = (time.time(), found, sites)
         return self._tag_files[1]
 
     def fav_tags(self, _data=None):
         """Любимые 💖, затем теги, которые вы лайкаете чаще обычного: [{name, mine, rate, url}]."""
         stats, mine = self.tag_info() or {}, self.liked_tags()
         rates, base = stats.get("rates", {}), stats.get("base")
-        links = {self.norm_tag(name): url for name, url in self.site_tags().items()}
+        links = dict(self.site_tags())
         links.update({self.norm_tag(t.get("name", "")): t.get("url", "") for t in reversed(self.tag_list)})
         links.update(self.app.store.get("tag_links") or {})
         taste = {t for t, r in rates.items() if base is not None and r[0] > base + 0.03 and r[2] > 0}
@@ -12516,7 +12764,7 @@ def serve(app, args):
                        "/folder": panel.folder,
                        "/grid": panel.grid, "/gridsave": panel.grid_save, "/gridundo": panel.grid_undo,
                        "/best": panel.best_grid, "/bestsave": panel.best_download, "/grab": panel.grab,
-                       "/trainer": panel.trainer, "/smart": panel.smart_config, "/ready": panel.ready_check, "/probe": panel.probe, "/finds": panel.finds, "/versus": panel.versus_step, "/mirror": panel.mirror_step, "/sitefav": panel.site_fav, "/recent": panel.recent_photos, "/sweepgo": panel.sweep_go, "/recentrate": panel.recent_rate, "/topsave": panel.top_save, "/kept": panel.kept_edit, "/saved": panel.saved_photos, "/recheck": panel.recheck, "/flip": panel.flip,
+                       "/trainer": panel.trainer, "/smart": panel.smart_config, "/ready": panel.ready_check, "/sites": panel.sites, "/finds": panel.finds, "/versus": panel.versus_step, "/mirror": panel.mirror_step, "/sitefav": panel.site_fav, "/recent": panel.recent_photos, "/sweepgo": panel.sweep_go, "/recentrate": panel.recent_rate, "/topsave": panel.top_save, "/kept": panel.kept_edit, "/saved": panel.saved_photos, "/recheck": panel.recheck, "/flip": panel.flip,
                        "/favtags": panel.fav_tags, "/tagfav": panel.tag_fav}
             outside = {"/site": site.show, "/sitemore": site.more, "/sitelike": site.like, "/sitestate": site.states, "/lowgrab": site.low, "/sweep": panel.sweep_list}   # сеть и обход папок: без общего замка
             actions.update(outside)
