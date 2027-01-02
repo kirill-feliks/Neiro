@@ -3531,6 +3531,59 @@ class InstantPanelTests(unittest.TestCase):
         self.assertIn("Вернул на место фото: 1", panel.sweep_go({"undo": True})["msg"])
         self.assertTrue(bad.is_file() and Path(mine).is_file())
 
+    def harvested(self, count):
+        """Фото сборщика: чётные модель смотрела до скачивания, нечётные взяты съёмкой."""
+        home, rows = self.root / "Harvest" / "a.test", []
+        for n in range(count):
+            make_photo(home / f"{n}.jpg", 0.9, 9000 + n)
+            rows.append({"file": f"{n}.jpg", "page": "https://a.test/g/1", **({} if n % 2 else {"score": 6.5})})
+        (home / APP._harvest_module().MANIFEST).write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+        scan_quietly(self.app)
+        return [str(home / f"{n}.jpg") for n in range(count)]
+
+    def test_photos_taken_without_a_look_pass_the_same_line_afterwards(self):
+        panel, last = self.panel, self.app.store.db.execute("SELECT MAX(rowid) FROM photos").fetchone()[0]
+        files = self.harvested(50)
+        panel.smart_on, panel.later = True, True
+        panel.model.d["metrics"]["pairs"] = 0.9
+        panel.smart_set(floor_ts=1, blind_ts=1, vision_error="нет")
+        panel.scores = {path: (4.5 if n % 2 or n < 20 else 8.0,) for n, path in enumerate(files)}
+        text = "\n".join(panel.night_harvest({"last": last, "began": 0}))
+        self.assertIn("Балл 6 и выше у 60% фото, которые модель выбрала сама, и у 0% взятых без просмотра", text)
+        with mock.patch.object(APP, "SWEEP_PART", 10):
+            self.assertEqual(panel.auto_sweep(), 10)                  # частями: кнопки между ними отвечают
+            self.rate(files[49], 9)                                   # пока ждало очереди, вы его оценили
+            while panel.sweep_moves:
+                panel.sweep_some(10)
+        left = [n for n, path in enumerate(files) if Path(path).exists()]
+        self.assertEqual(left, [*range(0, 50, 2), 49])                # просмотренные с тем же баллом остаются: порог уборки у них 4
+        panel.smart_set(blind_ts=time.time() + 60)
+        again = self.harvested(50)
+        panel.scores = dict.fromkeys(again, (4.5,))
+        self.assertEqual(panel.auto_sweep(), 0)                       # скачанное до обновления само не убирается
+
+    def test_cleanup_can_take_everything_at_once_and_bring_it_back(self):
+        panel, files = self.panel, self.harvested(50)
+        panel.folder_rows = panel.scan_folders()
+        panel.scores = {path: (5.0 if n < 45 else 8.0,) for n, path in enumerate(files)}
+        with mock.patch.object(APP, "SWEEP_PART", 7), mock.patch.object(APP, "MIN_BEST_QUALITY", -1):
+            self.assertEqual(panel.sweep_list({"folder": "Harvest", "kind": "junk", "fresh": True})["items"], [])
+            got = panel.sweep_list({"folder": "Harvest", "kind": "weak", "fresh": True})
+            self.assertEqual((len(got["items"]), got["left"]), (30, 15))
+            moved = panel.sweep_go({"ids": [x["id"] for x in got["items"][1:]]})["n"]      # первое решили оставить
+            while True:
+                part = panel.sweep_go({"rest": True, "more": True})
+                moved += part["n"]
+                if not part["left"]:
+                    break
+            self.assertEqual((moved, sum(Path(p).exists() for p in files)), (44, 6))
+            self.assertEqual(len(self.app.store.get("sweeps")), 1)
+            back = panel.sweep_go({"undo": True})
+            while back["left"]:
+                back = panel.sweep_go({"undo": True})
+        self.assertTrue(all(Path(p).exists() for p in files))
+        self.assertIn("нечего", panel.sweep_go({"undo": True})["msg"])
+
     def test_harvest_gives_way_to_the_training_of_the_fast_network(self):
         panel, now = self.panel, time.time()
         panel.smart_on = True

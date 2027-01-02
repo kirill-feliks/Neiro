@@ -1232,6 +1232,21 @@ class TasteGateTests(unittest.TestCase):
             taste.checked(False)
         self.assertEqual(taste.steps(), usual)
 
+    def test_uneven_shoots_are_no_longer_taken_without_a_look(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            memory = Path(tmp) / "checks.json"
+            taste = H.Taste(RedJudge(), 6, 4, bulk=True, memory=memory)
+            for n in range(40):
+                taste.checked(n % 3 > 0)                                      # хорош только каждый второй-третий кадр после понравившегося
+            self.assertEqual(taste.steps(), (0, 0))
+            again = H.Taste(RedJudge(), 6, 4, bulk=True, memory=memory)
+            self.assertEqual(again.steps(), (0, 0))                           # следующий сбор это помнит
+            stats = self.collect(Path(tmp) / "a", again)
+            self.assertEqual((stats["trusted"], stats["saved"]), (0, 16))     # смотрит каждый, слабых кадров нет
+            self.assertNotEqual(list(again.checks), list(taste.checks))       # но следит дальше: ровные съёмки вернут доверие
+            memory.write_text("{обрыв", encoding="utf-8")
+            self.assertEqual(H.Taste(None, 6, 4, bulk=True, memory=memory).steps(), (taste.BULK, taste.BULK_MOST))
+
     def test_shoot_that_stops_pleasing_is_looked_at_again(self):
         class Fading(RedJudge):                                               # обложка нравится, а кадры нет
             def score(self, data, keep=True):

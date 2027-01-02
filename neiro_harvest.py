@@ -993,14 +993,18 @@ class Taste:
     # 228 настоящих фото, оценки 14 человек: 80,5% против 80,8% и 80,9% против 81,0% (две похожие нейросети)
     BULK, BULK_MOST = 4, 12              # «съёмки целиком»: столько кадров после понравившегося берём без просмотра; каждый
     # следующий понравившийся подряд удваивает запас, но не больше второго числа
-    SURE, SURE_FROM = 0.9, 15            # проверки посреди съёмок почти всегда удачны (столько из последних 40): проверяем вдвое реже
+    SURE, SURE_FROM = 0.9, 15            # кадр после понравившегося почти всегда удачен (столько из последних 40): проверяем вдвое реже
+    TRUST = 0.75                         # удачен реже этого: без просмотра не берём ничего, пока съёмки снова не станут ровными
     EARLY = 1                            # сколько картинок ждёт просмотра наперёд сверх тех, что модель уже смотрит
 
-    def __init__(self, judge, gate: float, floor: float, rejected=None, bulk=False):
+    def __init__(self, judge, gate: float, floor: float, rejected=None, bulk=False, memory=None):
         self.judge, self.gate, self.floor, self.rejected, self.bulk = judge, gate, floor, rejected, bulk
         self.lock, self.guard, self.mine = threading.Lock(), threading.Lock(), threading.local()
         self.good = self.tries = 0
-        self.checks = deque(maxlen=40)       # понравились ли кадры, по которым проверяли съёмку, взятую без просмотра
+        self.checks = deque(maxlen=40)       # понравился ли кадр, который идёт в съёмке после понравившегося
+        self.memory = memory                 # файл, где это помнится между сборами: иначе каждый начинал бы с доверия
+        with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
+            self.checks.extend(bool(x) for x in json.loads(memory.read_text(encoding="utf-8")))
         self.crowd = max(1, getattr(judge, "crowd", 1))      # сколько фото нейросеть смотрит одновременно
         self.turn, self.free, self.urgent = threading.Condition(), self.crowd, 0
         self.pool, self.early = None, {}
@@ -1016,18 +1020,24 @@ class Taste:
         sys.modules["neiro_panel"] = module
         spec.loader.exec_module(module)
         return cls(module.Judge(conf), float(conf["gate"]), float(conf.get("floor") or 0),
-                   Rejected(Path(conf["vectors"]).parent / "refused"), bool(conf.get("bulk")))
+                   Rejected(Path(conf["vectors"]).parent / "refused"), bool(conf.get("bulk")),
+                   Path(conf["vectors"]).parent / "harvest_checks.json")
 
     def checked(self, good):
-        """Съёмку брали без просмотра и проверили очередной кадр: понравился ли он."""
+        """Кадр после понравившегося (рядом или через несколько взятых без просмотра): тоже хорош?"""
         with self.lock:
             self.checks.append(bool(good))
+            if self.memory:
+                with contextlib.suppress(OSError):        # не записалось: в следующий раз проверим съёмки заново
+                    self.memory.write_text(json.dumps([int(x) for x in self.checks]), encoding="utf-8")
 
     def steps(self):
         """(сколько кадров взять без просмотра сначала, сколько самое большее)."""
         with self.lock:
-            sure = len(self.checks) >= self.SURE_FROM and sum(self.checks) >= self.SURE * len(self.checks)
-        return (self.BULK * 2, self.BULK_MOST * 2) if sure else (self.BULK, self.BULK_MOST)
+            count, good = len(self.checks), sum(self.checks)
+        if count < self.SURE_FROM or self.TRUST * count <= good < self.SURE * count:
+            return self.BULK, self.BULK_MOST
+        return (self.BULK * 2, self.BULK_MOST * 2) if good >= self.SURE * count else (0, 0)
 
     @contextlib.contextmanager
     def _slot(self, urgent):
@@ -1782,17 +1792,26 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
     trust: dict[str, int] = {}                # галерея → сколько следующих кадров берём без просмотра: предыдущий понравился
     streak: dict[str, int] = {}               # галерея → сколько дал последний понравившийся кадр
     unseen: set[str] = set()                  # галереи, где после кадров без просмотра проверки ещё не было
+    hot: dict[str, str] = {}                  # галерея → кадр, который понравился последним
     relied: set[str] = set()                  # фото и страницы кадров, которые взяли так
     clock = shared.clock if shared is not None else Clock()
     site_tags: dict[str, str] = {}
 
-    def note_bad(root):
+    def follow(root, url, good):
+        """Посмотрели кадр. Если перед ним в съёмке был удачный, это проверка: можно ли брать следующие не глядя."""
+        before = hot.pop(root, None)
+        if root in unseen or before not in (None, url):
+            unseen.discard(root)
+            taste.checked(good)
+        if good:
+            hot[root] = url
+
+    def note_bad(root, url):
         """Кадр не понравился. Съёмка однородная: после нескольких таких подряд остальное не смотрим."""
         tasteless.add(root)
         bad_run[root] = bad_run.get(root, 0) + 1
-        if root in unseen:
-            unseen.discard(root)
-            taste.checked(False)
+        if bulk:
+            follow(root, url, False)
         if (root in gallery_link and root not in dry_galleries
                 and bad_run[root] >= (BORING_LATER if saved_in.get(root) else BORING)):
             dry_galleries.add(root)
@@ -1800,12 +1819,10 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                 seen.add(gallery_link[root], "taste")
             log("    (эта съёмка не в вашем вкусе, иду к следующей)")
 
-    def like(root, score):
-        """Кадр (или обложка) понравился: съёмка однородная, следующие несколько кадров берём не глядя."""
+    def like(root, score, url):
+        """Кадр (или обложка) понравился: если съёмки у вас ровные, следующие несколько кадров берём не глядя."""
         if bulk and score is not None:
-            if root in unseen:
-                unseen.discard(root)
-                taste.checked(score >= taste.gate)
+            follow(root, url, score >= taste.gate)
             first, most = taste.steps()
             streak[root] = min(most, max(first, streak.get(root, 0) * 2)) if score >= taste.gate else 0
             trust[root] = streak[root]
@@ -1914,7 +1931,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
         stats["looked"] += 1
         with clock.of("judge"):
             good, score = taste.look(data, slack)
-        like(root, score)
+        like(root, score, url)
         if score is not None:
             cover_score[url] = score
             if good and url not in post_urls:
@@ -1927,7 +1944,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
             if cover:
                 tasteless.add(root)
             else:
-                note_bad(root)
+                note_bad(root, url)
         return good
 
     if exact_tag and stall_pages:
@@ -2216,11 +2233,11 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                                     tags=cur_tags, source_tags=cur_src, shared=shared, taste=taste, seen=seen,
                                     before=previews.get(seen_as), blind=bulk and seen_as in relied, clock=clock)
                 if bulk and result and seen_as not in relied and not trust.get(root_here):
-                    like(root_here, getattr(taste.mine, "score", None))
+                    like(root_here, getattr(taste.mine, "score", None), seen_as)
                 if seen_as == image_url:
                     previews.pop(seen_as, None)        # только теперь: загрузка наперёд тоже смотрит сюда
                 if stats["refused"] > refused_before:
-                    note_bad(root_here)
+                    note_bad(root_here, seen_as)
                 if stats["duplicates"] > dups_before:
                     note_dup(root_here)
                     if page_url in viewer_urls:

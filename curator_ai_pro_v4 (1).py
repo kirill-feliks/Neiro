@@ -141,6 +141,7 @@ JUDGE_FIRST = 3600             # пока сборщик отбирает фот
 SCORE_BANDS = (("9-11", "9–10"), ("8-9", "8–9"), ("7-8", "7–8"), ("5-7", "5–7"), ("0-5", "ниже 5"))      # кнопки баллов над списком фото
 MARK_BANDS = (("wow", "🔥"), ("like", "👍"), ("mid", "👌"), ("bad", "👎"))      # и над «Моими оценками»
 TOP_SHOW = 48                  # сколько фото в разделе «Топ»
+SWEEP_PART = 60                # столько файлов уборка переносит за раз: между частями панель отвечает на кнопки
 SLOW_NOTE = 2.0                # дольше этого один ответ панели попадает в журнал Termux
 THUMBS_KEEP = 6000             # сколько миниатюр хранить: листать знакомые экраны можно без перекодирования
 READY_REST, READY_IDLE, READY_OLD = 10, 300, 900      # готовые экраны: пауза между подсчётами, пока вы в панели и когда нет, предельный возраст
@@ -6428,7 +6429,7 @@ h3{font-size:14px;font-weight:600;color:var(--mute);margin:18px 2px 8px}.meter{b
 <label>Всего за поиск (0: без предела)<input class="sin" id="s_total" type="number" min="0" max="50000"></label>
 <label>Скачивать с баллом от (0: всё)<input class="sin" id="s_gate" type="number" min="0" max="9"></label>
 <label>Убирать с баллом ниже (0: ничего)<input class="sin" id="s_floor" type="number" min="0" max="7"></label></div>
-<label class="tick"><input type="checkbox" id="s_bulk"> Брать понравившиеся съёмки целиком: в 2–4 раза быстрее, но слабых кадров больше</label>
+<label class="tick"><input type="checkbox" id="s_bulk"> Брать понравившиеся съёмки целиком: быстрее. Если кадры в них часто слабые, сама начнёт смотреть каждый</label>
 <button id="big_btn" data-act="big-install" style="width:100%;margin:6px 0">Установить сильную нейросеть (1,2 ГБ, займёт 0,3 ГБ)</button>
 <small>«Максимум» качает быстрее, но сайт может временно заблокировать ваш IP. Настройки сохраняются сами.</small></details></div>
 <div class="card"><details><summary>Выбрать теги списком</summary>
@@ -6483,9 +6484,9 @@ h3{font-size:14px;font-weight:600;color:var(--mute);margin:18px 2px 8px}.meter{b
 <button id="b_all">⬇ Скачать все</button><button id="b_close">✖ Закрыть</button>
 <button id="b_ok" class="yes" style="grid-column:1/3">Дальше</button></div></div>
 <div id="kgrid" class="gridbox"><div class="row" style="grid-template-columns:6fr 5fr"><select id="k_folder" class="sin"></select>
-<select id="k_kind" class="sin"><option value="junk">Убрать мусор</option><option value="top">Оставить только топ</option></select></div>
+<select id="k_kind" class="sin"><option value="junk">Мусор</option><option value="weak">Всё ниже порога</option><option value="top">Всё, что не топ</option></select></div>
 <div id="k_info" style="color:#b3aa9c;margin:4px 2px"></div><div class="g" id="k_cells"></div>
-<div class="bar"><button id="k_go" class="yes" style="grid-column:1/3">🧹 Убрать отмеченные</button><button id="k_undo">↩ Вернуть последнее</button><button id="k_close">✖ Закрыть</button></div></div>
+<div class="bar"><button id="k_go" class="yes" style="grid-column:1/3">🧹 Убрать отмеченные</button><button id="k_all" style="grid-column:1/3" hidden></button><button id="k_undo">↩ Вернуть последнее</button><button id="k_close">✖ Закрыть</button></div></div>
 <div id="fgrid" class="gridbox"><div id="f_bands" style="display:none;gap:6px;overflow:auto;margin:2px 0 6px;font-size:14px"></div><div id="f_sieve"></div><div id="f_tune" class="row" style="display:none;align-items:center;gap:8px;color:#b3aa9c;margin:6px 2px"><span id="f_strict_t"></span><input id="f_strict" type="range" min="0" max="95" step="5" style="flex:1"><label><input id="f_variety" type="checkbox"> без похожих</label></div><button id="f_sure" style="display:none;width:100%"></button><div id="f_info" style="color:#b3aa9c;margin:4px 2px"></div><div class="g" id="f_cells"></div>
 <div class="bar"><button id="f_more" class="yes" style="grid-column:1/3;display:none"></button><button id="f_save" class="yes" style="grid-column:1/3;display:none">💾 Сохранить топ в папку (кроме 👎)</button><button id="f_rest" class="yes" style="grid-column:1/3;display:none">👍 Остальные на экране хорошие</button><select id="f_kind" class="sin"><option value="top">🏆 Топ-48</option><option value="doubt">🎯 Спорные: учат сильнее всего</option><option value="live">📥 Качается сейчас</option><option value="">🆕 Новые удачные</option><option value="low">🔍 Пропущенный топ: 1–5 баллов</option><option value="picked">🏆 Последний отбор</option><option value="auto">📁 Папка автопилота</option><option value="topdir">📁 Папка «Топ»</option><option value="swept">🗑 Отсев: что убрал сам</option><option value="mine">✏️ Мои оценки: исправить</option></select><button id="f_close">✖ Закрыть</button></div></div>
 <div id="dgrid" class="gridbox"><div id="d_info" style="color:#b3aa9c;margin:4px 2px"></div><div class="g" id="d_cells"></div>
@@ -6829,12 +6830,18 @@ async function sweepShow(fresh,note){if(sweepBusy){sweepNext=sweepNext||fresh;re
  try{const r=await api('/sweep',{folder:$('k_folder').value,kind:$('k_kind').value,fresh});
   if($('k_folder').options.length!==r.folders.length+1){const v=$('k_folder').value;$('k_folder').textContent='';['',...r.folders].forEach(f=>{const o=document.createElement('option');o.value=f;o.textContent=(r.names||{})[f]||f||'Выберите папку…';$('k_folder').appendChild(o)});$('k_folder').value=v}
   $('k_cells').textContent='';r.items.forEach(x=>{const d=document.createElement('div'),im=document.createElement('img'),i=document.createElement('i');im.loading='lazy';im.src='/img?t='+T+'&id='+x.id+'&s=360';i.textContent=x.why;d.dataset.id=x.id;d.className='on';d.append(im,i);d.onclick=()=>{d.classList.toggle('on');sweepLabel()};$('k_cells').appendChild(d)});
-  $('k_info').textContent=(note?note+' ':'')+(r.rest?'Ещё не разобрал фото: '+r.rest+', откройте папку снова чуть позже. ':'')+(r.msg||'Нажмите на фото, которые надо оставить. Осталось проверить: '+(r.items.length+r.left)+'. Ничего не удаляется, только переносится.');$('kgrid').scrollTop=0;sweepLabel()}
+  const all=r.items.length+r.left,every=$('k_all');every.hidden=!r.left;every.textContent='🧹 Убрать сразу все: '+all;$('k_info').textContent=(note?note+' ':'')+(r.rest?'Ещё не разобрал фото: '+r.rest+', откройте папку снова чуть позже. ':'')+(r.msg||'Нажмите на фото, которые надо оставить. Осталось проверить: '+(r.items.length+r.left)+'. Ничего не удаляется, только переносится.');$('kgrid').scrollTop=0;sweepLabel()}
  catch(e){$('k_info').textContent='Ошибка связи. Повторите.'}finally{sweepBusy=false;if(sweepNext){sweepNext=false;sweepShow(true)}}}
 $('k_open').onclick=()=>{$('kgrid').style.display='block';sweepShow(true)};$('k_folder').onchange=$('k_kind').onchange=()=>sweepShow(true);
 $('k_go').onclick=async()=>{if(sweepBusy)return;const ids=[...document.querySelectorAll('#k_cells div.on')].map(d=>+d.dataset.id),any=!!document.querySelector('#k_cells div');let m='';
  if(ids.length){try{m=(await api('/sweepgo',{ids})).msg}catch(e){$('k_info').textContent='Ошибка связи. Повторите.';return}}sweepShow(!any,m)};
-$('k_undo').onclick=async()=>{try{const r=await api('/sweepgo',{undo:true});sweepShow(true,r.msg)}catch(e){$('k_info').textContent='Ошибка связи. Повторите.'}};
+// Всё сразу: сначала отмеченные на экране, потом остальное частями, чтобы панель успевала отвечать.
+async function sweepParts(body,text){let total=0;for(;;){const r=await api('/sweepgo',body(total));total+=r.n;$('k_info').textContent=text+total;if(!r.left||!r.n)return total}}
+async function sweepLong(job){if(sweepBusy)return;sweepBusy=true;$('k_all').hidden=true;let m='Ошибка связи. Повторите.';try{m=await job()}catch(e){}finally{sweepBusy=false}sweepShow(true,m)}
+$('k_all').onclick=()=>{if(sweepBusy||!confirm($('k_all').textContent.slice(3)+'? Файлы не удаляются: они перейдут в «_Отсев NEIRO», и «Вернуть последнее» вернёт их все.'))return;
+ const ids=[...document.querySelectorAll('#k_cells div.on')].map(d=>+d.dataset.id);
+ sweepLong(async()=>{let n=(await api('/sweepgo',{ids})).n;n+=await sweepParts(t=>({rest:true,more:n+t>0}),'Убираю… ');return 'Убрал фото: '+n+'.'})};
+$('k_undo').onclick=()=>sweepLong(async()=>{const r=await api('/sweepgo',{undo:true});return r.left?'Вернул на место фото: '+(r.n+await sweepParts(()=>({undo:true}),'Возвращаю… '))+'.':r.msg});
 $('k_close').onclick=()=>{$('kgrid').style.display='none';details()};
 const sieveNew=()=>({site:'',tag:'',mine:false,all:false});
 function sieveDraw(box,r,f,go,info){const old=[...box.querySelectorAll('.tabs')].map(t=>t.scrollLeft);box.textContent='';if(!r||!r.sites.length&&!r.tags.length&&!f.site&&!f.tag&&!f.mine)return;
@@ -7093,6 +7100,7 @@ class Panel:
         self.sweep_items, self.sweep_queue = {}, []      # сетка «Уборка папки»
         self.lesson_on, self.best_opened = False, time.time()
         self.versus, self.versus_queue, self.versus_refs, self.versus_rows = {}, [], None, {}      # режим «Сравнение»
+        self.sweep_moves = []                     # что автоуборка нашла, но ещё не перенесла
         self._swept, self.sweep_rest = {}, 0      # что уборка прочитала из самих файлов и сколько ещё не успела
         self.lock, self.born = threading.Lock(), time.time()      # замок держит сервер, пока отвечает на кнопку
         self.later = False                        # сервер: итог задачи готовится в стороне, кнопки его не ждут
@@ -8360,6 +8368,8 @@ class Panel:
     def smart_tick(self):
         """Выбрать следующий шаг. Тяжёлые задачи строго по одной; сбор идёт рядом, базу он не трогает."""
         now, state, store = time.time(), self.smart_get(), self.app.store
+        if self.sweep_moves:
+            self.sweep_some(SWEEP_PART)
         if self.night_due(now):
             self.night_toggle({"hour": 7})
         if self.night_tick(now):
@@ -8604,9 +8614,10 @@ class Panel:
         lines, total = [], lambda key: sum(r[key] for r in runs)
         if runs:
             hours = sum(r["end"] - max(r["start"], night["began"]) for r in runs) / 3600
-            saved, looked, known = total("saved"), total("looked"), total("known")
+            saved, looked, known, blind = total("saved"), total("looked"), total("known"), sum(r.get("blind", 0) for r in runs)
             lines.append(f"Сбор: скачано {saved} за {how_long(hours * 3600)}, в среднем {saved / max(hours, 1 / 60) / 60:.0f} фото в минуту"
-                         + (f"; модель посмотрела {looked} и отсеяла {total('refused')}" if looked else "") + ".")
+                         + (f"; модель посмотрела {looked} и отсеяла {total('refused')}" if looked else "")
+                         + (f"; съёмками, без просмотра, взято {blind}" if blind else "") + ".")
             busy = total("busy") / max(1.0, sum(r["end"] - r["start"] for r in runs))
             why = [text for true, text in (
                 (total("asked") >= 3, f"сайты {total('asked')} раз просили помедленнее"),
@@ -8615,11 +8626,20 @@ class Panel:
                 (looked > 200 and saved < 0.15 * looked, "вкус: подходит меньше одного фото из семи")) if true]
             if why:
                 lines.append("Что сдерживало: " + "; ".join(why) + ".")
-        fresh = [self.scores[r[0]][0] for r in self.app.store.db.execute(
-            "SELECT path FROM photos WHERE rowid>?", (night["last"],)) if r[0] in self.scores] if "last" in night else []
+        found = {r[0]: self.scores[r[0]][0] for r in self.app.store.db.execute(
+            "SELECT path FROM photos WHERE rowid>?", (night["last"],)) if r[0] in self.scores} if "last" in night else {}
+        fresh = list(found.values())
         if fresh:
             high, good = sum(v >= 7.5 for v in fresh), sum(5.5 <= v < 7.5 for v in fresh)
             lines.append(f"Среди новых по мнению модели 8/10 и выше: {high}, 6–7/10: {good}.")
+            line, kinds = self.fresh_line(), {True: [], False: []}
+            for rows in self.journal_rows().values():
+                for path, _start, _site, judged in rows:
+                    if path in found:
+                        kinds[judged].append(found[path] >= line)
+            if min(map(len, kinds.values())) >= 20:       # что из этого пропустила модель, а что пришло заодно
+                share = {judged: sum(row) / len(row) for judged, row in kinds.items()}
+                lines.append(f"Балл {line} и выше у {share[True]:.0%} фото, которые модель выбрала сама, и у {share[False]:.0%} взятых без просмотра.")
         return lines
 
     def night_info(self):
@@ -8650,7 +8670,7 @@ class Panel:
                 or state.get("scores_ts", 0) > big.get("ts", 0) and big.get("ts", 0) < now - 60)
 
     def journal_rows(self, fresh=False):
-        """Журналы сборщика: {журнал: [(фото, ссылка, сайт)]}. Перечитываются только изменившиеся.
+        """Журналы сборщика: {журнал: [(фото, ссылка, сайт, смотрела ли модель до скачивания)]}. Перечитываются только изменившиеся.
 
         В работающей панели папку обходит фоновый поток (fresh), кнопкам хватает того, что он нашёл."""
         if self.later and not fresh and self._journals[1]:
@@ -8673,7 +8693,7 @@ class Panel:
                             row = json.loads(text)
                             start = sys.intern(str(row.get("start") or ""))
                             site = sys.intern(urlparse(start or str(row.get("page") or "")).netloc)
-                            rows.append((os.path.join(root, str(row["file"])), start, site))
+                            rows.append((os.path.join(root, str(row["file"])), start, site, row.get("score") is not None))
                         except (ValueError, KeyError, TypeError, AttributeError):
                             continue
             except OSError:
@@ -8694,7 +8714,7 @@ class Panel:
             verdict[path] = score >= STRONG_PLUS
         links, sites, total = {}, {}, [0, 0]
         for rows in self.journal_rows().values():
-            for path, start, site in rows:
+            for path, start, site, _judged in rows:
                 if path in verdict:
                     good = verdict[path]
                 elif path in self.scores:
@@ -9259,6 +9279,8 @@ class Panel:
     def sweep_folders(self):
         """{папка: подпись}: что можно почистить. Сначала папки отобранного, они лежат отдельно от галереи."""
         out, best = {}, Path(self.app.best_dir)
+        if not self.folder_rows:                  # панель только запустилась, список ещё собирается в фоне
+            self.folder_rows = self.scan_folders()
         try:
             with os.scandir(best) as entries:
                 inside = sorted(e.name for e in entries if e.is_dir() and not e.name.startswith((".", "_")))
@@ -9280,7 +9302,7 @@ class Panel:
         if data.get("fresh"):
             with self.aside() as twin:
                 find = twin.sweep_best if name.split("/")[0] == BEST_DIR_NAME else twin.sweep_find
-                queue = find(name, data.get("kind") == "top")
+                queue = find(name, data.get("kind"))
             with self.lock:
                 self.sweep_items, self.sweep_queue, self.sweep_rest = {}, queue, twin.sweep_rest
         with self.lock:
@@ -9294,7 +9316,7 @@ class Panel:
                 "" if out else "Лишнего больше нет." if self.sweep_items else
                 "Лишнего не нашлось." if self.scores else "Рейтинг ещё не посчитан: пока вижу только брак, копии и ваши дизлайки. Их здесь нет."}
 
-    def sweep_find(self, name, only_top):
+    def sweep_find(self, name, kind):
         db, folder = self.app.store.db, str(self.app.source / name).rstrip("/")
         service, prefix = tuple(excluded_prefixes(self.app)), folder + "/"
         here = {os.path.join(root, file) for root, _dirs, files in os.walk(folder) for file in files}      # быстрее, чем спрашивать о каждом
@@ -9309,7 +9331,9 @@ class Panel:
                 rows.append((keep, (self.scores.get(path) or [None])[0], w * h, path, blob, hsh, w, h))
         order = sorted(v[0] for v in self.scores.values())
         weak, top = (order[len(order) * 3 // 10], order[len(order) * 9 // 10]) if len(order) >= 200 else (-1.0, 99.0)
-        return self.sweep_judge(rows, mine, weak, top if only_top else None)
+        if kind == "weak" and order:
+            weak = max(weak, self.fresh_line() - 0.05)
+        return self.sweep_judge(rows, mine, weak, top if kind == "top" else None)
 
     def sweep_judge(self, rows, mine, weak, top, low="не ваш вкус"):
         """Что из rows лишнее и почему. rows: (оставить, балл, пикселей, файл, признаки, отпечаток, ширина, высота)."""
@@ -9329,7 +9353,7 @@ class Panel:
                 out.append({"path": path, "why": why + (f" · {score:.1f}" if score is not None else ""), "score": score})
         return sorted(out, key=lambda i: i["score"] if i["score"] is not None else -1.0)
 
-    def sweep_best(self, name, only_top):
+    def sweep_best(self, name, kind):
         """То же для NEIRO_Best: там копии, сканер их не видит, поэтому балл и признаки берём у самих фото.
 
         Лишнее здесь то, что вы отклонили, повторы, брак и фото, которым нынешняя модель уже не дала бы прохода."""
@@ -9364,7 +9388,7 @@ class Panel:
                     rows.append((mine.get(hsh, 0) >= LIKE_LINE, score, w * h, path, blob, hsh, w, h))
         order = sorted(v[0] for v in scores.values())
         top = order[len(order) * 9 // 10] if len(order) >= 200 else 99.0
-        return self.sweep_judge(rows, mine, self.fresh_line() - 0.05 if order else -1.0, top if only_top else None, "модель передумала")
+        return self.sweep_judge(rows, mine, self.fresh_line() - 0.05 if order else -1.0, top if kind == "top" else None, "модель передумала")
 
     def move_photos(self, moves):
         """Перенести файлы вместе с записями о них: ([(откуда, куда)], байт). Чего нет на месте, пропускаем."""
@@ -9393,11 +9417,16 @@ class Panel:
     def auto_sweep(self):
         """Умный режим сам убирает из галереи только что скачанный мусор: неоценённые фото с баллом ниже порога.
 
-        Файлы не удаляются. Фото, скачанные до появления этой функции, не трогаем: для них есть «Уборка папки»."""
-        floor, state, store = self.smart_settings()["floor"], self.smart_get(), self.app.store
+        Файлы не удаляются. Фото, скачанные до появления этой функции, не трогаем: для них есть «Уборка папки».
+        Взятое съёмками без просмотра проходит здесь тот же порог, по которому сборщик отказывает остальным."""
+        settings, state, store = self.smart_settings(), self.smart_get(), self.app.store
+        floor, strict = settings["floor"], max(settings["floor"], settings["gate"] - 1)
         if not state.get("floor_ts"):
             state["floor_ts"] = time.time()
             self.smart_set(floor_ts=state["floor_ts"])
+        if not state.get("blind_ts"):
+            state["blind_ts"] = time.time()
+            self.smart_set(blind_ts=state["blind_ts"])
         if not (self.smart_on and floor and self.model
                 and (self.model.d.get("metrics") or {}).get("pairs", 0) >= FLOOR_PAIRS):
             return 0
@@ -9405,20 +9434,28 @@ class Panel:
         rated = {r[0] for r in store.db.execute("SELECT dhash FROM ratings")}
         saved = {r[0] for r in store.db.execute("SELECT src_path FROM best_copies")}
         blind = bool(state.get("vision_error"))          # нейросети на телефоне нет: судим по тому, что есть
+        unseen = {path for rows in self.journal_rows().values() for path, _start, _site, judged in rows if not judged} if strict > floor else set()
         moves = []
-        for path, hsh in store.db.execute("SELECT path,dhash FROM photos WHERE feats IS NOT NULL AND mtime>=?",
-                                          (int(state["floor_ts"]),)).fetchall():
+        for path, hsh, mtime in store.db.execute("SELECT path,dhash,mtime FROM photos WHERE feats IS NOT NULL AND mtime>=?",
+                                                 (int(state["floor_ts"]),)).fetchall():
             score = self.scores.get(path)
-            if (path.startswith(home) and score and score[0] < floor and hsh not in rated and path not in saved
-                    and (blind or self.model.sees(int(hsh, 16)))):
-                moves.append((path, str(base / SWEEP_DIR / Path(path).relative_to(base))))
-        scores = {old: self.scores[old][0] for old, _new in moves}
-        done, _size = self.move_photos(moves)
+            if (path.startswith(home) and score and score[0] < (strict if path in unseen and mtime >= int(state["blind_ts"]) else floor)
+                    and hsh not in rated and path not in saved and (blind or self.model.sees(int(hsh, 16)))):
+                moves.append((path, str(base / SWEEP_DIR / Path(path).relative_to(base)), hsh))
+        self.sweep_moves = moves
+        return self.sweep_some(SWEEP_PART if self.later else None)
+
+    def sweep_some(self, part=None):
+        """Перенести очередную часть того, что нашла auto_sweep."""
+        store, now, self.sweep_moves = self.app.store, self.sweep_moves[:part], self.sweep_moves[part:] if part else []
+        now = [(old, new) for old, new, hsh in now if old in self.scores       # пока ждало очереди, вы могли его оценить
+               and not store.db.execute("SELECT 1 FROM ratings WHERE dhash=?", (hsh,)).fetchone()]
+        scores = {old: self.scores[old][0] for old, _new in now}
+        done, _size = self.move_photos(now)
         if done:
             swept = store.get("auto_swept") or []
             store.put("auto_swept", (swept + [[new, old, round(scores[old], 1)] for old, new in done])[-20000:])
-            self.smart_set(floor_note=f"Отсеял слабых фото (ниже {floor}): {len(done)}, всего {len(swept) + len(done)}. "
-                                      "Проверить: «Новые фото», внизу «🗑 Отсев».")
+            self.smart_set(floor_note=f"Отсеял слабых фото: {len(swept) + len(done)}. Проверить: «Новые фото», внизу «🗑 Отсев».")
         return len(done)
 
     def sweep_go(self, data):
@@ -9428,27 +9465,29 @@ class Panel:
         if data.get("undo"):
             if not batches:
                 return {"msg": "Возвращать нечего."}
-            moves = [(new, old) for old, new in batches.pop()]
+            whole = batches.pop()                 # большая уборка возвращается частями, страница просит следующую сама
+            moves, rest = [(new, old) for old, new in whole[-SWEEP_PART:]], whole[:-SWEEP_PART]
         else:
             base, best, moves = self.app.source, Path(self.app.best_dir), []
-            for wanted in data.get("ids") or []:
-                item = self.sweep_items.pop(wanted, None) if isinstance(wanted, int) else None
-                if item is not None:
-                    path = Path(item["path"])
-                    inside = Path(BEST_DIR_NAME) / path.relative_to(best) if path.is_relative_to(best) else path.relative_to(base)
-                    moves.append((item["path"], str(base / SWEEP_DIR / inside)))
+            chosen = [self.sweep_items.pop(wanted, None) if isinstance(wanted, int) else None for wanted in data.get("ids") or []]
+            if data.get("rest"):                  # «Убрать всё»: очередная часть того, что ещё не показано
+                chosen, self.sweep_queue = self.sweep_queue[:SWEEP_PART], self.sweep_queue[SWEEP_PART:]
+            for item in filter(None, chosen):
+                path = Path(item["path"])
+                inside = Path(BEST_DIR_NAME) / path.relative_to(best) if path.is_relative_to(best) else path.relative_to(base)
+                moves.append((item["path"], str(base / SWEEP_DIR / inside)))
         done, size = self.move_photos(moves)
         if any(str(self.app.best_dir) in path for pair in done for path in pair):      # галерея телефона помнит прежнее место
             self.gallery_todo += [path for pair in done for path in pair]
             self.media_scan()
         if data.get("undo"):
             failed = [(new, old) for old, new in moves if old not in {o for o, _n in done}]
-            store.put("sweeps", batches + ([failed] if failed else []))
-            return {"msg": f"Вернул на место фото: {len(done)}." + (f" Не нашёл: {len(failed)}." if failed else "")}
-        if done:
-            store.put("sweeps", (batches + [done])[-20:])
+            store.put("sweeps", batches + ([failed + rest] if failed or rest else []))
+            return {"n": len(done), "left": len(rest), "msg": f"Вернул на место фото: {len(done)}." + (f" Не нашёл: {len(failed)}." if failed else "")}
+        if done:                                  # одна уборка, хоть и по частям: вернуть её можно целиком
+            store.put("sweeps", batches[:-1] + [batches[-1] + done] if data.get("more") and batches else (batches + [done])[-20:])
         lost = len(moves) - len(done)
-        return {"msg": f"Убрал фото: {len(done)} ({size / 1e6:.0f} МБ), они в папке «{SWEEP_DIR}»."
+        return {"n": len(done), "left": len(self.sweep_queue), "msg": f"Убрал фото: {len(done)} ({size / 1e6:.0f} МБ), они в папке «{SWEEP_DIR}»."
                        + (f" Не удалось перенести: {lost}." if lost else "")}
 
     def recent_add(self, item, mine="", **extra):
@@ -10136,7 +10175,7 @@ class Panel:
         total = lambda *keys: sum(row.get(key, 0) for row in rows for key in keys)
         judge = (list(live.get("judge") or [0, 0, 0]) + [1])[:4]
         runs.append({"start": live["started"], "end": end, "saved": total("saved"), "looked": total("looked"),
-                     "refused": total("refused"), "known": total("skipped", "duplicates"), "asked": live.get("asked", 0),
+                     "refused": total("refused"), "blind": total("trusted"), "known": total("skipped", "duplicates"), "asked": live.get("asked", 0),
                      "busy": judge[0] / (judge[3] or 1), **({} if live.get("done") or stopped else {"cut": True}),
                      **({"stopped": stopped} if stopped else {})})
         self.app.store.put("harvest_log", runs[-100:])
