@@ -36,9 +36,22 @@ DEEP_FILE = RECIPE.with_name("vit_l14_deep.bin")           # 1024 числа с�
 # Эти байты в конце файла ONNX объявляют слой вторым выходом. Остальное в файле не меняется.
 DEEP_TAIL = b":\x19b\x17\n\x0fonnx::Cast_3127\x12\x04\n\x02\x08\x01"
 
+# Третья нейросеть: SigLIP2 B/16 от Google (лицензия Apache-2.0). Училась иначе и на других фото, поэтому ошибается в других местах, а работает
+# вчетверо быстрее сильной. Смотрит фото целиком и отдаёт пять видов на него: итог и четыре слоя по дороге к нему, у каждого среднее по
+# кадру и разброс. Каждый вид сжат до 64 чисел по направлениям, найденным на посторонних фото.
+THIRD_ID = "siglip2-b16-224/look320"
+THIRD_SOURCE = "https://storage.googleapis.com/big_vision/siglip2/siglip2_b16_224.npz"     # зрительная часть лежит в начале файла
+THIRD_RECIPE = RECIPE.with_name("siglip2_b16_recipe.bin")
+THIRD_LOOK = RECIPE.with_name("siglip2_b16_look.bin")
+THIRD_VIEWS, THIRD_DIM = 5, 320
+
 
 def model_path() -> Path:
     return Path.home() / "curator_models" / "vit_l14" / "vision_int8.onnx"
+
+
+def third_path() -> Path:
+    return Path.home() / "curator_models" / "siglip2_b16" / "vision_int8.onnx"
 
 
 def deepen(path, size=None):
@@ -100,7 +113,12 @@ def read_exact(stream, count: int) -> bytes:
     return b"".join(pieces)
 
 
-def install(target: Path | None = None, source: str = SOURCE, recipe=RECIPE, say=print, retries: int = 8, pause=3.0) -> Path:
+def install_third(target: Path | None = None, source: str = THIRD_SOURCE, **options) -> Path:
+    return install(target or third_path(), source, THIRD_RECIPE, title="Третья нейросеть", **options)
+
+
+def install(target: Path | None = None, source: str = SOURCE, recipe=RECIPE, say=print, retries: int = 8, pause=3.0,
+            title="Сильная нейросеть") -> Path:
     """Скачать и сжать. Готовый проверенный файл повторно не качается; прерванный продолжается."""
     import numpy as np
     target = Path(target or model_path())
@@ -160,7 +178,7 @@ def install(target: Path | None = None, source: str = SOURCE, recipe=RECIPE, say
                 out.flush()
                 os.fsync(out.fileno())
                 mark.write_text(json.dumps({"sha256": head["sha256"], "done": done}))
-                say(f"Сильная нейросеть: скачано {where / 1e6:.0f} из {head['source_size'] / 1e6:.0f} МБ "
+                say(f"{title}: скачано {where / 1e6:.0f} из {head['source_size'] / 1e6:.0f} МБ "
                     f"({time.time() - started:.0f} с)")
     if stream is not None:
         stream.close()
@@ -397,6 +415,46 @@ class BigVision:
             return vec
         deep = np.asarray(layer[0][0, 0], dtype=np.float32)
         return vec + (deep @ self.deep / max(float(np.linalg.norm(deep)), 1e-9)).astype(np.float16).tobytes()
+
+
+class ThirdVision:
+    """Третий взгляд на фото: 320 чисел, float16."""
+    MODEL_ID = THIRD_ID
+
+    def __init__(self, path: Path | None = None):
+        import numpy as np
+        path = Path(path or third_path())
+        if not path.is_file():
+            raise RuntimeError("Третья нейросеть не установлена.")
+        self.np = np
+        look = np.fromfile(THIRD_LOOK, dtype="<f2").reshape(THIRD_VIEWS, 1 + THIRD_DIM // THIRD_VIEWS, -1).astype(np.float32)
+        self.middle, self.look = look[:, 0], look[:, 1:]
+        self.session, self.crowd = crowd_session(path, (1, 3, SIDE, SIDE))
+        self.name = self.session.get_inputs()[0].name
+
+    def encode(self, path) -> bytes:
+        return self.infer(self.load(path))
+
+    def load(self, path):
+        np = self.np
+        with Image.open(path) as im:
+            im.draft("RGB", (SIDE * 2, SIDE * 2))
+            im = ImageOps.exif_transpose(im)
+            if im.mode in ("RGBA", "LA", "P"):
+                rgba = im.convert("RGBA")
+                im = Image.alpha_composite(Image.new("RGBA", rgba.size, "white"), rgba)
+            x = np.asarray(im.convert("RGB").resize((SIDE, SIDE), Image.Resampling.BICUBIC), dtype=np.float32)   # весь кадр, без обрезки
+        return ((x / 255.0 - 0.5) / 0.5).transpose(2, 0, 1)[None]
+
+    def infer(self, x) -> bytes:
+        np = self.np
+        rows = np.concatenate([np.asarray(part, dtype=np.float32).reshape(-1) for part in self.session.run(None, {self.name: x})])
+        if rows.size != self.middle.size or not np.isfinite(rows).all():
+            raise RuntimeError("Третья нейросеть вернула некорректный вектор.")
+        rows = rows.reshape(2 * THIRD_VIEWS, -1)              # среднее и разброс каждого вида равноправны
+        rows = rows / np.maximum(np.linalg.norm(rows, axis=1, keepdims=True), 1e-9)
+        rows = rows.reshape(THIRD_VIEWS, -1) / 2 ** 0.5 - self.middle
+        return np.einsum("vkd,vd->vk", self.look, rows).reshape(-1).astype(np.float16).tobytes()
 
 
 def measure(engine, count: int = 3) -> float:

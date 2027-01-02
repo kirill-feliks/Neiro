@@ -128,7 +128,7 @@ SUPER_QUIET = 15.0               # поправка баллов ждёт, по�
 SUPER_DEEP, SUPER_REST = 120, 3 * 3600      # после стольких ответов и через столько времени учиться целиком, а не быстро
 PAGE_OLD, PAGE_KEEP = 600, 3 * 86400      # сохранённая страница сайта: после скольких секунд обновлять в фоне; до какого возраста показывать сразу
 SITE_WAIT = 10.0                # сколько ждать страницу сайта, которую вы открыли
-TRAIN_MUST = ("grid_btn", "p_btn", "nav_sites", "s_night", "y_open")      # эти шаги «Супер-обучение» за вас не сделает
+TRAIN_MUST = ("grid_btn", "p_btn", "nav_sites", "s_night", "y_open", "third_btn")      # эти шаги «Супер-обучение» за вас не сделает
 TRAIN_LESSONS, TRAIN_LOW, TRAIN_TOP, TRAIN_DOUBT = 2, 40, 40, 30      # «Тренер»: сколько чего хватит на день
 SUSPECTS = 60                  # сколько подозрительных оценок предлагать перепроверить
 TAG_HELP = 0.35                # фото видела нейросеть: теги только подсказывают (поправка втрое меньше)
@@ -149,6 +149,7 @@ PLACES_MORE, PLACES_DRY = 3, 10   # сколько своих мест авто�
 JOB_NAMES = {"scan": "поиск новых фото", "import": "учёба на папках", "train": "обучение", "train-quick": "быстрое дообучение",
              "self": "самообучение", "diag": "проверка данных", "emb-import": "векторы фото", "vision": "визуальный индекс",
              "phone-vec": "нейросеть смотрит фото", "big-install": "установка сильной нейросети", "big-vec": "сильная нейросеть",
+             "third-install": "установка третьей нейросети",
              "pick": "отбор лучших", "take": "отбор лучших", "save-best": "сохранение лучших", "scores": "прогнозы", "liked-search": "поиск по лайкам"}
 VEC_JOBS = ("phone-vec", "big-vec")      # просмотр фото порциями: уступает обучению на ваших оценках
 JUDGE_FIRST = 3600             # пока сборщик отбирает фото нейросетью, вторая очередь фото ждёт, но не дольше
@@ -179,6 +180,8 @@ NIGHT_FINISH = 3600            # за сколько секунд до утра 
 SMART_QUIET = 180              # сек без действий: можно менять рейтинг, пока открыты «Лучшие»
 BIG_TOP = 1000                 # сильная нейросеть смотрит оценённые фото и столько лучших новых
 PHONE_TOP = 1500               # быстрая нейросеть: новые и столько лучших по рейтингу, а не вся галерея
+THIRD_SHARE = 0.3              # больше третьей нейросети не даём: доля, подобранная по шумным оценкам без предела, чаще вредила. Проверка в самой
+#                                программе на 14 людях: +0,5 пункта точности без случайных нажатий, +0,7 при 16% таких нажатий, в верхних 5% +1,2 и +2,1
 VEC_RATED = 3000               # оценённых фото с вектором хватает для обучения
 VIEW_FROM = 600                # с такого числа оценок сравниваем взгляд «фото целиком» с прежним
 VIEW_TOP = 600                 # столько лучших новых смотрим целиком заранее, чтобы после переключения рейтинг не просел
@@ -341,6 +344,8 @@ CREATE TABLE IF NOT EXISTS photo_vectors(
     dhash TEXT PRIMARY KEY, vec BLOB, model TEXT);
 CREATE TABLE IF NOT EXISTS deep_vectors(
     dhash TEXT PRIMARY KEY, vec BLOB, again INTEGER);
+CREATE TABLE IF NOT EXISTS third_vectors(
+    dhash TEXT PRIMARY KEY, vec BLOB, model TEXT);
 CREATE TABLE IF NOT EXISTS phone_vectors(
     dhash TEXT PRIMARY KEY, vec BLOB, model TEXT);
 CREATE TABLE IF NOT EXISTS whole_vectors(
@@ -1086,6 +1091,18 @@ class Model:
 
     def predict(self, feats, dhash=None):
         """Возвращает (оценка 0..10, неуверенность)."""
+        score, doubt = self._predict_seen(feats, dhash)
+        return self._with_third([score], [dhash])[0], doubt
+
+    def _with_third(self, scores, hashes):
+        """Последнее слово третьей нейросети: поправка к общему баллу у тех фото, которые она видела."""
+        state = self.d.get("third")
+        if not state or not THIRD_VECS:
+            return scores
+        return add_third(scores, {i: v for i, v in enumerate(self._heads(state, "third", THIRD_VECS, hashes)) if v is not None}, state["share"])
+
+    def _predict_seen(self, feats, dhash):
+        """Балл без третьей нейросети."""
         score, doubt = self._predict_base(feats)
         opinions = {key: member(dhash) for key, member in (("emb", self.emb_score), ("emb2", self.phone_score))
                     if (self.d.get(key) or {}).get("share")}
@@ -1141,7 +1158,7 @@ class Model:
             else:
                 continue
             score[i] = clamp((1 - share) * score[i] + share * opinion)
-        return list(zip(score.tolist(), doubt.tolist()))
+        return list(zip(self._with_third(score.tolist(), hashes), doubt.tolist()))
 
     def _strong(self, hashes):
         """Мнение сильной нейросети. Фото без подробностей судит прежний судья, которому они не нужны."""
@@ -1183,7 +1200,7 @@ class Model:
     def sees(self, dhash):
         """Есть ли у прогноза мнение нейросети об этом фото."""
         return bool(self.d.get("emb") and dhash in EMB_VECS or self.d.get("emb2") and dhash in PHONE_VECS
-                    or self.d.get("emb2old") and dhash in CENTER_VECS)
+                    or self.d.get("third") and dhash in THIRD_VECS or self.d.get("emb2old") and dhash in CENTER_VECS)
 
     def _predict_base(self, feats):
         d = self.d
@@ -1232,6 +1249,11 @@ def load_model(store):
     if data and data.get("emb2"):
         try:
             phone_vectors(store, data.get("view") or "center")
+        except Exception:
+            pass
+    if data and data.get("third"):
+        try:
+            third_vectors(store)
         except Exception:
             pass
     try:
@@ -1591,6 +1613,14 @@ def deep_vectors(store):
     return top_up(store, "deep_vectors", DEEP_VECS, _DEEP_COUNT)
 
 
+THIRD_VECS: dict = {}            # отпечаток фото (int) → вектор третьей нейросети
+_THIRD_COUNT = [-1]
+
+
+def third_vectors(store):
+    return top_up(store, "third_vectors", THIRD_VECS, _THIRD_COUNT)
+
+
 def split_strong(blob):
     """Ответ сильной нейросети: (обычный вектор, подробности). Второе бывает пустым."""
     return (blob[:768 * 2], blob[768 * 2:]) if len(blob) == DEEP_BYTES else (blob, b"")
@@ -1896,18 +1926,19 @@ def _big_module():
     return sys.modules["neiro_bigmodel"]
 
 
-def big_vector_targets(store):
+def big_vector_targets(store, third=False):
     """Что смотреть сильной нейросети: (оценённые для обучения, лучшие новые).
 
-    Всю галерею незачем: она медленная."""
-    db, model_id = store.db, _big_module().MODEL_ID
-    done = {r[0] for r in db.execute("SELECT dhash FROM photo_vectors WHERE model=?", (model_id,))}
-    rated, all_rated = rated_for_vectors(store, done)
+    Всю галерею незачем: она медленная. Третья быстрая, поэтому учится сразу на всех ваших оценках."""
+    db, table, model_id = store.db, *(("third_vectors", _big_module().THIRD_ID) if third else ("photo_vectors", _big_module().MODEL_ID))
+    done = {r[0] for r in db.execute(f"SELECT dhash FROM {table} WHERE model=?", (model_id,))}
+    rated, all_rated = rated_for_vectors(store, done, everything=True if third else None)
     scores, hashes = load_scores(store), {}
     for path, hsh in db.execute("SELECT path,dhash FROM photos WHERE feats IS NOT NULL AND dhash!=''"):
         if path in scores and hsh not in all_rated:
             hashes.setdefault(hsh, []).append(path)
-    top = sorted(hashes, key=lambda h: -max(scores[p][0] for p in hashes[h]))[:None if night_active(store) else BIG_TOP]
+    limit = BIG_TOP if not night_active(store) else 3 * BIG_TOP if third else None
+    top = sorted(hashes, key=lambda h: -max(scores[p][0] for p in hashes[h]))[:limit]
     return rated, {h: hashes[h] for h in top if h not in done}
 
 
@@ -2009,6 +2040,43 @@ def big_vector_index(app, engine=None, seconds=PHONE_VEC_SECONDS, only=None):
     for _hsh, _path, kind in work[seen:]:
         left[kind] += 1
     return made, left[0], left[1]
+
+
+def third_vector_index(app, engine=None, seconds=PHONE_VEC_SECONDS, only=None):
+    """Одна порция третьей нейросети: сначала всё оценённое, на нём она учится, потом лучшие новые."""
+    module, store = _big_module(), app.store
+    rated, top = big_vector_targets(store, third=True) if only is None else (only, {})
+    work = [(hsh, path, kind) for group, kind in ((rated, 0), (top, 1)) for hsh, paths in group.items()
+            for path in [next((p for p in paths if Path(p).is_file()), None)] if path]
+    if not work:
+        return 0, 0, 0
+    engine, started, made, seen = engine or module.ThirdVision(), time.time(), 0, 0
+    for i, vec in module.encode_ahead(engine, [w[1] for w in work], portion(store, started + seconds)):
+        seen = i + 1
+        if isinstance(vec, Exception):            # пустая запись: файл не читается, второй раз не пробуем
+            print(yellow(f"Вектор пропущен, {Path(work[i][1]).name}: {str(vec)[:100]}"))
+            vec = b""
+        with store.db:
+            store.db.execute("INSERT OR REPLACE INTO third_vectors VALUES(?,?,?)", (work[i][0], vec, module.THIRD_ID))
+        made += bool(vec)
+        if seen % 20 == 0:
+            progress(seen, len(work), started, "Третья нейросеть смотрит фото")
+    left = [sum(kind == side for _hsh, _path, kind in work[seen:]) for side in (0, 1)]
+    return made, left[0], left[1]
+
+
+def third_line(store):
+    """Строка про третью нейросеть для «Что с моделью»."""
+    check, metrics = store.get("third_check") or {}, (store.get("model") or {}).get("metrics") or {}
+    if (store.get("model") or {}).get("third"):
+        return "👓 Третья нейросеть проверяет лучших" + (
+            f": на ваших оценках {check['before']:.1%} → {check['after']:.1%}." if check.get("win") else f": доля {metrics.get('third') or 0:.0%}.")
+    if check:
+        return (f"👓 Третья нейросеть посмотрела ваши оценки, но точнее с ней не стало ({check['before']:.1%} → {check['after']:.1%}). "
+                "Попробую снова при следующем обучении.")
+    if not _big_module().third_path().is_file():
+        return "👓 Можно добавить третью нейросеть: «Ещё» → «Установить третью нейросеть»."
+    return "👓 Третья нейросеть установлена и смотрит ваши оценённые фото. Потом модель переучится сама."
 
 
 def import_embeddings(store, path):
@@ -2278,6 +2346,30 @@ def vectors_needed(total):
     return max(300, min(total // 3, VEC_FROM))
 
 
+def third_fit(store, samples, y, wt, folds, used, quick, base, shoots):
+    """Третья нейросеть поверх готового прогноза: её долю выбираем вслепую, когда остальные уже сказали своё.
+
+    base: прогнозы остальных вслепую. None: ещё мало видела или с ней не точнее."""
+    found = emb_fit(samples, y, wt, folds, used, quick, base, vectors=THIRD_VECS, ignored=ignored_photos(store), days=rating_days(store),
+                    shoots=shoots, spare=True, soft=doubted(store))
+    if not found:
+        return None
+    own, truth = found["strict"], [y[i] for i in found["strict"]]
+    share = min(best_share(base, own, y, wt, own)[0], THIRD_SHARE)
+    after = pair_rate([(1 - share) * base[i] + share * own[i] for i in own], truth) or 0.5
+    win = share > 0
+    if not quick:
+        store.put("third_check", {"before": round(pair_rate([base[i] for i in own], truth) or 0.5, 4), "after": round(after, 4),
+                                  "win": win, "n": len(own), "ts": time.time()})
+    found["state"]["share"] = share
+    return found if win else None
+
+
+def add_third(rows, own, share):
+    """Прогнозы вместе с мнением третьей нейросети там, где она фото видела."""
+    return [clamp((1 - share) * v + share * own[i]) if i in own else v for i, v in enumerate(rows)]
+
+
 def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=None, ignored=(), days=None, shoots=False, spare=False, soft=()):
     """Участник «нейросеть видит фото»: линейная часть + «островки вкуса» (ядро RBF).
 
@@ -2322,10 +2414,11 @@ def emb_fit(samples, y, wt, folds, used, quick, final, verbose=False, vectors=No
                 for mixed in ((1 - mix) * tried[lam] + mix * pred,)]
 
     place = lambda row: row[0]
+    widths = (0.25, 0.5, 1.0) if vectors is THIRD_VECS else (1.0, 2.0, 4.0)     # у третьей сети образцы сравниваются мягче
     if quick:
-        found = trial(600, 2.0, (2.0,))
+        found = trial(600, widths[1], (2.0,))
     else:                     # настройки ищем по малому числу образцов: выбор почти тот же, а считать в десятки раз меньше
-        found = sorted((row for gamma in (1.0, 2.0, 4.0) for row in trial(KERN_PROBE, gamma, (0.12, 0.5, 2.0, 8.0, 32.0))), key=place)
+        found = sorted((row for gamma in widths for row in trial(KERN_PROBE, gamma, (0.12, 0.5, 2.0, 8.0, 32.0))), key=place)
         if len(yy) > KERN_PROBE:                            # двух лучших с разной шириной проверяем на всех образцах
             first = found[0][2]
             second = next(row[2] for row in found if row[2]["gamma"] != first["gamma"])
@@ -2439,7 +2532,7 @@ def blind_again(store, data, samples):
     folds, shoots = shoot_folds(store, samples, [known[c][1] if c in known else smp[3] % 5 for c, smp in zip(codes, samples)])
     fresh = [i for i, code in enumerate(codes) if code not in known]      # основа этих фото ещё не видела: её прогноз и так вслепую
     # копия: деревья при загрузке дописывают в свои данные массивы, а data ещё сохранять
-    plain = Model(copy.deepcopy({key: value for key, value in data.items() if key not in ("emb", "emb2", "emb2old", "gold")}))
+    plain = Model(copy.deepcopy({key: value for key, value in data.items() if key not in ("emb", "emb2", "emb2old", "third", "gold")}))
     guess = dict(zip(fresh, (row[0] for row in plain.predict_many([samples[i][0] for i in fresh], [0] * len(fresh))))) if fresh else {}
     base = [guess[i] if i in guess else known[code][0] for i, code in enumerate(codes)]
     views = {key: head_blind(samples, y, wt, folds, data[key], vectors, shoots)
@@ -2448,6 +2541,8 @@ def blind_again(store, data, samples):
     if not views:
         return False
     strict = mix_views(base, views, {key: data[key]["share"] for key in views}, (data.get("emb") or {}).get("both"))
+    if data.get("third"):
+        strict = add_third(strict, head_blind(samples, y, wt, folds, data["third"], THIRD_VECS, shoots), data["third"]["share"])
     seen = sorted(set().union(*views.values()))
     metrics, scores = data["metrics"], np.asarray([strict[i] for i in seen])
     if metrics.get("check"):
@@ -2721,10 +2816,11 @@ def refresh_heads(store):
         return None
     emb_vectors(store)
     phone_vectors(store)
+    third_vectors(store)
     until = time.time()
     samples, days = load_samples(store), rating_days(store)
     done = False
-    for key, vectors in (("emb", strong_eyes(data.get("emb"))), ("emb2", PHONE_VECS), ("scout", PHONE_VECS)):
+    for key, vectors in (("emb", strong_eyes(data.get("emb"))), ("emb2", PHONE_VECS), ("scout", PHONE_VECS), ("third", THIRD_VECS)):
         fresh = renew_head(store, data.get(key), vectors, samples, days)
         if fresh:
             if fresh.get("old"):                  # судья для фото без подробностей учится вместе со всеми
@@ -3263,6 +3359,17 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
         members["emb"]["state"]["both"] = both
     shares = {key: found["state"]["share"] for key, found in members.items()}
     final, strict = (mix_views(before_emb, {key: found[kind] for key, found in members.items()}, shares, both) for kind in ("plain", "strict"))
+    third = None
+    if store is not None and k >= 2:
+        try:
+            third_vectors(store)
+            third = third_fit(store, samples, y, wt, folds, used, quick, strict, shoots)
+        except Exception as exc:                  # как и остальные векторы: обучение из-за них не падает
+            print(yellow(f"  третья нейросеть пропущена: {str(exc)[:80]}"))
+    if third:
+        final, strict = (add_third(rows, third[kind], third["state"]["share"]) for rows, kind in ((final, "plain"), (strict, "strict")))
+        if verbose:
+            print(f"  третья нейросеть: доля в прогнозе {third['state']['share']:.0%} (на {third['state']['n']} фото)", flush=True)
     emb_state = members["emb"]["state"] if "emb" in members else None
     phone_state = members["emb2"]["state"] if "emb2" in members else None
 
@@ -3293,7 +3400,8 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
                "pairs": pairs, "seconds": time.time() - started,
                "trees": round(best_blend[3], 2) if len(best_blend) == 4 else 0.0,
                "emb": emb_state["share"] if emb_state else 0.0,
-               "emb2": phone_state["share"] if phone_state else 0.0}
+               "emb2": phone_state["share"] if phone_state else 0.0,
+               "third": third["state"]["share"] if third else 0.0}
     if check:
         metrics["check"] = {**check, "strict": pair_rate(strict, y)}
     data = {"ver": FEATURE_VERSION, "mean": mean, "std": std, "ridge": ridge,
@@ -3304,6 +3412,7 @@ def train(store, quick=False, verbose=True, samples=None, save=True):
             **({"emb": emb_state} if emb_state else {}),
             **({"emb2": phone_state} if phone_state else {}),
             **({"scout": scout} if scout else {}),
+            **({"third": third["state"]} if third else {}),
             "gold": gold_fit(samples, deep) if members else {},
             "odds": odds_table(strict, y),
             "full": not quick, "stamp": time.time(), "until": until, "rev": MODEL_REV, "view": view,
@@ -4008,7 +4117,7 @@ def model_health(app, window=150):
         b = sum(p["pairs"] for p in full[-6:-3]) / 3
         lines.append(f"Ранжирование по полным обучениям: последние 3 в среднем {a:.0%}, три до них {b:.0%}.")
     lines += check_lines(((store.get("model") or {}).get("metrics")) or {"pairs": 1.0})
-    lines += [live_line(store), mirror_line(store), view_line(store), deep_line(store)]
+    lines += [live_line(store), mirror_line(store), view_line(store), deep_line(store), third_line(store)]
     gold = store.db.execute("SELECT COUNT(DISTINCT dhash) FROM ratings WHERE score>=?", (GOLD_LINE,)).fetchone()[0]
     lines.append(f"🔥 Эталонов: {gold}. " + ("Отдельный судья по ним выбирает порядок среди лучших."
                  if (store.get("model") or {}).get("gold") else
@@ -4860,8 +4969,8 @@ def load_scores(store):
 
 def eyes_state(store, model):
     """Сколько векторов у каждой нейросети модели: {участник: [таблица, число, последняя строка]}."""
-    tables = {"emb": "photo_vectors", "emb2": PHONE_TABLES[phone_view(store)], "deep": "deep_vectors"}
-    used = [key for key in ("emb", "emb2") if model and model.d.get(key)]
+    tables = {"emb": "photo_vectors", "emb2": PHONE_TABLES[phone_view(store)], "deep": "deep_vectors", "third": "third_vectors"}
+    used = [key for key in ("emb", "emb2", "third") if model and model.d.get(key)]
     used += ["deep"] if "emb" in used and model.d["emb"].get("deep") else []
     return {key: [tables[key], *store.db.execute(f"SELECT COUNT(*),COALESCE(MAX(rowid),0) FROM {tables[key]}").fetchone()]
             for key in used}
@@ -4900,6 +5009,8 @@ def score_all(app, model, label="Оценка", cached_only=False, include_rated
         phone_vectors(app.store)
     if "emb" in eyes:
         emb_vectors(app.store)
+    if "third" in eyes:
+        third_vectors(app.store)
     looked = looked_since(app.store, cache.get("eyes") or {}, eyes)
     same = (bool(model) and cache.get("stamp") == model.d.get("stamp")
             and looked is not None
@@ -5568,8 +5679,10 @@ def deciders(data):
         big, phone = both["share"] * both["w"], both["share"] * (1 - both["w"])
     else:                                         # фото судит одна из них: главная, если она его видела
         big, phone = (share("emb"), 0.0) if share("emb") else (0.0, share("emb2"))
-    rest = 1 - big - phone
-    out = [("сильная", big, "#e9a79b"), ("на телефоне", phone, "#d9776a")]
+    third = share("third")                        # она поправляет готовый балл, остальным остаётся прочее
+    big, phone = big * (1 - third), phone * (1 - third)
+    rest = 1 - big - phone - third
+    out = [("сильная", big, "#e9a79b"), ("на телефоне", phone, "#d9776a"), ("третья", third, "#b98ad0")]
     out += [(name, rest * part, color) for name, part, color in
             zip(("цвет", "малая сеть", "соседи", "деревья"), data["blend"], ("#f0a63a", "#cdbfa6", "#8fbf7f", "#f0a63a"))]
     return [(name, round(100 * part), color) for name, part, color in out if part >= 0.005]
@@ -5904,12 +6017,14 @@ def take_look(app, model, pool, count, choose):
     """Рассмотреть нейросетью тех, кто претендует на отбор: фото, о котором известны только цвет и свет, в лучшие не берём
     на слово. После просмотра баллы меняются, на место выбывших приходят другие, поэтому повторяем, пока нейросеть не видела
     каждого, кого выбирает choose(). Возвращает, сколько рассмотрено."""
-    store, until, tried, made, engine = app.store, time.time() + TAKE_SECONDS, set(), 0, None
+    store, until, tried, made, engine, extra = app.store, time.time() + TAKE_SECONDS, set(), 0, None, None
     strong = bool(model.d.get("emb")) and _big_module().model_path().is_file()
     phone = bool(model.d.get("emb2")) and (not strong or bool(model.d["emb"].get("both")))
+    third = bool(model.d.get("third")) and _big_module().third_path().is_file()
     for step in range(TAKE_ROUNDS):
         first, fresh = choose() if step else top_order(model, pool, max(400, 4 * count))[:TAKE_WIDE * count], []
-        for wanted, vectors, look in ((strong, strong_eyes(model.d.get("emb")), "strong"), (phone, PHONE_VECS, "phone")):
+        for wanted, vectors, look in ((strong, strong_eyes(model.d.get("emb")), "strong"), (phone, PHONE_VECS, "phone"),
+                                     (third, THIRD_VECS, "third")):
             todo = [i for i in first if i["dhash"] not in vectors and (look, i["dhash"]) not in tried] if wanted else []
             left = until - time.time()
             if not todo or left <= 0:
@@ -5920,6 +6035,9 @@ def take_look(app, model, pool, count, choose):
                 if look == "strong":
                     engine = engine or _big_module().BigVision()
                     made += big_vector_index(app, engine, left, only)[0]
+                elif look == "third":
+                    extra = extra or _big_module().ThirdVision()
+                    made += third_vector_index(app, extra, left, only)[0]
                 else:
                     made += phone_vector_index(app, left, only)[0]
             except (ImportError, RuntimeError, OSError, ValueError) as exc:
@@ -5930,6 +6048,7 @@ def take_look(app, model, pool, count, choose):
             break
         emb_vectors(store)
         phone_vectors(store)
+        third_vectors(store)
         for item in guess_ahead(model, fresh):
             apply_model(model, item)
         cache = store.get("scores") or {}
@@ -6263,11 +6382,44 @@ def _run_job_locked(app, args, act, store, count, before, message):
         speed = module.measure(module.BigVision())
         store.put("big_speed", round(speed, 2))
         message = f"Сильная нейросеть установлена: {speed:.1f} с на фото. В «Умном режиме» работает сама."
+    elif act == "third-install":
+        module = _big_module()
+        if shutil.disk_usage(Path.home()).free < 4e8:
+            raise OSError("Нужно 400 МБ свободного места.")
+        set_status("Скачиваю третью нейросеть…")
+        module.install_third(say=set_status)
+        set_status("Измеряю скорость на этом телефоне…")
+        speed = module.measure(module.ThirdVision())
+        store.put("third_speed", round(speed, 3))
+        store.put("big_vec", None)                # пересчитать, сколько осталось посмотреть
+        message = f"Третья нейросеть установлена: {speed:.2f} с на фото. Дальше сама посмотрит ваши оценки, и модель переучится."
     elif act == "big-vec":
-        set_status("Сильная нейросеть смотрит лучшие фото…")
-        made, left_rated, left_top = big_vector_index(app)
-        store.put("big_vec", {"rated": left_rated, "top": left_top, "made": made, "ts": time.time()})
-        message = f"Сильная нейросеть посмотрела фото: {made}. Осталось: {left_rated + left_top}."
+        module, last, third = _big_module(), store.get("big_vec") or {}, None
+        made = left_rated = left_top = 0
+        if module.third_path().is_file():
+            set_status("Третья нейросеть смотрит фото…")
+            began = time.time()
+            seen, rated, top = third_vector_index(app)
+            if seen >= 20:
+                store.put("third_speed", round((time.time() - began) / seen, 3))
+            third, made = {"rated": rated, "top": top}, seen
+            if not rated and not store.get("third_tried") and (store.get("model") or {}).get("full"):
+                store.put("third_tried", True)    # один раз: дальше хватит обычных обучений
+                store.put("view_ready", True)     # оценённое просмотрено: панель запустит полное обучение
+        if module.model_path().is_file():
+            if third and third["rated"]:          # быстрая порция не закончена: сильная подождёт следующей
+                old = last.get("strong") or {"rated": 0, "top": 1}
+                left_rated, left_top = old["rated"], old["top"]
+            else:
+                set_status("Сильная нейросеть смотрит лучшие фото…")
+                seen, left_rated, left_top = big_vector_index(app)
+                made += seen
+        strong = {"rated": left_rated, "top": left_top}
+        if third:
+            left_rated, left_top = left_rated + third["rated"], left_top + third["top"]
+        store.put("big_vec", {"rated": left_rated, "top": left_top, "made": made, "strong": strong, "third": third, "ts": time.time()})
+        message = f"Сильная и третья нейросети посмотрели фото: {made}. Осталось: {left_rated + left_top}." if third else \
+            f"Сильная нейросеть посмотрела фото: {made}. Осталось: {left_rated + left_top}."
     elif act == "phone-vec":
         set_status("Нейросеть смотрит новые фото…")
         began = time.time()
@@ -6627,6 +6779,7 @@ h3{font-size:14px;font-weight:600;color:var(--mute);margin:18px 2px 8px}.meter{b
 <label>Убирать с баллом ниже (0: ничего)<input class="sin" id="s_floor" type="number" min="0" max="7"></label></div>
 <label class="tick"><input type="checkbox" id="s_bulk"> Брать понравившиеся съёмки целиком: быстрее. Если кадры в них часто слабые, сама начнёт смотреть каждый</label>
 <button id="big_btn" data-act="big-install" style="width:100%;margin:6px 0">Установить сильную нейросеть (1,2 ГБ, займёт 0,3 ГБ)</button>
+<button id="third_btn" data-act="third-install" style="width:100%;margin:6px 0">Установить третью нейросеть (0,37 ГБ, займёт 0,12 ГБ)</button>
 <small>«Максимум» качает быстрее, но сайт может временно заблокировать ваш IP. Настройки сохраняются сами.</small></details></div>
 <div class="card"><details><summary>Выбрать теги списком</summary>
 <button id="h_find" style="width:100%">Найти теги по ссылкам</button>
@@ -6842,7 +6995,7 @@ async function poll(){
   try{const d=await api('/status',{tags_rev:tagsRev});if(d.tags){renderTags(d.tags)}if(typeof d.tags_rev==='number')tagsRev=d.tags_rev;
    put('h_state',d.harvest&&d.harvest.text||'');homeShow(d);
    if(d.night){put('n_btn',d.night.on?'Остановить':'Начать учёбу');$('n_btn').className=d.night.on?'on':'';$('n_hour').disabled=d.night.on;put('n_text',d.night.text)}
-   $('big_btn').style.display=d.big?'none':'';
+   $('big_btn').style.display=d.big?'none':'';$('third_btn').style.display=d.third?'none':'';
    takeShow(d);
    put('procs',d.running?'Сейчас: '+d.running+(d.waiting&&d.waiting.length?'. Дальше: '+d.waiting.join(', '):''):'');
    if(d.job)put('job',(d.state||'Работаю')+': '+d.job);
@@ -8549,6 +8702,9 @@ class Panel:
                 "Перепроверить", "c_open")
         if f["own"] is None and self.ratings_count() >= 500:
             add(30, "Проверьте себя", "40 ваших фото ещё раз. Станет видно, до какого числа модель вообще может дорасти.", "Начать", "y_open")
+        if not self.third_installed() and self.ratings_count() >= 1000:
+            add(58, "Поставьте третью нейросеть", "Она видит фото иначе, чем первые две, и поправляет их ошибки среди лучших. Скачает 0,37 ГБ, лучше по Wi-Fi. "
+                "Потом сама посмотрит ваши оценки и модель переучится.", "Установить", "third_btn")
         if not self.smart_settings()["night"]:
             add(65, "Включите ночную учёбу", "Ночью нейросети пересматривают фото, а модель переучивается целиком. Нужна только зарядка.",
                 "Включить", "s_night")
@@ -8572,8 +8728,10 @@ class Panel:
             add("Качает", "Выключено. Включите автопилот на главной." if not on else
                 f"Отдыхаю, следующий сбор {day_time(now + wait)}." if wait > 60 else "Начинаю следующий сбор.", on)
         phone, big = store.get("phone_vec") or {}, store.get("big_vec") or {}
+        strong, third = big.get("strong") or big, big.get("third") or {}
         left = [(phone.get("rated", 0) + phone.get("rest", 0), phone.get("speed") or 0),
-                (big.get("rated", 0) + big.get("top", 0) if self.big_installed() else 0, store.get("big_speed") or 0)]
+                (strong.get("rated", 0) + strong.get("top", 0) if self.big_installed() else 0, store.get("big_speed") or 0),
+                (third.get("rated", 0) + third.get("top", 0), store.get("third_speed") or 0)]
         todo, seconds = sum(n for n, _s in left), sum(n * s for n, s in left)
         add("Смотрит", (f"Осталось посмотреть фото: {todo}" + (f", это {how_long(seconds)} работы" if seconds else "") + ". Остальное в перерывах и ночью.")
             if todo else "Все нужные фото просмотрены.", on or not todo)
@@ -8694,7 +8852,9 @@ class Panel:
     def smart_collect(self):
         """Задача закончилась: запомнить, что изменилось."""
         failed = self.done.startswith(("Ошибка", "Задача прервана"))
-        if self.job_act in ("big-vec", "big-install"):
+        if self.job_act == "third-install" and not failed:
+            self.smart_set(big_next=0)
+        elif self.job_act in ("big-vec", "big-install"):
             if failed:
                 pause = 3600 if self.done.startswith("Задача прервана") else 86400
                 self.smart_set(big_next=time.time() + pause, big_error=self.done[:200])
@@ -8838,6 +8998,7 @@ class Panel:
         return {"seen": one("SELECT COUNT(*) FROM phone_vectors WHERE length(vec)>0")
                 + one("SELECT COUNT(*) FROM whole_vectors WHERE length(vec)>0")
                 + one("SELECT COUNT(*) FROM photo_vectors WHERE length(vec)>0")
+                + one("SELECT COUNT(*) FROM third_vectors WHERE length(vec)>0")
                 + one("SELECT COUNT(*) FROM deep_vectors WHERE again AND length(vec)>0"),      # пересмотренные ради подробностей
                 "photos": one("SELECT COUNT(*) FROM photos"), "last": one("SELECT COALESCE(MAX(rowid),0) FROM photos")}
 
@@ -9027,9 +9188,15 @@ class Panel:
         except Exception:
             return False
 
+    def third_installed(self):
+        try:
+            return _big_module().third_path().is_file()
+        except Exception:
+            return False
+
     def big_wanted(self, state, now):
-        """Сильная нейросеть работает последней: перепроверяет то, что быстрые модели посчитали лучшим."""
-        if not self.scores or now < state.get("big_next", 0) or not self.big_installed():
+        """Сильная и третья нейросети работают последними: перепроверяют то, что быстрые модели посчитали лучшим."""
+        if not self.scores or now < state.get("big_next", 0) or not (self.big_installed() or self.third_installed()):
             return False
         big = self.app.store.get("big_vec") or {}
         if not self.smart_on:                     # разовому поиску одна порция
@@ -9713,8 +9880,10 @@ class Panel:
         if state.get("big_error"):
             lines.append("⚠ Сильная нейросеть: " + state["big_error"])
         elif big.get("rated", 0) + big.get("top", 0):
-            left, speed = big["rated"] + big["top"], self.app.store.get("big_speed") or 0
-            lines.append(f"Сильной нейросети осталось фото: {left}" + (f" ({how_long(left * speed)})." if speed else "."))
+            for who, part, key in (("Третьей", big.get("third"), "third_speed"), ("Сильной", big.get("strong") or big, "big_speed")):
+                left, speed = sum((part or {}).get(side, 0) for side in ("rated", "top")), self.app.store.get(key) or 0
+                if left:
+                    lines.append(f"{who} нейросети осталось фото: {left}" + (f" ({how_long(left * speed)})." if speed else "."))
         strong = ((self.model.d.get("emb") or {}).get("share", 0) if self.model else 0)
         if strong:
             lines.append(f"Сильная нейросеть участвует в прогнозе: доля {strong:.0%}.")
@@ -11656,7 +11825,7 @@ class Panel:
         waiting = [JOB_NAMES.get(a, a) for a, _extra in self.waiting]
         return {"job": text, "done": self.done, "state": self.state_label(),
                 "running": "отбор лучших" if self.taking else JOB_NAMES.get(self.job_act, self.job_act) if running else "",
-                "big": self.big_installed(), "waiting": waiting, "harvest": self.harvest_state(), "circle": self.circle_text(),
+                "big": self.big_installed(), "third": self.third_installed(), "waiting": waiting, "harvest": self.harvest_state(), "circle": self.circle_text(),
                 "smart": self.smart_info(), "night": self.night_info(), "taken": (self.app.store.get("take_done") or {}).get("ts", 0),
                 "tags_rev": self.tags_rev, "home": self.home_info(),
                 "tags": (self.tag_rows() if (data or {}).get("tags_rev") != self.tags_rev else None)}

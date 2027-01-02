@@ -3435,6 +3435,188 @@ class DeepEyesTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(row["v"]), vec.tobytes())
 
 
+class ThirdEyesTests(unittest.TestCase):
+    """Третья нейросеть: поправляет готовый балл, смотрит сначала оценённое, без неё всё работает как раньше."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir, self.big = Path(self.tmp.name), APP._big_module()
+        for known in (APP.EMB_VECS, APP.DEEP_VECS, APP.PHONE_VECS, APP.THIRD_VECS):
+            known.clear()
+            self.addCleanup(known.clear)
+
+    def store(self, name="c.db"):
+        store = APP.Store(self.dir / name)
+        self.addCleanup(store.db.close)
+        return store
+
+    CODES = [(n + 1) * 0x9E3779B97F4A7C15 % 2 ** 64 for n in range(460)]           # непохожие отпечатки: иначе всё одна серия
+
+    def taste(self, store, count=460, blind=60, useful=True):
+        """Половину вкуса видит сильная нейросеть, другую только третья. Последние blind фото она не смотрела."""
+        import numpy as np
+        rnd = np.random.default_rng(6)
+        vec, look = rnd.normal(size=(count, 768)), rnd.normal(size=(count, 320))
+        vec[:, 0] *= 20
+        look[:, 0] *= 12
+        taste = vec[:, 0] / 20 + look[:, 0] / 12 * useful
+        vec /= np.linalg.norm(vec, axis=1, keepdims=True)
+        look /= np.linalg.norm(look, axis=1, keepdims=True)
+        with store.db as db:
+            for n in range(count):
+                h = f"{self.CODES[n]:016x}"
+                db.execute("INSERT INTO photo_vectors VALUES(?,?,?)", (h, vec[n].astype(np.float16).tobytes(), self.big.MODEL_ID))
+                db.execute("INSERT INTO ratings(fkey,dhash,path,score,feats,session,ts,pred,origin,ver) VALUES(?,?,?,?,?,1,?,5,'manual',?)",
+                           (f"k{n}", h, f"/p/{n}.jpg", 9.0 if taste[n] > 0 else 1.0,
+                            APP.pack(rnd.normal(size=len(APP.NAMES)).tolist()), 100 + n, APP.FEATURE_VERSION))
+                if n < count - blind:
+                    db.execute("INSERT INTO third_vectors VALUES(?,?,?)", (h, look[n].astype(np.float16).tobytes(), self.big.THIRD_ID))
+        return taste
+
+    def test_files_fit_the_network(self):
+        import numpy as np
+        look = np.fromfile(self.big.THIRD_LOOK, dtype="<f2").reshape(5, 65, 1536)
+        self.assertTrue(np.isfinite(look).all())
+        head, _rest = self.big.load_recipe(self.big.THIRD_RECIPE)
+        self.assertLess(head["source_size"], 372e6)                                # качаем только зрительную часть
+        eye = self.big.ThirdVision.__new__(self.big.ThirdVision)
+        look = look.astype(np.float32)
+        answer = [np.random.default_rng(n).normal(size=(1, 768)).astype(np.float32) * (n + 1) for n in range(10)]
+        eye.np, eye.name, eye.middle, eye.look = np, "x", look[:, 0], look[:, 1:]
+        eye.session = SimpleNamespace(run=lambda *_a: answer)
+        vec = np.frombuffer(eye.infer(None), dtype=np.float16)
+        first = np.concatenate([a[0] / np.linalg.norm(a) for a in answer[:2]]) / 2 ** 0.5
+        self.assertEqual(vec.size, self.big.THIRD_DIM)
+        np.testing.assert_allclose(vec[:64], look[0, 1:] @ (first - look[0, 0]), atol=2e-3)
+        answer[3] = answer[3] * float("nan")
+        self.assertRaises(RuntimeError, eye.infer, None)
+
+    def test_whole_photo_is_shown_to_the_network(self):
+        import numpy as np
+        from PIL import Image
+        photo = Image.new("RGB", (100, 300), "white")
+        photo.paste((0, 0, 0), (0, 0, 100, 40))                                    # голова у верхнего края
+        photo.save(self.dir / "a.png")
+        eye = self.big.ThirdVision.__new__(self.big.ThirdVision)
+        eye.np = np
+        x = eye.load(self.dir / "a.png")
+        self.assertEqual((x.shape, x.dtype), ((1, 3, 224, 224), np.float32))
+        self.assertLess(x[0, :, 5].max(), -0.9)
+        self.assertGreater(x[0, :, 200].min(), 0.9)
+
+    def test_model_listens_to_the_third_network_where_it_looked(self):
+        import numpy as np
+        store = self.store()
+        taste = self.taste(store)
+        with silence():
+            model = APP.train(store, verbose=False)
+        third, check = model.d["third"], store.get("third_check")
+        self.assertTrue(0 < third["share"] <= APP.THIRD_SHARE and check["win"] and check["after"] > check["before"])
+        self.assertEqual((len(third["w"]), third["n"], model.d["metrics"]["third"]), (320, 400, third["share"]))
+        feats, hashes = [[0.0] * len(APP.NAMES)] * 460, self.CODES
+        without = APP.Model({key: value for key, value in model.d.items() if key != "third"})
+        many, plain = ([score for score, _doubt in m.predict_many(feats, hashes)] for m in (model, without))
+        self.assertEqual(many[400:], plain[400:])                                  # эти она не видела
+        self.assertGreater(np.corrcoef(many[:400], taste[:400])[0, 1], np.corrcoef(plain[:400], taste[:400])[0, 1] + 0.01)
+        for n in (1, 460):
+            self.assertAlmostEqual(model.predict(feats[0], self.CODES[n - 1])[0], many[n - 1], places=4)
+        self.assertEqual(set(APP.eyes_state(store, model)), {"emb", "third"})
+        self.assertIn("Третья нейросеть проверяет лучших", APP.third_line(store))
+        self.assertAlmostEqual(sum(part for _name, part, _color in APP.deciders(model.d)), 100, delta=3)
+        self.assertIn("третья", [name for name, _part, _color in APP.deciders(model.d)])
+        with silence():
+            again = APP.refresh_heads(store)                                       # быстрое дообучение её не теряет
+        self.assertEqual((again.d["third"]["share"], again.d["third"]["n"]), (third["share"], 400))
+        strict = again.d["metrics"]["check"]["strict"]
+        self.assertAlmostEqual(strict, model.d["metrics"]["check"]["strict"], delta=0.03)      # и шкала считается вместе с ней
+        APP.THIRD_VECS.clear()                                                     # сборщик её векторов не держит
+        self.assertEqual(again.predict(feats[0], self.CODES[0]), APP.Model({k: v for k, v in again.d.items() if k != "third"}).predict(feats[0], self.CODES[0]))
+
+    def test_training_is_the_same_without_third_vectors(self):
+        store = self.store()
+        self.taste(store, blind=460)
+        with silence():
+            model = APP.train(store, verbose=False)
+        self.assertNotIn("third", model.d)
+        self.assertEqual((model.d["metrics"]["third"], store.get("third_check")), (0.0, None))
+
+    def gallery(self):
+        root = self.dir / "JuicyVault"
+        make_gallery(root)
+        app = make_app(self.dir, root)
+        self.addCleanup(app.store.db.close)
+        scan_quietly(app)
+        train_on_gallery(app, 14)
+        with silence():
+            APP.run_job(app, self.job("scores"))
+        return app
+
+    @staticmethod
+    def job(act):
+        return SimpleNamespace(act=act, folder=None, label=None, scope=None, count=None, threshold=0)
+
+    def test_rated_photos_go_first_and_nothing_is_seen_twice(self):
+        app, seen = self.gallery(), []
+
+        def encode(path):
+            seen.append(str(path))
+            if len(seen) == 2:
+                raise OSError("битый файл")
+            return b"\x00\x3c" * 320
+        eye = SimpleNamespace(encode=encode)
+        rated, top = APP.big_vector_targets(app.store, third=True)
+        self.assertEqual(len(rated), 14)                                           # все оценённые, не выборка
+        self.assertTrue(top)
+        with silence():
+            made, left_rated, left_top = APP.third_vector_index(app, eye)
+            self.assertEqual((made, left_rated, left_top), (len(rated) + len(top) - 1, 0, 0))
+            self.assertEqual(APP.third_vector_index(app, eye), (0, 0, 0))
+        self.assertEqual(seen[:14], [paths[0] for paths in rated.values()])
+        self.assertEqual(len(APP.third_vectors(app.store)), made)
+
+    def test_strong_network_waits_until_the_third_has_seen_the_ratings(self):
+        app, store, left, strong = self.gallery(), None, [(600, 5, 9), (40, 0, 3), (3, 0, 0)], []
+        store = app.store
+        store.put("model", {**store.get("model"), "full": True})
+        here = self.dir / "net.onnx"
+        here.write_bytes(b"1")
+        with silence(), mock.patch.object(self.big, "third_path", lambda: here), mock.patch.object(self.big, "model_path", lambda: here), \
+                mock.patch.object(APP, "third_vector_index", lambda _a: left.pop(0)), \
+                mock.patch.object(APP, "big_vector_index", lambda _a: strong.append(1) or (7, 2, 4)):
+            APP.run_job(app, self.job("big-vec"))
+            row = store.get("big_vec")
+            self.assertEqual((strong, row["rated"], row["made"], row["third"]), ([], 5, 600, {"rated": 5, "top": 9}))
+            self.assertIsNone(store.get("view_ready"))
+            APP.run_job(app, self.job("big-vec"))
+            row = store.get("big_vec")
+            self.assertEqual((strong, row["rated"], row["top"], row["made"]), ([1], 2, 7, 47))
+            self.assertTrue(store.get("view_ready"))                               # пора учиться с третьей нейросетью
+            store.put("view_ready", None)
+            APP.run_job(app, self.job("big-vec"))
+            self.assertIsNone(store.get("view_ready"))                             # и только один раз: иначе училась бы по кругу
+
+    def test_install_button_and_step(self):
+        app = self.gallery()
+        here, asked = self.dir / "third.onnx", []
+        self.assertIn('data-act="third-install"', APP.PANEL)
+        self.assertIn("third_btn", APP.TRAIN_MUST)
+        self.assertEqual(self.big.third_path().parent.name, "siglip2_b16")
+        with silence(), mock.patch.object(self.big, "install_third", lambda say: asked.append(1)), \
+                mock.patch.object(self.big, "ThirdVision", lambda: None), mock.patch.object(self.big, "measure", lambda _e: 0.25):
+            app.store.put("big_vec", {"rated": 0, "top": 0})
+            APP.run_job(app, self.job("third-install"))
+        self.assertEqual((asked, app.store.get("third_speed"), app.store.get("big_vec")), ([1], 0.25, None))
+        panel = APP.Panel(app, SimpleNamespace(db=str(app.db_path), threshold=7.0, workers=2, liked_from=None, port=0))
+        steps = lambda: [row["open"] for row in panel.trainer_steps(time.time())]
+        with mock.patch.object(self.big, "third_path", lambda: here), mock.patch.object(panel, "ratings_count", lambda: 5000):
+            self.assertIn("third_btn", steps())
+            self.assertFalse(panel.third_installed())
+            here.write_bytes(b"1")
+            self.assertNotIn("third_btn", steps())
+            self.assertTrue(panel.third_installed())
+
+
 class InstantPanelTests(unittest.TestCase):
     """Кнопки не ждут: списки готовы заранее, долгое считается в стороне, ваша задача первая. И раздел «Тренер»."""
 
