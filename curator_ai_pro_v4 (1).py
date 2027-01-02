@@ -100,7 +100,7 @@ IMPORT_BATCH = 300             # сколько фото из выбранной
 PHONE_VEC_SECONDS = 600        # векторы на телефоне: одна порция, потом очередь отдаётся обучению
 MODEL_REV = 7                  # обучение стало умнее: модель прошлой версии умный режим один раз переучит сам
 SMART_TICK = 15                # «Умный режим»: как часто решать, что делать дальше, сек
-SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0, "bulk": 1, "night": 1, "newsites": 0}   # настройки поиска
+SMART_DEFAULTS = {"speed": "polite", "count": 50, "tags": 10, "hours": 12, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0, "bulk": 1, "night": 1, "newsites": 0, "findgoal": 5}   # настройки поиска
 NIGHT_HOURS = range(0, 4)       # в эти часы автопилот сам начинает ночную учёбу, если телефоном час не пользовались
 SMART_TAG_REST = 3 * 86400     # недавно собранный тег отдыхает, пока есть другие
 TASTY_LINE = 8.0               # «вкусное»: 👍 и 🔥, но не 👌
@@ -146,11 +146,14 @@ SLOW_NOTE = 2.0                # дольше этого один ответ п�
 THUMBS_KEEP = 6000             # сколько миниатюр хранить: листать знакомые экраны можно без перекодирования
 READY_REST, READY_IDLE, READY_OLD = 10, 300, 900      # готовые экраны: пауза между подсчётами, пока вы в панели и когда нет, предельный возраст
 FINDER_EVERY, FINDER_SOON = 24 * 3600, 8 * 3600      # автопилот ищет новые сайты раз в сутки, а когда почти всё повторы, чаще
-FINDER_LIMIT = 60               # столько сайтов проверить за один поиск
+FINDER_LIMIT, FINDER_GIVEN = 800, 60      # больше сайтов за один поиск не проверяем; столько своих можно вставить
+FINDER_AUTO, FINDER_HAND = 15 * 60, 40 * 60      # сколько искать, если столько хороших не находится: автопилоту и по вашей кнопке
 FINDER_SURE, FINDER_SEEN, FINDER_TAKE = 0.25, 12, 3      # сам добавляет сайт, если модели нравится такая доля из стольких превью; не больше за раз
 # Почему сайт не подошёл: слова из ответа искателя → что показать человеку
 FIND_WHY = (("не открыл|Адрес не найден", "Не открылись: сайт не работает или его не пускает ваш интернет"),
-            ("превью на|из \\d+ превью", "Модели почти ничего не понравилось"), ("превью", "Не видно крупных фото: там видео, нужен вход или страницу рисует скрипт"),
+            ("превью на|из \\d+ превью", "Модели почти ничего не понравилось"),
+            ("^превью", "Превью есть, но крупных фото за ними не нашла (в скобках самое большое)"),
+            ("не вижу превью", "На странице нет превью: вход, скрипт или сайт не про фото"),
             ("robots|не пускает", "Не пускают программы"), ("безопасности", "Отсеяны по опасным словам"), ("", "Другое"))
 JUDGED_FILE = "harvest_vectors.jsonl"
 AUTO_PICK_FROM = 200           # пока оценённых моделью фото меньше, автопилоту выбирать не из чего
@@ -6431,11 +6434,14 @@ h3{font-size:14px;font-weight:600;color:var(--mute);margin:18px 2px 8px}.meter{b
 <button id="q_open" class="item"><b>Проверить сайты</b><small>Можно ли с них качать и есть ли там новое</small></button></div>
 <div id="find_box" class="card" style="display:none"><h2>Новые сайты</h2><p id="find_head"></p>
 <div class="row"><button id="find_go" class="on">Искать</button><button id="find_stop">Остановить</button></div>
+<div class="row"><label>Искать, пока не найду хороших сайтов<input class="sin" id="find_goal" type="number" min="1" max="50"></label></div>
 <label class="tick"><input type="checkbox" id="find_auto"> Подключать лучшие самой</label>
 <small>Включено: после поиска до трёх лучших сайтов сами попадут в «Где искать», и я начну с них качать. Выключено: только когда вы нажмёте «Добавить».</small>
 <div id="find_msg" class="pre"></div><div id="find_rows"></div>
 <div id="find_given"></div>
 <details id="find_why" hidden><summary></summary><div></div></details>
+<div id="find_dead" hidden><button id="find_again" style="width:100%">Проверить неоткрывшиеся ещё раз</button>
+<small>Сайт открывается только через VPN? Включите VPN на телефоне и нажмите эту кнопку: программа пойдёт через него сама. Чтобы качать с такого сайта, VPN тоже должен быть включён.</small></div>
 <details id="find_more"><summary>Вставить свои сайты или список</summary>
 <p>Каталог, «топ сайтов» или просто понравившийся сайт: проверю его и всё, на что он ссылается.</p>
 <textarea class="sin" id="find_from" rows="2" placeholder="https://…"></textarea>
@@ -6959,6 +6965,7 @@ async function findGo(body){const run=++findRun;$('find_go').disabled=true;let r
   a.href='https://duckduckgo.com/?q='+encodeURIComponent(t+' photo gallery');return a}));
  if(body.do==='open'&&!$('find_from').value)$('find_from').value=r.given.map(x=>x.url).join('\\n');
  $('find_given').replaceChildren(...(r.given.length?[Object.assign(document.createElement('b'),{textContent:'Сайты, которые вы вставили'})]:[]),...r.given.map(x=>{const d=document.createElement('div');d.style.cssText='margin:6px 0;overflow-wrap:anywhere';d.textContent=readyMarks[x.mark]+' '+x.url.split('://')[1].replace(/\\/$/,'')+': '+x.text;return d}));
+ if(document.activeElement!==$('find_goal'))$('find_goal').value=r.goal;$('find_dead').hidden=r.running||!r.dead;
  $('find_go').textContent=r.left&&!r.running?'Искать дальше':'Искать';const w=$('find_why');w.hidden=!r.why.length;w.firstChild.textContent='Почему не подошли: '+r.why.reduce((a,x)=>a+x[1],0);
  w.lastChild.replaceChildren(...r.why.map(x=>{const d=document.createElement('p'),b=document.createElement('b'),s=document.createElement('small');b.textContent=x[1]+' · '+x[0];s.textContent=x[2];s.style.display='block';s.style.overflowWrap='anywhere';d.append(b,s);return d}));
  const now=JSON.stringify(r.rows);if(now!==findSeen){findSeen=now;$('find_rows').replaceChildren(...r.rows.map(findRow))}
@@ -6973,7 +6980,8 @@ function findRow(x){const d=document.createElement('div'),h=document.createEleme
  d.append(h,p,t,s,row);return d}
 $('find_open').onclick=()=>{const b=$('find_box'),hid=$('tab_sites').hidden;if(hid)$('nav_sites').click();if(!hid&&b.style.display!=='none'){b.style.display='none';return}
  b.style.display='block';findSeen='';$('find_head').textContent='Секунду…';findGo({do:'open'});b.scrollIntoView({block:'start'})};
-$('find_go').onclick=()=>{findGo({do:'go',from:$('find_from').value})};
+$('find_go').onclick=()=>{findGo({do:'go',from:$('find_from').value,goal:$('find_goal').value})};
+$('find_again').onclick=()=>findGo({do:'again'});$('find_goal').onchange=()=>findGo({goal:$('find_goal').value});
 $('find_stop').onclick=()=>findGo({do:'stop'});$('find_auto').onchange=()=>findGo({auto:$('find_auto').checked?1:0});
 $('q_open').onclick=()=>{const b=$('q_box');b.style.display='block';b.textContent='Проверяю…';probeGo($('s_links').value)};
 let savedNext=0,savedBusy=false;
@@ -8126,7 +8134,7 @@ class Panel:
         if data:
             for key, low, high in (("count", 1, 50000), ("tags", 1, 60), ("hours", 1, 168),
                                    ("total", 0, 50000), ("take", 1, 500), ("floor", 0, 7), ("gate", 0, 9),
-                                   ("strict", 0, 95), ("variety", 0, 1), ("sure", 0, 1), ("bulk", 0, 1), ("night", 0, 1), ("newsites", 0, 1)):
+                                   ("strict", 0, 95), ("variety", 0, 1), ("sure", 0, 1), ("bulk", 0, 1), ("night", 0, 1), ("newsites", 0, 1), ("findgoal", 1, 50)):
                 try:
                     saved[key] = max(low, min(int(data[key]), high))
                 except (KeyError, TypeError, ValueError):
@@ -8901,7 +8909,7 @@ class Panel:
     def my_links(self):
         return [url for url in re.split(r"[\s,;]+", self.smart_settings()["links"]) if url.startswith(("http://", "https://"))]
 
-    def finder_start(self, given=""):
+    def finder_start(self, given="", again=False, auto=False):
         if self.finder_running():
             return "Уже ищу новые сайты."
         script = Path(__file__).resolve().parent / "neiro_finder.py"
@@ -8910,13 +8918,13 @@ class Panel:
         harvest, folder = _harvest_module(), Path(self.app.db_path).parent
         words = [w.strip("()<>\"'") for w in re.split(r"[\s,;]+", str(given))]       # адрес могли вставить и без https://
         given = list(dict.fromkeys(w if w.startswith(("http://", "https://")) else f"https://{w}" for w in words
-                                   if re.fullmatch(r"(?:https?://)?[^/\s@]+\.[^/\s@.]{2,}(?:[/?#]\S*)?", w)))[:FINDER_LIMIT]
+                                   if re.fullmatch(r"(?:https?://)?[^/\s@]+\.[^/\s@.]{2,}(?:[/?#]\S*)?", w)))[:FINDER_GIVEN]
         seeds = []
         for url in self.my_links() + self.favourite_links()[:30]:
             parts = urlparse(url)
             seeds += [f"{parts.scheme}://{parts.netloc}/", url] if sum(urlparse(s).netloc == parts.netloc for s in seeds) < 3 else []
         seeds = list(dict.fromkeys(seeds))[:60]
-        if not (seeds or given or self.finder_state().get("queue")):
+        if not (seeds or given or again or self.finder_state().get("queue")):
             return "Мне нужно от чего-то оттолкнуться: вставьте в поле «Где искать» хотя бы один сайт или дайте страницу со списком сайтов."
         try:
             near = json.loads((folder / harvest.NEAR_SITES).read_text(encoding="utf-8"))
@@ -8933,7 +8941,8 @@ class Panel:
         asked = {harvest.site_key(url) for url in given}
         conf = {"out": str(folder / "sites_found.json"), "shots": str(folder / "sites_shots"), "known": str(self.known_file("known_sites.txt")),
                 "judge": str(folder / "finder_judge.json") if judge else "", "gate": self.smart_settings()["gate"] or 6,
-                "look": 8 if judge and judge["net"] == "emb" else 16, "limit": FINDER_LIMIT, "given": given, "seeds": seeds, "near": near,
+                "look": 8 if judge and judge["net"] == "emb" else 16, "limit": FINDER_LIMIT, "goal": self.smart_settings()["findgoal"],
+                "budget": FINDER_AUTO if auto else FINDER_HAND, "again": again, "given": given, "seeds": seeds, "near": near,
                 "tags": {t["name"]: 1.0 if t["mine"] else (t["rate"] or 0) / 100 for t in self.fav_tags()["tags"]}, "rates": rates,
                 "skip": sorted(self.my_sites() | (set(self.app.store.get("site_finds") or {}) - asked))}
         conf_path, log_path = folder / "finder.json", folder / "logs" / "finder.log"
@@ -8943,7 +8952,8 @@ class Panel:
             self.finder = subprocess.Popen([sys.executable, "-u", str(script), str(conf_path)], stdin=subprocess.DEVNULL,
                                            stdout=log, stderr=subprocess.STDOUT)
         self.smart_set(finder_ts=time.time(), **({"finder_given": given} if given else {}))
-        return (f"Ваши сайты ({len(given)}) проверю первыми, ответ будет ниже." if given else "Ищу новые сайты.") + " Страницу можно закрыть."
+        return (f"Ваши сайты ({len(given)}) проверю первыми, ответ будет ниже." if given
+                else "Захожу ещё раз на сайты, которые не открылись." if again else "Ищу новые сайты.") + " Страницу можно закрыть, Termux нет."
 
     def finder_stop(self):
         if self.finder is not None and self.finder.poll() is None:
@@ -8975,7 +8985,7 @@ class Panel:
                 added = [row["site"] for row in sure[:FINDER_TAKE] if self.find_add(row["site"])]
             self.smart_set(finder_seen=live["ended"], finder_added=added)
         if not self.harvest_running() and not self.finder_running() and self.finder_due(now):
-            self.finder_start()
+            self.finder_start(auto=True)
 
     def find_rows(self):
         """Подходящие сайты, о которых вы ещё не решили, лучшие первыми."""
@@ -9013,6 +9023,8 @@ class Panel:
         msg, added, site = "", [], str(data.get("site") or "")
         if data.get("auto") is not None:
             self.smart_settings({"newsites": 1 if data["auto"] else 0})
+        if data.get("goal"):
+            self.smart_settings({"findgoal": data["goal"]})
         if data.get("do") == "add":
             added = self.find_add(site)
             msg = (f"{site} подключён. " + ("Возьму его в следующий сбор." if self.smart_on else "Нажмите «Искать сейчас», чтобы качать с него.")
@@ -9027,8 +9039,8 @@ class Panel:
             msg = self.finder_stop()
         rows, running = self.find_rows(), self.finder_running()
         idle = time.time() - self.smart_get().get("finder_ts", 0) > 3600
-        if data.get("do") == "go" or data.get("do") == "open" and not rows and not running and idle:
-            msg, running = self.finder_start(data.get("from") or ""), self.finder_running()
+        if data.get("do") in ("go", "again") or data.get("do") == "open" and not rows and not running and idle:
+            msg, running = self.finder_start(data.get("from") or "", data.get("do") == "again"), self.finder_running()
         state = self.finder_state()
         live, out = state.get("live") or {}, []
         for row in rows[:40]:
@@ -9041,12 +9053,12 @@ class Panel:
                         "shots": row.get("shots") or [], "from": ", ".join(row.get("from") or [])[:90]})
         if running:
             stage = live if live and not live.get("ended") else {}
-            reading = stage.get("reading")
             head = ("Запускаюсь…" if not stage else "Читаю страницы ваших сайтов…" if not stage["total"] else
-                    f"Проверяю сайты: {stage['done']} из {stage['total']}, подошло {stage['good']}" + (f". Читаю ваши сайты: осталось {reading}" if reading else ""))
+                    f"Хороших сайтов: {stage['good']} из {stage.get('goal', 5)}. Проверено {stage['done']}, в очереди {stage.get('left', 0)}.")
         elif live:
             over = live.get("ended")
-            head = (f"Поиск {day_time(over)}: проверено сайтов {live['done']}, подошло {live['good']}. " if over else "Прошлый поиск прервался. ") + live.get("note", "")
+            head = (f"Поиск {day_time(over)}: проверено сайтов {live['done']}, хороших найдено {live['good']}. " if over else "Прошлый поиск прервался. ") + live.get("note", "")
+            head += " Время вышло." if live.get("late") else ""
             head += f" Ещё ждут проверки: {len(state['queue'])}, нажмите «Искать дальше»." if state.get("queue") else (
                 (" Ссылок на новые сайты больше нет" if live["done"] else " На страницах ваших сайтов не нашлось ссылок на другие сайты")
                 + ": вставьте ниже свои сайты или страницу со списком, или поищите по тегу." if over and not live.get("note") else "")
@@ -9058,6 +9070,7 @@ class Panel:
         unsafe = _harvest_module().UNSAFE
         tags = [t["name"] for t in self.fav_tags()["tags"] if not unsafe.search(t["name"])][:12] if data.get("do") == "open" else None
         return {"running": running, "msg": msg, "head": head.strip(), "rows": out, "added": added, "auto": self.smart_settings()["newsites"], "tags": tags,
+                "goal": self.smart_settings()["findgoal"], "dead": sum(bool(r.get("net")) for r in (state.get("checked") or {}).values()),
                 "given": self.find_given(state, running), "left": len(state.get("queue") or {}), "why": self.find_why(live.get("started", 0), state)}
 
     def find_given(self, state, running):
@@ -9085,8 +9098,9 @@ class Panel:
         groups = {title: [] for _words, title in FIND_WHY}
         for site, row in (state.get("checked") or {}).items():
             if row.get("ts", 0) >= since and row.get("mark") in ("bad", "weak"):
-                groups[next(title for words, title in FIND_WHY if re.search(words, row.get("text", "")))].append(site)
-        hidden = FIND_WHY[4][1]
+                size = re.search(r"самое большое (\d+×\d+)", row.get("text", ""))
+                groups[next(title for words, title in FIND_WHY if re.search(words, row.get("text", "")))].append(site + (f" ({size[1]})" if size else ""))
+        hidden = next(title for words, title in FIND_WHY if words == "безопасности")
         return [[title, len(names), "" if title == hidden else ", ".join(sorted(names)[:15])]
                 for title, names in sorted(groups.items(), key=lambda kv: -len(kv[1])) if names]
 

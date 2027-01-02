@@ -8,6 +8,7 @@
 import argparse
 import collections
 import concurrent.futures
+import contextlib
 import html as html_text
 import io
 import json
@@ -23,16 +24,17 @@ from urllib.parse import urlsplit
 import neiro_harvest as harvest
 from PIL import Image
 
-WORKERS, READERS = 12, 4          # столько сайтов открываем сразу; из них под чтение ваших сайтов, когда есть что проверять
+WORKERS, READERS = 16, 4          # столько сайтов открываем сразу; из них под чтение ваших сайтов, когда есть что проверять
 TIMEOUT = 8.0                     # дольше незнакомый сайт не ждём
 PLACES, SHOTS = 4, 6              # тегов взять с сайта; превью сохранить для экрана
 THUMB_MIN = 100                   # мельче этого превью судить нельзя
 READ_REST = 7 * 86400             # страницы ваших сайтов перечитываем раз в неделю
 AGAIN, AGAIN_NET = 45 * 86400, 7 * 86400      # негодный сайт проверяем снова через столько; не открывшийся раньше
-CHECK_VER = 2                     # проверка стала лучше: отвергнутое прежней проверим заново
+CHECK_VER = 3                     # проверка стала лучше: отвергнутое прежней проверим заново
 WEAK, WEAK_SEEN = 0.1, 8          # модели нравится меньшая доля превью: сайт не по вкусу
 QUEUE_MAX, CHECKED_MAX = 3000, 5000
-BUDGET = 15 * 60                  # дольше этого новые проверки не начинаем
+HUNGRY, JUMPS = 150, 10           # очередь короче: собираем ссылки подробнее; столько «/out/15» с сайта проверить, куда ведут
+STRONG = 0.2                      # хороший сайт: модели нравится хотя бы такая доля превью
 OFFLINE = 8                       # столько сайтов подряд не открылись: проверяем, есть ли интернет
 FRIENDS = re.compile(r"friend|partner|\blinks?\b|toplist|top[-_ ]?(?:sites|list)|best[-_ ]?sites|blogroll|webring|similar[-_ ]?sites|"
                      r"друзья|партн[её]р|каталог|ссылки|похожие сайты|топ сайтов", re.I)
@@ -43,6 +45,11 @@ SERVICES = re.compile(r"^(?:google\w*|goo|youtube|youtu|facebook|fb|instagram|tw
                       r"mozilla|github|wikipedia|wikimedia|w3|wordpress|cloudflare|gravatar|paypal|patreon|onlyfans|fansly|boosty|linktr|"
                       r"addtoany|sharethis|creativecommons|schema|rtalabel|asacp|adobe|vimeo|spotify|twitch|steampowered|archive|jquery|"
                       r"doubleclick|statcounter|liveinternet|rambler)\.[a-z.]{2,7}$")
+# Реклама, счётчики, вебкамеры и прочее, где фото заведомо нет
+JUNK = re.compile(r"click|traffic|adserv|adsby|banner|webmaster|^awm|affiliat|sitemap|analytic|counter|webhost|casino|poker|livesex|"
+                  r"(?<![a-z])cams?(?![a-z])|webcam|chat|dating|escort|pharm|crypto|auctollo")
+PHOTO_NAME = re.compile(r"photo|foto|pics?(?![a-z])|pictur|galler|image|album|babes|nude|erotic|model|lingerie", re.I)
+OTHER_NAME = re.compile(r"tube|video|movie|vids?(?![a-z])|xvid|stream|game|stor(?:y|ies)|toon|hentai|comic|anime|manga|rule34", re.I)
 UNSAFE = harvest.UNSAFE
 
 
@@ -55,7 +62,33 @@ class Visitor(harvest.Fetcher):
 
     def __init__(self, delay, local):
         super().__init__(delay, local, timeout=TIMEOUT, workers=4, tries=1)
-        self.pages = {}
+        self.pages, self.dead, self.alive = {}, {}, set()
+
+    def _get(self, url, *args, **more):
+        host = urlsplit(url).netloc
+        if host in self.dead:                         # не ответил один раз, второй раз не ждём
+            raise urllib.error.URLError(self.dead[host])
+        try:
+            got = super()._get(url, *args, **more)
+        except urllib.error.HTTPError:
+            self.alive.add(host)
+            raise
+        except (urllib.error.URLError, OSError) as exc:
+            if host not in self.alive:
+                self.dead[host] = getattr(exc, "reason", exc)
+            raise
+        self.alive.add(host)
+        return got
+
+    def target(self, url):
+        """Куда ведёт «/out/15», не открывая сам адрес назначения. Никуда: None."""
+        try:
+            if not self.allowed(url):
+                return None
+            self._turn(urlsplit(url).netloc.lower(), True)
+            return self._open(url, {"User-Agent": harvest.USER_AGENT}, 1, jump=True)[1]
+        except (urllib.error.URLError, OSError, ValueError):
+            return None
 
     def page(self, url):
         if url not in self.pages:
@@ -74,12 +107,14 @@ def read_page(html, url):
     found = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
     title = " ".join(html_text.unescape(re.sub(r"<[^>]+>", " ", found.group(1))).split())[:120] if found else ""
     about = " ".join(re.findall(r"<meta[^>]+name=[\"']description[\"'][^>]*content=[\"']([^\"']*)", html, re.I)[:1])
-    here, index, friends, photos = harvest.site_key(url), [], [], []
+    here, index, friends, photos, jumps = harvest.site_key(url), [], [], [], {}
     for raw, text in parser.link_items:
         link = harvest.clean_url(base or url, raw)
         if not link or harvest.site_key(link) != here or link.rstrip("/") == url.rstrip("/"):
             continue
-        if harvest.looks_like_tag_index(link) and not harvest.is_single_tag(link):
+        if harvest.leads_away(link) and harvest.unwrap(link, url) == link:
+            jumps.setdefault(link, text[:80])
+        elif harvest.looks_like_tag_index(link) and not harvest.is_single_tag(link):
             index.append(link)
         elif len(text) < 40 and FRIENDS.search(text + " " + urlsplit(link).path.replace("/", " ")):
             friends.append(link)
@@ -87,7 +122,26 @@ def read_page(html, url):
             photos.append(link)
     return {"title": title, "about": " ".join([title, about, *parser.keywords]), "tags": harvest.page_tag_links(parser, base or url),
             "index": list(dict.fromkeys(index)), "friends": list(dict.fromkeys(friends)),
-            "photos": sorted(dict.fromkeys(photos), key=len), "away": harvest.outside_links(parser, base or url)}
+            "photos": sorted(dict.fromkeys(photos), key=len), "jumps": jumps, "away": harvest.outside_links(parser, base or url)}
+
+
+def gather(fetcher, page, links, friends=0):
+    """Ссылки страницы на чужие сайты в links. friends: сколько её страниц «друзья» открыть и узнать, куда ведут «/out/15»."""
+    links.update(page["away"])
+    jumps = dict(page["jumps"])
+    for address in page["friends"][:friends]:
+        try:
+            if fetcher.allowed(address):
+                more = read_page(fetcher.page(address) or "", address)
+                links.update(more["away"])
+                jumps = {**more["jumps"], **jumps}
+        except (urllib.error.URLError, OSError, ValueError):
+            continue
+    for link, text in list(jumps.items())[:JUMPS if friends else 0]:
+        goal = fetcher.target(link)
+        site = harvest.site_key(goal) if goal and goal.startswith("http") else ""
+        if "." in site and site != harvest.site_key(link):
+            links.setdefault(site, (goal[:300], text))
 
 
 def pick_tags(tags, wanted):
@@ -133,8 +187,8 @@ def look(fetcher, place, taste, line, seen, best):
         best.append((-(score or 0), len(best), small))
 
 
-def examine(fetcher, site, row, conf, taste, offer=lambda *_: None):
-    """Зайти на сайт и рассказать о нём. Не подходит: Refused. offer(страница) получает то, на что ссылается годный сайт."""
+def examine(fetcher, site, row, conf, taste, links, hungry=False):
+    """Зайти на сайт и рассказать о нём. Не подходит: Refused. В links складывает чужие сайты, на которые он ссылается."""
     parts = urlsplit(row["url"])
     home = f"{parts.scheme}://{parts.netloc}/"
     if not fetcher.allowed(home):
@@ -142,6 +196,8 @@ def examine(fetcher, site, row, conf, taste, offer=lambda *_: None):
     page = read_page(fetcher.page(home) or "", home)
     if UNSAFE.search(" ".join([site, row.get("text", ""), page["about"]])):
         raise Refused("не подходит по правилам безопасности")
+    if row.get("given") or len(page["away"]) >= 10 or len(harvest.page_view(fetcher.page(home) or "", home, True)["tiles"]) >= 4:
+        gather(fetcher, page, links, 2 if hungry else 0)      # сайт по теме: его соседи пригодятся, даже если сам не подойдёт
     picked = pick_tags(page["tags"], conf["tags"])
     for address in page["index"][:2]:
         if len(picked) >= PLACES:
@@ -149,17 +205,18 @@ def examine(fetcher, site, row, conf, taste, offer=lambda *_: None):
         if fetcher.allowed(address):
             page["tags"].update(read_page(fetcher.page(address) or "", address)["tags"])
             picked = pick_tags(page["tags"], conf["tags"])
-    places, verdict = [], None
+    places, verdict, why = [], None, []
     for name, url in [*picked[:PLACES], *(("", u) for u in dict.fromkeys([home, row["url"], *page["photos"][:2]]))]:
         if places and not name:                     # теги по вкусу нашлись: главная не нужна
             break
         if verdict is None or verdict["mark"] == "bad":
             verdict = harvest.probe(fetcher, url)   # один тег проверяем полностью, остальные устроены так же
             if verdict["mark"] == "bad":
+                why.append(verdict["text"])
                 continue
         places.append({"url": url, "name": name})
     if not places:
-        raise Refused(verdict["text"])
+        raise Refused(next((text for text in why if text.startswith("превью")), why[0]))
     seen, best = set(), []
     for place in places:
         place["room"] = max(3, conf["look"] // len(places))
@@ -168,7 +225,6 @@ def examine(fetcher, site, row, conf, taste, offer=lambda *_: None):
         except (urllib.error.URLError, OSError, ValueError):
             place.setdefault("seen", 0)
     places.sort(key=lambda p: -(p.get("good", 0) + 1) / (p["seen"] + 4))
-    offer(page["away"])
     total = {key: sum(p.get(key, 0) for p in places) for key in ("seen", "good", "known")}
     if taste and total["seen"] >= WEAK_SEEN and total["good"] < WEAK * total["seen"]:
         return {"mark": "weak", "text": f"модели нравится {total['good']} из {total['seen']} превью", "title": page["title"], "places": places, **total}
@@ -190,13 +246,14 @@ class Finder:
             state = {}
         state = state if isinstance(state, dict) else {}
         self.queue, self.checked, self.read = (dict(state.get(key) or {}) for key in ("queue", "checked", "read"))
-        self.read = {harvest.site_key(name) if "://" in name else name: ts for name, ts in self.read.items()}
+        self.read = {harvest.site_key(name) if "://" in name else name: ts for name, ts in self.read.items()} if state.get("v", 1) >= CHECK_VER else {}
         for site, row in list(self.checked.items()):
-            if row["mark"] == "bad" and row.get("v", 1) < CHECK_VER and not re.search("robots|безопасности|не пускает", row["text"]):
+            closed = re.search("robots|безопасности|не пускает", row["text"])
+            if row["mark"] == "bad" and (row.get("v", 1) < CHECK_VER and not closed or conf.get("again") and row.get("net")):
                 del self.checked[site]
                 self.queue.setdefault(site, {"url": row["url"], "text": "", "from": row.get("from") or []})
         self.skip, self.busy, self.points = set(conf["skip"]), {}, {}
-        self.live = {"reading": 0, "done": 0, "total": 0, "good": 0, "given": {}, "started": time.time(), "pid": os.getpid(), "note": ""}
+        self.live = {"reading": 0, "done": 0, "total": 0, "good": 0, "goal": conf.get("goal") or 1000, "left": 0, "given": {}, "started": time.time(), "pid": os.getpid(), "note": ""}
         self.delay, self.local = conf.get("delay", 0.3), bool(os.environ.get("NEIRO_TEST_LOCAL"))
         self.reached = self.saved = 0.0              # когда последний раз отвечал хоть один сайт; когда писали файл
 
@@ -208,7 +265,7 @@ class Finder:
             queue = dict(sorted(rows.items(), key=lambda kv: -self.rank(*kv))[:QUEUE_MAX])
             checked = dict(sorted(self.checked.items(), key=lambda kv: -kv[1].get("ts", 0))[:CHECKED_MAX])
             part = self.path.with_suffix(".part")
-            part.write_text(json.dumps({"live": self.live, "queue": queue, "checked": checked, "read": self.read},
+            part.write_text(json.dumps({"live": self.live, "queue": queue, "checked": checked, "read": self.read, "v": CHECK_VER},
                                        ensure_ascii=False), encoding="utf-8")
             os.replace(part, self.path)
 
@@ -221,10 +278,17 @@ class Finder:
 
     def worth(self, row):
         """Кого проверять раньше: данное вами, потом сайты, на которые ссылаются ваши удачные, и с вашим тегом в названии."""
-        rates = self.conf["rates"]
-        points = sum(10 if source == "вы" else rates.get(source, 0.5) for source in row["from"])
+        points = sum(10 if source == "вы" else self.rate(source) for source in row["from"])
         text = (row.get("text", "") + " " + row["url"]).casefold()
+        points += 0.4 * bool(PHOTO_NAME.search(text)) - 0.4 * bool(OTHER_NAME.search(text))
         return points + 100 * bool(row.get("given")) + any(len(tag) > 3 and tag in text for tag in self.conf["tags"])
+
+    def rate(self, source):
+        """Насколько хороши соседи этого сайта: у любимых лучше, у негодных хуже."""
+        row = self.checked.get(source)
+        if source in self.conf["rates"] or not row:
+            return self.conf["rates"].get(source, 0.5)
+        return 0.4 + row.get("good", 0) / max(8, row.get("seen", 0)) if row["mark"] in ("ok", "warn") else 0.15
 
     def offer(self, found, source):
         """Ссылки на чужие сайты в очередь на проверку. Сколько новых."""
@@ -232,7 +296,7 @@ class Finder:
         with self.lock:
             for site, (url, text) in found.items():
                 old = self.checked.get(site)
-                if (site in self.skip or SERVICES.match(site) or UNSAFE.search(f"{site} {url} {text}")
+                if (site in self.skip or SERVICES.match(site) or JUNK.search(site) or UNSAFE.search(f"{site} {url} {text}")
                         or site in self.busy
                         or old and (old["mark"] != "bad" or time.time() - old["ts"] < (AGAIN_NET if old.get("net") else AGAIN)) and source != "вы"):
                     continue
@@ -263,7 +327,9 @@ class Finder:
                         break                         # сайт не отвечает совсем
                     continue
                 opened = True
-                fresh = self.offer(page["away"], "вы" if given else source)
+                links = {}
+                gather(fetcher, {**page, "friends": []}, links, 1)      # страницы «друзья» откроем ниже сами
+                fresh = self.offer(links, "вы" if given else source)
                 if given:
                     with self.lock:
                         self.live["given"][source] = self.live["given"].get(source, 0) + fresh
@@ -290,10 +356,11 @@ class Finder:
         return False
 
     def check(self, site, row, taste):
-        """(ответ о сайте, открылась ли сеть)."""
-        fetcher, taste = Visitor(self.delay, self.local), taste.result() if hasattr(taste, "result") else taste
+        """(ответ о сайте, открылась ли сеть, на какие сайты он ссылается)."""
+        fetcher, links = Visitor(self.delay, self.local), {}
+        taste = taste.result() if hasattr(taste, "result") else taste
         try:
-            return {**examine(fetcher, site, row, self.conf, taste, lambda away: self.offer(away, site)), "url": row["url"]}, True
+            return {**examine(fetcher, site, row, self.conf, taste, links, len(self.queue) < HUNGRY), "url": row["url"]}, True, links
         except Refused as exc:
             text, online = str(exc), not str(exc).startswith("не открылся")
         except urllib.error.HTTPError as exc:
@@ -303,14 +370,16 @@ class Finder:
             if row["url"].startswith("https://") and (isinstance(reason, ConnectionRefusedError) or "WRONG_VERSION" in str(reason)):
                 return self.check(site, {**row, "url": "http" + row["url"][5:]}, taste)       # старый сайт без https
             slow = isinstance(reason, TimeoutError) or "timed out" in str(reason)
-            text, online = "не открылся: " + ("не отвечает" if slow else str(reason)[:80]), False
+            cut = isinstance(reason, ConnectionResetError) or "EOF" in str(reason)
+            text, online = "не открылся: " + ("не отвечает" if slow else "соединение оборвалось, так бывает, когда сайт блокирует провайдер" if cut else
+                                              "не принимает соединение" if isinstance(reason, ConnectionRefusedError) else str(reason)[:80]), False
         except ValueError as exc:                     # адрес не найден, локальный адрес, страница слишком большая
             text, online = str(exc)[:120], not str(exc).startswith("Адрес не найден")
         except Exception as exc:
             text, online = f"не получилось проверить: {type(exc).__name__}", True
         finally:
             fetcher.close()
-        return {"mark": "bad", "text": text, "url": row["url"], "ts": time.time()}, online
+        return {"mark": "bad", "text": text, "url": row["url"], "ts": time.time()}, online, links
 
     def run(self, taste=None):
         conf, now = self.conf, time.time()
@@ -325,28 +394,30 @@ class Finder:
             if harvest.site_key(url) in self.queue:
                 self.queue[harvest.site_key(url)]["given"] = True
         mine = {}
-        if len(self.queue) < conf["limit"]:                     # проверять есть что: ваши сайты перечитаем в другой раз
+        if len(self.queue) < HUNGRY:                            # проверять есть что: ваши сайты перечитаем в другой раз
             for url in [*conf["seeds"], *(row["url"] for row in self.checked.values() if row["mark"] != "bad")]:
                 if now - self.read.get(harvest.site_key(url), 0) > READ_REST:
                     mine.setdefault(harvest.site_key(url), []).append(url)
         seeds = collections.deque([([url], True) for url in conf["given"]] + [(urls[:2], False) for urls in mine.values()])
         limit, jobs, began, reading, failed, offline = conf["limit"], {}, 0, 0, [], False
+        goal, until = self.live["goal"], self.live["started"] + conf.get("budget", 900)
         with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
             while True:
                 with self.lock:
-                    while len(jobs) < WORKERS and not offline and time.time() - self.live["started"] < BUDGET:
-                        ready = self.queue and began < limit
-                        if seeds and (not ready or reading < READERS):        # читаем ваши сайты и тут же проверяем найденное
+                    while len(jobs) < WORKERS and not offline and time.time() < until:
+                        site = max(self.queue, key=lambda name: self.rank(name, self.queue[name])) if self.queue and began < limit else None
+                        enough = self.live["good"] >= goal       # нашли сколько просили: доделываем только то, что вы дали сами
+                        ready = site and (not enough or self.queue[site].get("given"))
+                        if seeds and (seeds[0][1] or not enough) and (not ready or reading < READERS):      # читаем ваши и тут же проверяем найденное
                             urls, given = seeds.popleft()
                             reading += 1
                             jobs[pool.submit(self.seed, urls, given)] = None, urls
                         elif ready:
-                            site = max(self.queue, key=lambda name: self.rank(name, self.queue[name]))
                             self.busy[site], began = self.queue.pop(site), began + 1
                             jobs[pool.submit(self.check, site, self.busy[site], taste)] = site, self.busy[site]
                         else:
                             break
-                    self.live.update(reading=len(seeds) + reading, total=max(began, min(limit, began + len(self.queue))))
+                    self.live.update(reading=reading, total=began, left=len(self.queue))
                 self.save()
                 if not jobs:
                     break
@@ -357,19 +428,20 @@ class Finder:
                         self.reached = time.time() if opened else self.reached
                         self.read[harvest.site_key(row[0])] = now if opened else now - READ_REST + 86400       # не открылся: завтра
                         continue
-                    found, answered = job.result()
+                    found, answered, links = job.result()
                     with self.lock:
                         self.live["done"] += 1
                         if answered:
                             self.reached = time.time()
                             self.keep(site, row, found)
+                            self.offer(links, "вы" if row.get("given") and found["mark"] == "bad" else site)
                         else:
                             failed.append((site, row, found))
                 if failed and (self.reached > failed[0][2]["ts"] or len(failed) >= OFFLINE):
                     offline = self.settle(failed)
         if failed and self.settle(failed):
             offline = True
-        self.live.update(ended=time.time(), reading=0, left=len(self.queue), note="Похоже, нет интернета." if offline else "")
+        self.live.update(ended=time.time(), reading=0, late=time.time() >= until, left=len(self.queue), note="Похоже, нет интернета." if offline else "")
         self.save(force=True)
 
     def settle(self, failed):
@@ -391,7 +463,7 @@ class Finder:
         self.checked[site] = {"ts": time.time(), **found, "from": row["from"], "v": CHECK_VER}
         self.read[site] = time.time()                           # на кого он ссылается, уже видели
         good = found["mark"] in ("ok", "warn")
-        self.live["good"] += good
+        self.live["good"] += good and (not found.get("judged") or found["good"] >= STRONG * max(1, found["seen"]) and found["known"] * 2 <= found["seen"])
         print(f"{site}: {found['mark']}, {found['text']}", flush=True)
         if good:
             self.save(force=True)                               # хорошее показываем сразу
@@ -420,4 +492,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    with contextlib.suppress(OSError, ValueError):
+        sys.stdout.flush()
+    os._exit(code)                 # всё уже сохранено: сайт, который так и не ответил, не ждём

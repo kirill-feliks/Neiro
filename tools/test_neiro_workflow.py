@@ -3782,7 +3782,7 @@ class SmartModeTests(unittest.TestCase):
     def test_bad_settings_are_clamped_and_running_search_is_not_doubled(self):
         self.panel.smart_config({"count": "abc", "tags": 999, "hours": -4, "speed": "warp"})
         self.assertEqual(self.panel.smart_settings(),
-                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0, "bulk": 1, "night": 1, "newsites": 0})
+                         {"speed": "polite", "count": 50, "tags": 60, "hours": 1, "links": "", "total": 0, "take": 100, "floor": 4, "gate": 6, "strict": 60, "variety": 1, "sure": 0, "bulk": 1, "night": 1, "newsites": 0, "findgoal": 5})
         with mock.patch.object(self.panel, "harvest_running", return_value=True):
             self.assertIn("уже идёт", self.panel.smart_config({"go": True})["msg"])
         self.assertEqual(self.harvests, [])
@@ -4719,7 +4719,9 @@ class SmartModeTests(unittest.TestCase):
         shots.mkdir()
         (shots / "weak.jpg").write_bytes(b"x")
         self.found(best={"good": 12}, weak={"good": 1, "shots": ["weak.jpg"]}, dull={"mark": "weak", "text": "модели нравится 1 из 16 превью", "ts": 200}, copy={"good": 12, "known": 16}, mine={}, broken={"mark": "bad", "text": "не открылся: timed out", "ts": 200},
-                   blank={"mark": "bad", "text": "не вижу превью: сайт рисует их скриптом", "ts": 200}, nasty={"mark": "bad", "text": "не подходит по правилам безопасности", "ts": 200})
+                   blank={"mark": "bad", "text": "не вижу превью: сайт рисует их скриптом", "ts": 200},
+                   small={"mark": "bad", "text": "превью 20, но крупных фото за ними не нашёл (самое большое 320×180): похоже, там видео", "ts": 200},
+                   nasty={"mark": "bad", "text": "не подходит по правилам безопасности", "ts": 200})
         got = panel.finds({})
         self.assertEqual([r["site"] for r in got["rows"]], ["best.example", "copy.example", "weak.example"])
         self.assertIn("12 из 16", got["rows"][0]["text"])
@@ -4727,7 +4729,8 @@ class SmartModeTests(unittest.TestCase):
         self.assertIn("Ещё ждут проверки: 1", got["head"])
         why = {title.split(":")[0]: names for title, _n, names in got["why"]}
         self.assertEqual(why, {"Не открылись": "broken.example", "Модели почти ничего не понравилось": "dull.example",
-                               "Не видно крупных фото": "blank.example", "Отсеяны по опасным словам": ""})
+                               "На странице нет превью": "blank.example",
+                               "Превью есть, но крупных фото за ними не нашла (в скобках самое большое)": "small.example (320×180)", "Отсеяны по опасным словам": ""})
         panel.smart_set(finder_given=["https://best.example/", "https://mine.example/a", "https://blank.example/", "https://later.example/"])
         self.assertEqual([(x["mark"], x["text"].split(",")[0].split(":")[0]) for x in panel.finds({})["given"]],
                          [("ok", "подходит"), ("ok", "уже подключён"), ("bad", "не вижу превью"), ("wait", "ещё не проверен")])
@@ -4790,6 +4793,12 @@ class SmartModeTests(unittest.TestCase):
         self.assertTrue(Path(conf["known"]).is_file())
         self.assertEqual([x["url"] for x in got["given"]], conf["given"])            # вставленное не пропадает
         self.assertIn("проверю первыми", got["msg"])
+        self.assertEqual((conf["goal"], conf["budget"], conf["again"]), (5, APP.FINDER_HAND, False))
+        panel.finder = None
+        with mock.patch.object(APP.subprocess, "Popen", return_value=SimpleNamespace(poll=lambda: None)):
+            self.assertEqual(panel.finds({"do": "again", "goal": "12"})["goal"], 12)
+        conf = json.loads((folder / "finder.json").read_text(encoding="utf-8"))
+        self.assertEqual((conf["goal"], conf["again"]), (12, True))
         self.assertIn("Уже ищу", panel.finder_start())
 
     def test_photos_reach_the_gallery_while_the_harvest_is_still_running(self):

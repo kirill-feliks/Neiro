@@ -198,7 +198,7 @@ class TileParser(HTMLParser):
         elif tag == "link" and a.get("rel", "").lower() == "next":
             self.next = self.next or clean_url(self.base, a.get("href", ""))
         elif tag == "a":
-            self._a = {"href": clean_url(self.base, a.get("href", "")), "text": [], "tile": None,
+            self._a = {"href": unwrap(clean_url(self.base, a.get("href", "")), self.page), "text": [], "tile": None,
                        "next": "next" in f"{a.get('rel', '')} {a.get('class', '')}".lower().replace("-", " ").split()}
         style = re.search(r"background(?:-image)?\s*:[^;]*url\(['\"]?([^'\")]+)", a.get("style", ""))
         raw = self._source(a) if tag == "img" or tag == "source" and self._a else style.group(1) if style and self._a else None
@@ -261,6 +261,17 @@ def site_key(url: str) -> str:
     return ".".join(parts[-3 if len(parts) > 2 and parts[-2] in MANY_SITES else -2:])
 
 
+def leads_away(link: str) -> bool:
+    """«/out/15», «/go.php?id=3»: счётчик переходов на чужой сайт. Чужие сайты проверяет искатель, сбор туда не ходит."""
+    return bool(re.search(r"(?:^|/)(?:out|go|goto|visit|away|exit|jump|redirect|trade|link)(?:\.\w+)?(?:/|$)", urllib.parse.urlsplit(link).path, re.I))
+
+
+def unwrap(link: str | None, page_url: str) -> str | None:
+    """«/out.php?url=https://…» своего сайта → сам адрес: так сборники ссылаются на галереи и на соседей."""
+    inner = link and site_key(link) == site_key(page_url) and re.search(r"[?&][\w-]+=(https?(?::|%3A)(?:/|%2F){2}[^&#]+)", link, re.I)
+    return clean_url(page_url, urllib.parse.unquote(inner[1])) if inner else link
+
+
 def outside_links(parser, page_url: str) -> dict[str, tuple[str, str]]:
     """Ссылки страницы на чужие сайты: {сайт: (адрес, подпись)}. Видит и адрес внутри «/out.php?url=…»."""
     here, found = site_key(page_url), {}
@@ -270,9 +281,7 @@ def outside_links(parser, page_url: str) -> dict[str, tuple[str, str]]:
             if not named or named[1].lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".html", ".htm", ".php", ".mp4", ".zip")):
                 continue
             raw = f"https://{named[1].lower()}/"
-        link = clean_url(page_url, raw)
-        inner = link and re.search(r"=(https?(?::|%3A)(?:/|%2F){2}[^&]+)", link, re.I)
-        link = clean_url(page_url, urllib.parse.unquote(inner.group(1))) if inner else link
+        link = unwrap(clean_url(page_url, raw), page_url)
         site = site_key(link) if link else ""
         if "." in site and site != here:
             found.setdefault(site, (link[:300], text[:80]))
@@ -452,6 +461,20 @@ def full_photos(fetcher, url: str, limit: int = 40, max_pages: int = 5):
     return out[:limit]
 
 
+VIDEO = re.compile(r"video|movie|\bclips?\b|\bwatch|\btube|\bcams?\b|\blive\b|/embed|sign-?up|/join\b|\bgames?\b", re.I)
+
+
+def sample_tiles(tiles, count=3):
+    """Какие превью открыть для проверки: сначала не видео, по одному из каждого раздела сайта."""
+    seen, out = set(), ([], [], [], [])
+    for tile in tiles:
+        video = bool(VIDEO.search(tile["url"] + " " + tile["text"]))
+        part = video, _site_of(tile["url"]), urllib.parse.urlsplit(tile["url"]).path.strip("/").partition("/")[0]
+        out[video * 2 + (part in seen)].append(tile)
+        seen.add(part)
+    return [tile for group in out for tile in group][:count]
+
+
 def probe(fetcher, url: str, hops: int = 1) -> dict:
     """Годится ли ссылка для сбора: {mark: ok|warn|bad, text}. Открывает страницу, до трёх галерей, по фото из каждой и одно превью."""
     try:
@@ -467,8 +490,8 @@ def probe(fetcher, url: str, hops: int = 1) -> dict:
             if first and hops:                    # это список тегов: судим по первому
                 return probe(fetcher, first, hops - 1)
             return {"mark": "bad", "text": "не вижу превью: сайт рисует их скриптом, требует вход или это не страница с фото"}
-        size = (0, 0)
-        for tile in tiles[:3]:
+        size, picks = (0, 0), sample_tiles(tiles)
+        for tile in picks:
             shots = [([tile["url"]], url)] if tile["kind"] == "photo" else [
                 row[:2] for row in full_photos(fetcher, tile["url"], limit=1, max_pages=1)]
             for address, page in [(a, page) for addresses, page in shots for a in addresses[:2]]:
@@ -476,6 +499,12 @@ def probe(fetcher, url: str, hops: int = 1) -> dict:
                     size = max(size, image_size(fetcher, address, page), key=min)
             if min(size) >= 800:
                 break
+        if min(size) < 500 and hops:              # превью ведут не на съёмки, а на рубрики: смотрим внутри
+            for tile in picks[:2]:
+                if tile["kind"] == "page" and len(page_view(fetcher.page(tile["url"]) or "", tile["url"], True)["tiles"]) >= 4:
+                    found = probe(fetcher, tile["url"], hops - 1)
+                    if found["mark"] != "bad":
+                        return found
         thumb = tiles[0]["src"]
         small = image_size(fetcher, thumb, url, light=True) if thumb and fetcher.allowed(thumb) else (0, 0)
     except urllib.error.HTTPError as exc:
@@ -563,6 +592,9 @@ class Pace:
             return {host: round(row["delay"], 1) for host, row in self.sites.items()}
 
 
+VPN_FAKE, VPN_FAKE6 = ipaddress.ip_network("198.18.0.0/15"), ipaddress.ip_network("fc00::/7")
+
+
 class Fetcher:
     def __init__(self, delay: float, allow_local: bool, timeout: float = 20.0, workers: int = 1, pace: Pace | None = None, tries: int = 3):
         self.tries = tries
@@ -594,8 +626,11 @@ class Fetcher:
             infos = socket.getaddrinfo(parts.hostname, parts.port or 80)
         except socket.gaierror as exc:
             raise ValueError(f"Адрес не найден: {parts.hostname}") from exc
-        for info in infos:
-            address = ipaddress.ip_address(info[4][0])
+        found = [ipaddress.ip_address(info[4][0]) for info in infos]
+        vpn = any(a.version == 4 and a in VPN_FAKE for a in found)     # VPN отдаёт вместо адреса сайта свой условный номер
+        for address in found:
+            if vpn and (address in VPN_FAKE if address.version == 4 else address in VPN_FAKE6):
+                continue
             if (address.is_private or address.is_loopback or address.is_link_local
                     or address.is_reserved or address.is_multicast):
                 raise ValueError("Локальные и частные адреса запрещены.")
@@ -628,11 +663,13 @@ class Fetcher:
             return False
         return True if rules is None else rules.can_fetch(USER_AGENT, url)
 
-    def _open(self, url, headers, limit):
+    def _open(self, url, headers, limit, jump=False):
         """Скачать не больше limit+1 байт: (данные, тип). Соединение с сайтом остаётся открытым для следующего фото."""
         for _hop in range(6):
             parts = urllib.parse.urlsplit(url)
             proxied = parts.scheme in urllib.request.getproxies() and not urllib.request.proxy_bypass(parts.netloc)
+            if jump and proxied:
+                raise ValueError("через прокси перенаправление само не видно")
             if proxied or "@" in parts.netloc:
                 with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=self.timeout) as response:
                     self._check_host(response.geturl())      # после редиректов тоже
@@ -670,6 +707,8 @@ class Fetcher:
                     self._idle.setdefault(key, []).append(conn)
             if response.status in (301, 302, 303, 307, 308) and response.headers.get("Location"):
                 url = urllib.parse.urljoin(url, response.headers["Location"])
+                if jump:                         # спрашивали только, куда ведёт
+                    return b"", url
                 self._check_host(url)
                 continue
             if response.status >= 300:
@@ -2452,7 +2491,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                         if not link or link in seen_pages or link in post_urls:
                             continue
                         ext = os.path.splitext(urllib.parse.urlsplit(link).path)[1].lower()
-                        if ext in IMAGE_EXT or not same_scope(link, start, True):
+                        if ext in IMAGE_EXT or not same_scope(link, start, True) or leads_away(link):
                             continue
                         if exact_tag and (not own_pagination(link) or pager.shape and pager.number(link)):
                             continue                   # выбран конкретный тег: чужие теги не трогаем, а свои страницы листает pager
@@ -2469,7 +2508,7 @@ def harvest(start_url: str, out_dir: Path, *, max_photos=100, depth=1, max_pages
                     if not link or link in seen_pages:
                         continue
                     ext = os.path.splitext(urllib.parse.urlsplit(link).path)[1].lower()
-                    if ext in IMAGE_EXT or not same_scope(link, start, stay_in_path):
+                    if ext in IMAGE_EXT or not same_scope(link, start, stay_in_path) or leads_away(link):
                         continue
                     seen_pages.add(link)
                     queue.append((link, level + 1))
@@ -3058,4 +3097,7 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    with contextlib.suppress(OSError, ValueError):
+        sys.stdout.flush()
+    os._exit(code)                 # всё уже сохранено: сайт, который так и не ответил, не ждём

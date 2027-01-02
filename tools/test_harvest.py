@@ -12,6 +12,7 @@ import importlib.util
 import functools
 import io
 import random
+import subprocess
 import sys
 import tempfile
 import threading
@@ -2046,6 +2047,107 @@ class SiteFinderTests(unittest.TestCase):
             row = finder.checked[self.F.harvest.site_key(self.town["second"])]
             self.assertEqual((row["mark"], row["places"][0]["url"]), ("ok", self.town["second"]))
 
+    def small_site(self, pages, hits=None):
+        """Сайт из словаря {адрес: страница или ("go", куда)}; /t/… маленькое превью, /f/… полное фото."""
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                if hits is not None:
+                    hits.append(self.path)
+                row = pages.get(self.path)
+                if isinstance(row, tuple):
+                    self.send_response(302)
+                    self.send_header("Location", row[1])
+                    self.send_header("Content-Length", "0")
+                    return self.end_headers()
+                if self.path.endswith(".jpg"):
+                    row = smooth_red(f"{self.server.server_port}{self.path[3:]}", (900, 1200) if self.path[1] == "f" else (225, 300), True)
+                if row is None:
+                    return self.send_error(404)
+                body = row if isinstance(row, bytes) else row.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg" if isinstance(row, bytes) else "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}/"
+
+    GRID = "".join(f'<a href="/f/{i}.jpg"><img src="/t/{i}.jpg"></a>' for i in range(8))
+
+    def test_photo_sites_of_different_builds_are_recognised(self):
+        tiles = lambda links: "".join(f'<a href="{link}"><img src="/t/c{i}.jpg"></a>' for i, link in enumerate(links))
+        inside = {f"/set-{i}/": self.GRID for i in range(6)}
+        by_group = self.small_site({"/": tiles(f"/group{i}/" for i in range(6)), **{f"/group{i}/": tiles(inside) for i in range(6)}, **inside})
+        mixed = self.small_site({"/": tiles([*(f"/videos/{i}/" for i in range(5)), *inside]), **{f"/videos/{i}/": "<video></video>" for i in range(5)}, **inside})
+        galleries = self.small_site(inside)
+        through = self.small_site({"/": tiles(f"/out.php?id={i}&url={urllib.parse.quote(galleries + f'set-{i}/', safe='')}" for i in range(6)) * 2})
+        films = self.small_site({"/": tiles(f"/videos/{i}/" for i in range(6)), **{f"/videos/{i}/": "<video></video>" for i in range(6)}})
+        for name, url, mark in (("рубрики", by_group, "ok"), ("видео и фото", mixed, "ok"), ("галереи на другом сайте", through, "ok"), ("только видео", films, "bad")):
+            got = H.probe(H.Fetcher(0, True, timeout=5.0), url)
+            self.assertEqual(got["mark"], mark, (name, got["text"]))
+
+    def test_search_goes_on_through_useless_sites_until_enough_good_ones_are_found(self):
+        key, hits = self.F.harvest.site_key, []
+        good = [self.small_site({"/": self.GRID}) for _ in range(6)]
+        # сам без фото, но знает хорошие: часть по имени, часть через счётчик «/out/…»
+        lists = self.small_site({"/": '<a href="/friends/">Friends</a><a href="https://big-traffic-click.example/">ad</a>' + "".join(
+            f'<a href="http://site{i}.example/">x</a>' for i in range(10)), "/friends/": "".join(f'<a href="/out/{i}">site</a>' for i in range(6)),
+            **{f"/out/{i}": ("go", url) for i, url in enumerate(good)}})
+        mine = self.small_site({"/": f'<a href="{lists}">top</a>' + self.GRID}, hits)
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = self.conf(Path(tmp), seeds=[mine], skip=[key(mine)], goal=3, rates={}, limit=100)
+            finder = self.F.Finder(conf)
+            with mock.patch.object(self.F, "WORKERS", 2):
+                finder.run(self.F.harvest.Taste(RedJudge(), 6.0, 0.0))
+            found = [site for site, row in finder.checked.items() if row["mark"] == "ok"]
+            self.assertIn(len(found), (3, 4))                                    # столько просили; один мог уже проверяться
+            self.assertEqual(finder.checked[key(lists)]["mark"], "bad")
+            self.assertTrue(finder.queue)                                       # остальное ждёт «Искать дальше»
+            self.assertFalse([s for s in {**finder.queue, **finder.checked} if "click" in s])
+            again = self.F.Finder({**conf, "goal": 50})
+            hits.clear()
+            again.run(self.F.harvest.Taste(RedJudge(), 6.0, 0.0))
+            self.assertEqual({key(u) for u in good}, {site for site, row in again.checked.items() if row["mark"] == "ok"})
+            self.assertEqual(hits.count("/"), 0)                                 # ваш сайт второй раз не читаем
+            dead = [site for site, row in again.checked.items() if row.get("net")]
+            self.assertEqual(len(dead), 10)
+            self.assertEqual(len(self.F.Finder({**conf, "again": True}).queue), 10)    # «Проверить неоткрывшиеся ещё раз»
+
+    def test_harvest_stays_on_the_chosen_site_and_does_not_wait_for_a_dead_neighbour(self):
+        hits, lock = [], H.socket.socket()
+        self.addCleanup(lock.close)
+        lock.bind(("127.0.0.1", 0))
+        lock.listen(5)                                                          # соединение примет, но не ответит никогда
+        other = self.small_site({"/": self.GRID}, hits)
+        tiles = "".join(f'<a href="/set-{i}/"><img src="/t/c{i}.jpg"></a>' for i in range(6))
+        site = self.small_site({"/": '<a href="/out/1">a</a><a href="/go.php?id=2">b</a>' + tiles, "/out/1": ("go", other),
+                                "/go.php?id=2": ("go", f"http://127.0.0.1:{lock.getsockname()[1]}/"),
+                                **{f"/set-{i}/": self.GRID.replace("/f/", f"/f/{i}").replace("/t/", f"/t/{i}") for i in range(6)}})
+        with tempfile.TemporaryDirectory() as tmp:
+            began = time.time()
+            subprocess.run([sys.executable, str(ROOT / "neiro_harvest.py"), site, "--max", "30", "--delay", "0", "--speed", "max", "--root", tmp,
+                            "--allow-local", "--deep"], capture_output=True, timeout=60)
+            self.assertLess(time.time() - began, 20)
+            self.assertGreaterEqual(len(list(Path(tmp).glob("Harvest/*/*.jpg"))), 7)
+        self.assertEqual(hits, [])
+
+    def test_vpn_with_stand_in_addresses_is_not_taken_for_the_home_network(self):
+        def check(*addresses):
+            with mock.patch.object(H.socket, "getaddrinfo", return_value=[(0, 0, 0, "", (a, 443)) for a in addresses]):
+                H.Fetcher(0, False)._check_host("https://site.example/")
+        check("93.184.216.34")
+        check("198.18.0.7")
+        check("198.18.0.7", "fc00::7")
+        for bad in (("192.168.1.1",), ("fc00::7",), ("198.18.0.7", "10.0.0.1"), ("127.0.0.1",)):
+            with self.assertRaises(ValueError):
+                check(*bad)
+
     @staticmethod
     def fail_net():
         raise TimeoutError("timed out")
@@ -2055,7 +2157,7 @@ class SiteFinderTests(unittest.TestCase):
             rows = {"a.example": "не вижу превью: скрипт", "b.example": "сайт запрещает программам сюда заходить (robots.txt)"}
             (Path(tmp) / "found.json").write_text(json.dumps({"checked": {
                 site: {"mark": "bad", "text": text, "url": f"https://{site}/", "from": ["m"], "ts": 1} for site, text in rows.items()},
-                "read": {"https://www.mine.example/tag/": 5}}), encoding="utf-8")
+                "read": {"https://www.mine.example/tag/": 5}, "v": self.F.CHECK_VER}), encoding="utf-8")
             finder = self.F.Finder(self.conf(Path(tmp)))
             self.assertEqual((list(finder.queue), list(finder.checked), finder.read), (["a.example"], ["b.example"], {"mine.example": 5}))
         page = H.PageParser()
